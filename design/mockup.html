@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>topa — UI 시안</title>
+<style>
+:root{
+  --bg:#ffffff; --bg-alt:#f7f7f8; --toolbar:#f4f4f5; --sidebar:#ececee; --pane-gap:#d9d9dc;
+  --text:#1d1d1f; --text2:#6e6e73; --line:#e3e3e6; --accent:#0a64f0; --accent-soft:#dbe8fd;
+  --sel-inactive:#e1e1e4; --ok:#2fa84f; --warn:#e08a00;
+}
+body.dark{
+  --bg:#1e1e20; --bg-alt:#252528; --toolbar:#2b2b2e; --sidebar:#262628; --pane-gap:#121213;
+  --text:#f2f2f4; --text2:#9a9aa1; --line:#38383c; --accent:#3d8bff; --accent-soft:#1f3c66;
+  --sel-inactive:#3a3a3e;
+}
+*{box-sizing:border-box;margin:0}
+body{font:13px/1.35 "Segoe UI","Malgun Gothic",system-ui,sans-serif;color:var(--text);background:var(--bg);height:100vh;display:flex;flex-direction:column;overflow:hidden}
+.titlebar{height:36px;background:var(--toolbar);border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 0 0 12px;gap:10px}
+.titlebar .name{font-weight:600}
+.titlebar .sp{flex:1}
+.winbtn{width:46px;height:36px;display:grid;place-items:center;color:var(--text2)}
+.toolbar{height:42px;background:var(--toolbar);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;padding:0 12px}
+.ibtn{width:28px;height:28px;border-radius:6px;display:grid;place-items:center;color:var(--text2)}
+.ibtn.on{background:var(--accent-soft);color:var(--accent)}
+.seg{display:flex;background:var(--sel-inactive);border-radius:7px;padding:2px;gap:2px}
+.seg span{padding:3px 10px;border-radius:5px;color:var(--text2)}
+.seg span.on{background:var(--bg);color:var(--text);box-shadow:0 1px 2px #0002}
+.search{margin-left:auto;width:200px;height:28px;border-radius:7px;background:var(--bg);border:1px solid var(--line);padding:5px 10px;color:var(--text2)}
+.main{flex:1;display:flex;min-height:0}
+.sidebar{width:208px;background:var(--sidebar);border-right:1px solid var(--line);padding:10px 8px;overflow:hidden}
+.sidebar h4{font-size:11px;font-weight:600;color:var(--text2);margin:12px 8px 4px}
+.sidebar h4:first-child{margin-top:2px}
+.sitem{display:flex;align-items:center;gap:8px;padding:4px 8px;border-radius:6px}
+.sitem.on{background:var(--sel-inactive)}
+.dot{width:12px;height:12px;border-radius:3px;background:var(--accent)}
+.dot.g{background:#8e8e93}.dot.net{background:var(--ok);border-radius:50%}.dot.o{background:var(--warn)}
+.grid{flex:1;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:2px;background:var(--pane-gap);min-width:0}
+.pane{background:var(--bg);display:flex;flex-direction:column;min-width:0;min-height:0;position:relative}
+.pane.focus{box-shadow:inset 0 0 0 2px var(--accent)}
+.pane.target::after{content:"복사 대상";position:absolute;right:8px;top:6px;font-size:10px;color:var(--accent);background:var(--accent-soft);padding:1px 6px;border-radius:8px}
+.tabs{display:flex;gap:2px;padding:4px 6px 0;background:var(--toolbar);border-bottom:1px solid var(--line);height:28px}
+.tab{padding:3px 12px;border-radius:6px 6px 0 0;color:var(--text2);max-width:150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tab.on{background:var(--bg);color:var(--text);border:1px solid var(--line);border-bottom-color:var(--bg);margin-bottom:-1px}
+.crumb{padding:5px 10px;color:var(--text2);border-bottom:1px solid var(--line);font-size:12px;display:flex;gap:6px;align-items:center}
+.crumb b{color:var(--text);font-weight:500}
+.badge{font-size:10px;background:var(--accent-soft);color:var(--accent);padding:0 6px;border-radius:8px}
+.list{flex:1;overflow:hidden;font-variant-numeric:tabular-nums}
+.row{display:grid;grid-template-columns:1fr 70px 96px;gap:8px;padding:3px 10px;align-items:center}
+.row.head{color:var(--text2);font-size:11px;border-bottom:1px solid var(--line);padding:4px 10px}
+.row:nth-child(odd):not(.head){background:var(--bg-alt)}
+.row.sel{background:var(--accent)!important;color:#fff}
+.row.sel .m{color:#ffffffcc}
+.row.selin{background:var(--sel-inactive)!important}
+.name{display:flex;gap:8px;align-items:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ic{width:14px;height:11px;border-radius:2px;background:#5ba8f5;flex:none}
+.ic.f{width:11px;height:14px;background:#c7c7cc}
+.m{color:var(--text2);text-align:right}
+.status{height:26px;background:var(--toolbar);border-top:1px solid var(--line);display:flex;align-items:center;padding:0 12px;gap:16px;color:var(--text2);font-size:12px}
+.prog{width:140px;height:5px;border-radius:3px;background:var(--sel-inactive);overflow:hidden}
+.prog i{display:block;width:62%;height:100%;background:var(--accent)}
+.sp{flex:1}
+.toggle{cursor:pointer;padding:2px 8px;border:1px solid var(--line);border-radius:6px}
+</style>
+</head>
+<body>
+<div class="titlebar"><span class="name">topa</span><span class="sp"></span>
+  <span class="toggle" onclick="document.body.classList.toggle('dark')">라이트/다크</span>
+  <span class="winbtn">—</span><span class="winbtn">▢</span><span class="winbtn">✕</span></div>
+<div class="toolbar">
+  <span class="ibtn">‹</span><span class="ibtn">›</span><span class="ibtn">↑</span>
+  <div class="seg"><span class="on">목록</span><span>아이콘</span><span>갤러리</span></div>
+  <span class="ibtn on" title="분할">▦</span><span class="ibtn">⇄</span>
+  <div class="search">검색</div>
+</div>
+<div class="main">
+  <div class="sidebar">
+    <h4>즐겨찾기</h4>
+    <div class="sitem"><i class="dot"></i>바탕 화면</div>
+    <div class="sitem on"><i class="dot"></i>문서</div>
+    <div class="sitem"><i class="dot"></i>다운로드</div>
+    <div class="sitem"><i class="dot"></i>사진</div>
+    <h4>위치</h4>
+    <div class="sitem"><i class="dot g"></i>로컬 디스크 (C:)</div>
+    <div class="sitem"><i class="dot g"></i>데이터 (D:)</div>
+    <h4>네트워크</h4>
+    <div class="sitem"><i class="dot net"></i>build-server · SFTP</div>
+    <div class="sitem"><i class="dot net"></i>nas · FTP</div>
+    <div class="sitem"><i class="dot o"></i>새 연결…</div>
+    <h4>레이아웃</h4>
+    <div class="sitem">▦ 2×2 (현재)</div>
+    <div class="sitem">▥ 3열</div>
+    <div class="sitem">▤ 위아래 2행</div>
+  </div>
+  <div class="grid">
+    <!-- 패널 1 -->
+    <div class="pane focus">
+      <div class="tabs"><div class="tab on">문서</div><div class="tab">다운로드</div><div class="tab">+</div></div>
+      <div class="crumb"><span>C:</span>›<span>Users</span>›<b>문서</b></div>
+      <div class="list">
+        <div class="row head"><span>이름</span><span class="m">크기</span><span class="m">수정한 날짜</span></div>
+        <div class="row"><span class="name"><i class="ic"></i>기획서</span><span class="m">—</span><span class="m">오늘 09:12</span></div>
+        <div class="row sel"><span class="name"><i class="ic"></i>디자인</span><span class="m">—</span><span class="m">어제</span></div>
+        <div class="row"><span class="name"><i class="ic"></i>영수증</span><span class="m">—</span><span class="m">12월 3일</span></div>
+        <div class="row"><span class="name"><i class="ic f"></i>회의록_1215.md</span><span class="m">4 KB</span><span class="m">12월 15일</span></div>
+        <div class="row"><span class="name"><i class="ic f"></i>일정표.xlsx</span><span class="m">38 KB</span><span class="m">12월 10일</span></div>
+        <div class="row"><span class="name"><i class="ic f"></i>계약서.pdf</span><span class="m">1.2 MB</span><span class="m">11월 28일</span></div>
+      </div>
+    </div>
+    <!-- 패널 2: 복사 대상 -->
+    <div class="pane target">
+      <div class="tabs"><div class="tab on">D:\백업</div></div>
+      <div class="crumb"><span>D:</span>›<b>백업</b></div>
+      <div class="list">
+        <div class="row head"><span>이름</span><span class="m">크기</span><span class="m">수정한 날짜</span></div>
+        <div class="row"><span class="name"><i class="ic"></i>2025-11</span><span class="m">—</span><span class="m">11월 30일</span></div>
+        <div class="row"><span class="name"><i class="ic"></i>2025-12</span><span class="m">—</span><span class="m">어제</span></div>
+        <div class="row selin"><span class="name"><i class="ic f"></i>사진_모음.zip</span><span class="m">812 MB</span><span class="m">12월 1일</span></div>
+        <div class="row"><span class="name"><i class="ic f"></i>설정_백업.json</span><span class="m">12 KB</span><span class="m">12월 8일</span></div>
+      </div>
+    </div>
+    <!-- 패널 3: SFTP -->
+    <div class="pane">
+      <div class="tabs"><div class="tab on">build-server</div><div class="tab">nas</div></div>
+      <div class="crumb"><span class="badge">SFTP</span><span>build-server</span>›<span>home</span>›<b>deploy</b></div>
+      <div class="list">
+        <div class="row head"><span>이름</span><span class="m">크기</span><span class="m">수정한 날짜</span></div>
+        <div class="row"><span class="name"><i class="ic"></i>releases</span><span class="m">—</span><span class="m">오늘 08:40</span></div>
+        <div class="row"><span class="name"><i class="ic"></i>logs</span><span class="m">—</span><span class="m">오늘 09:30</span></div>
+        <div class="row"><span class="name"><i class="ic f"></i>app-1.4.2.tar.gz</span><span class="m">52 MB</span><span class="m">오늘 08:40</span></div>
+        <div class="row"><span class="name"><i class="ic f"></i>deploy.sh</span><span class="m">2 KB</span><span class="m">12월 9일</span></div>
+      </div>
+    </div>
+    <!-- 패널 4 -->
+    <div class="pane">
+      <div class="tabs"><div class="tab on">사진</div></div>
+      <div class="crumb"><span>C:</span>›<span>Users</span>›<b>사진</b></div>
+      <div class="list">
+        <div class="row head"><span>이름</span><span class="m">크기</span><span class="m">수정한 날짜</span></div>
+        <div class="row"><span class="name"><i class="ic"></i>여행</span><span class="m">—</span><span class="m">12월 12일</span></div>
+        <div class="row"><span class="name"><i class="ic f"></i>IMG_2041.jpg</span><span class="m">3.4 MB</span><span class="m">12월 12일</span></div>
+        <div class="row"><span class="name"><i class="ic f"></i>IMG_2042.jpg</span><span class="m">3.1 MB</span><span class="m">12월 12일</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="status"><span>6개 항목 · 1개 선택</span><span class="sp"></span>
+  <span>app-1.4.2.tar.gz 업로드 중 62%</span><div class="prog"><i></i></div><span>3.2 MB/s</span></div>
+</body>
+</html>
