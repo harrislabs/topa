@@ -1,0 +1,17 @@
+[package]
+name = "topa-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "topa"
+path = "src/main.rs"
+
+[dependencies]
+topa-core.workspace = true
+topa-platform.workspace = true
+
+[lints]
+workspace = true

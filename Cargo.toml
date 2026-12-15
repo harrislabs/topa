@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/topa-core", "crates/topa-platform", "crates/topa-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+topa-core = { path = "crates/topa-core" }
+topa-platform = { path = "crates/topa-platform" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
