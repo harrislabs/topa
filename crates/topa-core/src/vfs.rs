@@ -3,7 +3,10 @@
 //! 지금은 동기 목록 조회만 정의한다. 비동기 전환, 전송 큐, 쓰기 연산은
 //! 원격(SFTP/FTP) 설계를 정한 뒤 확장한다.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
 
 /// 저장소 위치. `scheme://path` 형태의 문자열로 표현한다. 예: `local://C:\Users`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -32,6 +35,56 @@ impl Location {
     /// `scheme://` 뒤의 경로 부분.
     pub fn path(&self) -> &str {
         self.uri.split_once("://").map_or(self.uri.as_str(), |(_, path)| path)
+    }
+
+    /// 원격 위치의 `user@host:port` 부분. 로컬이면 빈 문자열.
+    pub fn authority(&self) -> &str {
+        if self.scheme() == "local" {
+            return "";
+        }
+        self.path().split_once('/').map_or(self.path(), |(auth, _)| auth)
+    }
+
+    /// 원격 위치의 `/` 로 시작하는 경로 부분. 로컬이면 `path()` 와 같다.
+    pub fn remote_path(&self) -> &str {
+        if self.scheme() == "local" {
+            return self.path();
+        }
+        self.path().find('/').map_or("/", |i| &self.path()[i..])
+    }
+
+    /// 위치 바로 아래의 항목.
+    pub fn join(&self, name: &str) -> Self {
+        if self.scheme() == "local" {
+            let joined = Path::new(self.path()).join(name);
+            return Self::local(&joined.to_string_lossy());
+        }
+        let base = self.remote_path().trim_end_matches('/');
+        Self::new(format!("{}://{}{}/{}", self.scheme(), self.authority(), base, name))
+    }
+
+    /// 상위 위치. 더 올라갈 곳이 없으면 `None`.
+    pub fn parent(&self) -> Option<Self> {
+        if self.scheme() == "local" {
+            return Path::new(self.path())
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| Self::local(&p.to_string_lossy()));
+        }
+        let path = self.remote_path().trim_end_matches('/');
+        let idx = path.rfind('/')?;
+        let parent = &path[..idx.max(1)];
+        Some(Self::new(format!("{}://{}{}", self.scheme(), self.authority(), parent)))
+    }
+
+    /// 화면에 표시할 마지막 이름. 루트이면 호스트 또는 경로 전체.
+    pub fn display_name(&self) -> String {
+        let path = if self.scheme() == "local" { self.path() } else { self.remote_path() };
+        let name = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+        if name.is_empty() && self.scheme() != "local" {
+            return self.authority().rsplit('@').next().unwrap_or("/").to_string();
+        }
+        if name.is_empty() { "/".to_string() } else { name.to_string() }
     }
 }
 
@@ -67,7 +120,27 @@ impl fmt::Display for VfsError {
 
 impl std::error::Error for VfsError {}
 
-pub trait Vfs {
+/// scheme 별 `Vfs` 구현을 모아 위치에 맞는 것을 찾아 준다.
+#[derive(Default, Clone)]
+pub struct VfsRegistry {
+    map: HashMap<String, Arc<dyn Vfs>>,
+}
+
+impl VfsRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, vfs: Arc<dyn Vfs>) {
+        self.map.insert(vfs.scheme().to_string(), vfs);
+    }
+
+    pub fn get(&self, location: &Location) -> Option<Arc<dyn Vfs>> {
+        self.map.get(location.scheme()).cloned()
+    }
+}
+
+pub trait Vfs: Send + Sync {
     /// 이 구현이 처리하는 scheme. 예: `local`, `sftp`.
     fn scheme(&self) -> &str;
 
@@ -83,6 +156,32 @@ mod tests {
         let loc = Location::new("sftp://host/home/a");
         assert_eq!(loc.scheme(), "sftp");
         assert_eq!(loc.path(), "host/home/a");
+    }
+
+    #[test]
+    fn remote_join_parent_and_names() {
+        let root = Location::new("ftp://demo@host:21/");
+        assert_eq!(root.authority(), "demo@host:21");
+        assert_eq!(root.remote_path(), "/");
+        assert_eq!(root.parent(), None);
+        assert_eq!(root.display_name(), "host:21");
+
+        let pub_dir = root.join("pub");
+        assert_eq!(pub_dir.as_str(), "ftp://demo@host:21/pub");
+        let rel = pub_dir.join("releases");
+        assert_eq!(rel.as_str(), "ftp://demo@host:21/pub/releases");
+        assert_eq!(rel.display_name(), "releases");
+        assert_eq!(rel.parent().unwrap(), pub_dir);
+        assert_eq!(pub_dir.parent().unwrap(), root);
+    }
+
+    #[test]
+    fn local_join_and_parent() {
+        let loc = Location::local("/Users/a");
+        assert_eq!(loc.join("b").path(), "/Users/a/b");
+        assert_eq!(loc.parent().unwrap().path(), "/Users");
+        assert_eq!(Location::local("/").parent(), None);
+        assert_eq!(loc.display_name(), "a");
     }
 
     #[test]

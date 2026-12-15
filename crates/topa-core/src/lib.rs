@@ -4,4 +4,4 @@ pub mod layout;
 pub mod vfs;
 
 pub use layout::{Axis, Child, Layout, LayoutNode, Pane, PaneId, Tab};
-pub use vfs::{Entry, EntryKind, Location, Vfs, VfsError};
+pub use vfs::{Entry, EntryKind, Location, Vfs, VfsError, VfsRegistry};

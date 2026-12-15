@@ -21,7 +21,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| view::TopaView::new(theme::Theme::from_env())),
+            |_, cx| cx.new(|cx| view::TopaView::new(theme::Theme::from_env(), cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

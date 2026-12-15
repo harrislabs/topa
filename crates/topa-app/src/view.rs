@@ -2,30 +2,94 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, MouseButton, ParentElement, Render, Rgba,
-    Styled, Window, WindowControlArea, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, prelude::*,
+    px, rgb, rgba,
 };
-use topa_core::{Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Vfs};
+use topa_core::{
+    Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, VfsRegistry,
+};
 use topa_platform::LocalVfs;
+use topa_remote::{FtpProfile, FtpVfs};
 
 use crate::preset::Preset;
 use crate::theme::Theme;
 
 const MAX_ROWS: usize = 300;
+const ERROR_COLOR: u32 = 0xd92d20;
+
+/// 패널 하나의 목록 상태.
+enum PaneData {
+    Loading,
+    Ready(Vec<Entry>),
+    Failed(String),
+}
+
+struct Field {
+    label: &'static str,
+    value: String,
+    secret: bool,
+}
+
+/// FTP 접속 입력 창의 상태.
+struct ConnectForm {
+    fields: [Field; 4],
+    active: usize,
+    error: Option<String>,
+    busy: bool,
+}
+
+impl ConnectForm {
+    fn new() -> Self {
+        let field = |label, value: &str, secret| Field { label, value: value.into(), secret };
+        Self {
+            fields: [
+                field("호스트", "", false),
+                field("포트", "21", false),
+                field("사용자", "", false),
+                field("비밀번호", "", true),
+            ],
+            active: 0,
+            error: None,
+            busy: false,
+        }
+    }
+
+    fn profile(&self) -> Result<FtpProfile, String> {
+        let host = self.fields[0].value.trim().to_string();
+        if host.is_empty() {
+            return Err("호스트를 입력하세요".into());
+        }
+        let port = self.fields[1]
+            .value
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "포트는 1~65535 사이 숫자여야 합니다".to_string())?;
+        let user = self.fields[2].value.trim().to_string();
+        let user = if user.is_empty() { "anonymous".to_string() } else { user };
+        Ok(FtpProfile { host, port, user, password: self.fields[3].value.clone() })
+    }
+}
 
 pub struct TopaView {
     theme: Theme,
     preset: Preset,
     layout: Layout,
     dirs: Vec<PathBuf>,
-    entries: HashMap<PaneId, Vec<Entry>>,
+    data: HashMap<PaneId, PaneData>,
+    selected: HashMap<PaneId, usize>,
+    registry: VfsRegistry,
+    ftp: Arc<FtpVfs>,
     home: PathBuf,
+    form: Option<ConnectForm>,
+    form_focus: FocusHandle,
 }
 
 impl TopaView {
-    pub fn new(theme: Theme) -> Self {
+    pub fn new(theme: Theme, cx: &mut Context<Self>) -> Self {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
@@ -38,41 +102,170 @@ impl TopaView {
         if dirs.is_empty() {
             dirs.push(PathBuf::from("."));
         }
+        let ftp = Arc::new(FtpVfs::new());
+        let mut registry = VfsRegistry::new();
+        registry.register(Arc::new(LocalVfs));
+        registry.register(ftp.clone());
+
         let mut view = Self {
             theme,
             preset: Preset::Grid,
             layout: Layout::single(Location::local(".")),
             dirs,
-            entries: HashMap::new(),
+            data: HashMap::new(),
+            selected: HashMap::new(),
+            registry,
+            ftp,
             home,
+            form: None,
+            form_focus: cx.focus_handle(),
         };
-        view.apply_preset(Preset::Grid);
+        view.apply_preset(Preset::Grid, cx);
         view
     }
 
-    fn apply_preset(&mut self, preset: Preset) {
+    // ---- 상태 변경 ----
+
+    fn apply_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
         self.preset = preset;
         self.layout = preset.build(Location::local("."));
+        self.data.clear();
+        self.selected.clear();
         for (i, id) in self.layout.pane_ids().into_iter().enumerate() {
             let dir = &self.dirs[i % self.dirs.len()];
             if let Some(pane) = self.layout.pane_mut(id) {
                 pane.tabs[0].location = Location::local(&dir.to_string_lossy());
             }
+            self.load(id, cx);
         }
-        self.refresh();
     }
 
-    fn refresh(&mut self) {
-        self.entries.clear();
-        for id in self.layout.pane_ids() {
-            let Some(pane) = self.layout.pane_mut(id) else { continue };
-            let loc = pane.active_tab().location.clone();
-            let mut list = LocalVfs.list(&loc).unwrap_or_default();
-            list.retain(|e| !e.name.starts_with('.'));
-            list.sort_by_key(|e| (e.kind != EntryKind::Dir, e.name.to_lowercase()));
-            list.truncate(MAX_ROWS);
-            self.entries.insert(id, list);
+    fn pane_location(&self, id: PaneId) -> Option<Location> {
+        self.layout.pane(id).map(|p| p.active_tab().location.clone())
+    }
+
+    /// 패널의 현재 위치 목록을 백그라운드에서 읽어 온다. 읽는 동안 화면은 멈추지 않는다.
+    fn load(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        let Some(loc) = self.pane_location(id) else { return };
+        self.selected.remove(&id);
+        let Some(vfs) = self.registry.get(&loc) else {
+            self.data.insert(id, PaneData::Failed("지원하지 않는 위치입니다".into()));
+            return;
+        };
+        self.data.insert(id, PaneData::Loading);
+        cx.spawn(async move |this, cx| {
+            let requested = loc.clone();
+            let result = cx.background_executor().spawn(async move { vfs.list(&requested) }).await;
+            this.update(cx, |this, cx| {
+                // 기다리는 사이 다른 곳으로 이동했다면 오래된 결과는 버린다.
+                if this.pane_location(id).as_ref() != Some(&loc) {
+                    return;
+                }
+                let state = match result {
+                    Ok(mut list) => {
+                        list.retain(|e| !e.name.starts_with('.'));
+                        list.sort_by_key(|e| (e.kind != EntryKind::Dir, e.name.to_lowercase()));
+                        list.truncate(MAX_ROWS);
+                        PaneData::Ready(list)
+                    }
+                    Err(err) => PaneData::Failed(err.to_string()),
+                };
+                this.data.insert(id, state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn navigate(&mut self, id: PaneId, location: Location, cx: &mut Context<Self>) {
+        if let Some(pane) = self.layout.pane_mut(id) {
+            let active = pane.active;
+            pane.tabs[active].location = location;
         }
+        self.load(id, cx);
+        cx.notify();
+    }
+
+    fn go_up(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        if let Some(parent) = self.pane_location(id).and_then(|l| l.parent()) {
+            self.navigate(id, parent, cx);
+        }
+    }
+
+    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = Some(ConnectForm::new());
+        self.form_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn submit_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut() else { return };
+        if form.busy {
+            return;
+        }
+        let profile = match form.profile() {
+            Ok(p) => p,
+            Err(msg) => {
+                form.error = Some(msg);
+                return;
+            }
+        };
+        form.busy = true;
+        form.error = None;
+        let ftp = self.ftp.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { ftp.connect(profile) }).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(root) => {
+                        this.form = None;
+                        let focus = this.layout.focus();
+                        this.navigate(focus, root, cx);
+                    }
+                    Err(err) => {
+                        if let Some(form) = this.form.as_mut() {
+                            form.busy = false;
+                            form.error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_form_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_mut() else { return };
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        match key {
+            "escape" => self.form = None,
+            "enter" => self.submit_form(cx),
+            "tab" => {
+                let n = form.fields.len();
+                form.active = (form.active + if mods.shift { n - 1 } else { 1 }) % n;
+            }
+            "backspace" => {
+                form.fields[form.active].value.pop();
+            }
+            "v" if mods.platform || mods.control => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let text = text.replace(['\r', '\n'], "");
+                    form.fields[form.active].value.push_str(&text);
+                }
+            }
+            _ if mods.platform || mods.control => {}
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char {
+                    form.fields[form.active].value.push_str(ch);
+                }
+            }
+        }
+        cx.notify();
     }
 
     // ---- 타이틀바 ----
@@ -108,7 +301,7 @@ impl TopaView {
                     .text_color(t.text2)
                     .hover(|d| {
                         if area == WindowControlArea::Close {
-                            d.bg(gpui::rgb(0xe81123)).text_color(gpui::rgb(0xffffff))
+                            d.bg(rgb(0xe81123)).text_color(rgb(0xffffff))
                         } else {
                             d.bg(t.sel_inactive)
                         }
@@ -154,7 +347,7 @@ impl TopaView {
             .when(on, |d| d.bg(t.accent_soft))
             .hover(|d| d.bg(t.sel_inactive))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.apply_preset(preset);
+                this.apply_preset(preset, cx);
                 cx.notify();
             }))
             .child(icon)
@@ -166,6 +359,25 @@ impl TopaView {
         for p in Preset::ALL {
             icons = icons.child(self.layout_icon(p, cx));
         }
+        let can_up = self
+            .pane_location(self.layout.focus())
+            .is_some_and(|l| l.parent().is_some());
+        let up = div()
+            .id("go-up")
+            .w(px(28.0))
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .text_color(if can_up { t.text } else { t.text2 })
+            .when(can_up, |d| {
+                d.hover(|d| d.bg(t.sel_inactive)).on_click(cx.listener(|this, _, _, cx| {
+                    let focus = this.layout.focus();
+                    this.go_up(focus, cx);
+                }))
+            })
+            .child("↑");
         div()
             .h(px(42.0))
             .flex_none()
@@ -176,7 +388,7 @@ impl TopaView {
             .bg(t.toolbar)
             .border_b_1()
             .border_color(t.line)
-            .child(div().text_color(t.text2).child("‹   ›   ↑"))
+            .child(up)
             .child(
                 div()
                     .flex()
@@ -201,7 +413,7 @@ impl TopaView {
 
     // ---- 사이드바 ----
 
-    fn sidebar(&self) -> impl IntoElement {
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let heading = |s: &str| {
             div()
@@ -213,27 +425,51 @@ impl TopaView {
                 .text_color(t.text2)
                 .child(s.to_string())
         };
-        let item = |name: String, color: Rgba, on: bool| {
+        let item = |id: String, name: String, color: Rgba| {
             div()
+                .id(id)
                 .flex()
                 .items_center()
                 .gap(px(8.0))
                 .px(px(8.0))
                 .py(px(4.0))
                 .rounded(px(6.0))
-                .when(on, |d| d.bg(t.sel_inactive))
+                .hover(|d| d.bg(t.sel_inactive))
                 .child(div().w(px(12.0)).h(px(12.0)).rounded(px(3.0)).bg(color))
                 .child(name)
         };
+
         let mut favorites = div().flex().flex_col();
-        for d in &self.dirs {
+        for (i, d) in self.dirs.iter().enumerate() {
             let name = if *d == self.home {
                 "홈".to_string()
             } else {
                 d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             };
-            favorites = favorites.child(item(name, t.accent, false));
+            let loc = Location::local(&d.to_string_lossy());
+            favorites = favorites.child(item(format!("fav-{i}"), name, t.accent).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    let focus = this.layout.focus();
+                    this.navigate(focus, loc.clone(), cx);
+                }),
+            ));
         }
+
+        let mut network = div().flex().flex_col();
+        for (i, (authority, root)) in self.ftp.connections().into_iter().enumerate() {
+            let label = format!("{} · FTP", authority.rsplit('@').next().unwrap_or(&authority));
+            network = network.child(item(format!("ftp-{i}"), label, rgb(0x2fa84f)).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    let focus = this.layout.focus();
+                    this.navigate(focus, root.clone(), cx);
+                }),
+            ));
+        }
+        network = network.child(
+            item("ftp-new".into(), "새 FTP 연결…".into(), rgb(0xe08a00))
+                .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
+        );
+
         div()
             .w(px(208.0))
             .flex_none()
@@ -245,8 +481,8 @@ impl TopaView {
             .border_color(t.line)
             .child(heading("즐겨찾기"))
             .child(favorites)
-            .child(heading("위치"))
-            .child(item("로컬 디스크".into(), rgb_gray(), false))
+            .child(heading("네트워크"))
+            .child(network)
     }
 
     // ---- 분할 트리 ----
@@ -282,9 +518,9 @@ impl TopaView {
         let focused = self.layout.focus() == id;
         let target = !focused && self.layout.copy_target() == Some(id);
         let loc = pane.active_tab().location.clone();
-        let path = loc.path().to_string();
+        let is_remote = loc.scheme() != "local";
+        let path = if is_remote { loc.remote_path() } else { loc.path() };
         let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
-        let title = parts.last().copied().unwrap_or("/").to_string();
 
         let mut crumb = div()
             .flex()
@@ -297,6 +533,23 @@ impl TopaView {
             .border_b_1()
             .border_color(t.line)
             .overflow_hidden();
+        if is_remote {
+            let host = loc.authority().rsplit('@').next().unwrap_or("").to_string();
+            crumb = crumb
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .rounded(px(8.0))
+                        .text_size(px(10.0))
+                        .bg(t.accent_soft)
+                        .text_color(t.accent)
+                        .child(loc.scheme().to_uppercase()),
+                )
+                .child(div().when(parts.is_empty(), |d| d.text_color(t.text)).child(host));
+            if !parts.is_empty() {
+                crumb = crumb.child("›");
+            }
+        }
         let n = parts.len();
         for (i, part) in parts.iter().enumerate().skip(n.saturating_sub(4)) {
             if i + 1 == n {
@@ -325,7 +578,7 @@ impl TopaView {
                     .border_b_0()
                     .border_color(t.line)
                     .text_color(t.text)
-                    .child(title),
+                    .child(loc.display_name()),
             );
 
         let header = div()
@@ -340,35 +593,72 @@ impl TopaView {
             .child(div().w(px(80.0)).flex_none().flex().justify_end().child("크기"));
 
         let mut list = div().flex().flex_col().flex_1().overflow_hidden().child(header);
-        for (i, e) in self.entries.get(&id).into_iter().flatten().enumerate() {
-            let is_dir = e.kind == EntryKind::Dir;
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .when(i % 2 == 1, |d| d.bg(t.bg_alt))
-                    .child(
+        let notice = |text: String, color: Rgba| {
+            div().px(px(12.0)).py(px(10.0)).text_color(color).child(text)
+        };
+        match self.data.get(&id) {
+            None | Some(PaneData::Loading) => {
+                list = list.child(notice("불러오는 중…".into(), t.text2));
+            }
+            Some(PaneData::Failed(msg)) => {
+                list = list.child(notice(msg.clone(), rgb(ERROR_COLOR)));
+            }
+            Some(PaneData::Ready(entries)) if entries.is_empty() => {
+                list = list.child(notice("비어 있음".into(), t.text2));
+            }
+            Some(PaneData::Ready(entries)) => {
+                let selected = self.selected.get(&id).copied();
+                for (i, e) in entries.iter().enumerate() {
+                    let is_dir = e.kind == EntryKind::Dir;
+                    let sel = selected == Some(i);
+                    let (row_bg, row_fg, meta_fg) = match (sel, focused) {
+                        (true, true) => (Some(t.accent), rgb(0xffffff), rgba(0xffffffcc)),
+                        (true, false) => (Some(t.sel_inactive), t.text, t.text2),
+                        _ if i % 2 == 1 => (Some(t.bg_alt), t.text, t.text2),
+                        _ => (None, t.text, t.text2),
+                    };
+                    let name = e.name.clone();
+                    list = list.child(
                         div()
-                            .w(px(if is_dir { 14.0 } else { 11.0 }))
-                            .h(px(if is_dir { 11.0 } else { 14.0 }))
-                            .flex_none()
-                            .rounded(px(2.0))
-                            .bg(if is_dir { t.folder } else { t.file }),
-                    )
-                    .child(div().flex_1().truncate().child(e.name.clone()))
-                    .child(
-                        div()
-                            .w(px(80.0))
-                            .flex_none()
+                            .id(("row", id as usize * 100_000 + i))
                             .flex()
-                            .justify_end()
-                            .text_color(t.text2)
-                            .child(if is_dir { "—".to_string() } else { human_size(e.size) }),
-                    ),
-            );
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .text_color(row_fg)
+                            .when_some(row_bg, |d, bg| d.bg(bg))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                this.layout.set_focus(id);
+                                this.selected.insert(id, i);
+                                if ev.click_count() >= 2 && is_dir {
+                                    if let Some(loc) = this.pane_location(id) {
+                                        this.navigate(id, loc.join(&name), cx);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(if is_dir { 14.0 } else { 11.0 }))
+                                    .h(px(if is_dir { 11.0 } else { 14.0 }))
+                                    .flex_none()
+                                    .rounded(px(2.0))
+                                    .bg(if is_dir { t.folder } else { t.file }),
+                            )
+                            .child(div().flex_1().truncate().child(e.name.clone()))
+                            .child(
+                                div()
+                                    .w(px(80.0))
+                                    .flex_none()
+                                    .flex()
+                                    .justify_end()
+                                    .text_color(meta_fg)
+                                    .child(if is_dir { "—".to_string() } else { human_size(e.size) }),
+                            ),
+                    );
+                }
+            }
         }
 
         div()
@@ -404,10 +694,94 @@ impl TopaView {
                 )
             })
     }
-}
 
-fn rgb_gray() -> Rgba {
-    gpui::rgb(0x8e8e93)
+    // ---- 접속 창 ----
+
+    fn connect_dialog(&self, form: &ConnectForm, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let mut card = div()
+            .id("connect-card")
+            .track_focus(&self.form_focus)
+            .on_key_down(cx.listener(Self::on_form_key))
+            .w(px(360.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(18.0))
+            .rounded(px(10.0))
+            .bg(t.bg)
+            .border_1()
+            .border_color(t.line)
+            .shadow_lg()
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.0)).child("FTP 연결"));
+
+        for (i, f) in form.fields.iter().enumerate() {
+            let active = form.active == i;
+            let shown = if f.secret { "•".repeat(f.value.chars().count()) } else { f.value.clone() };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(div().w(px(64.0)).text_color(t.text2).child(f.label))
+                    .child(
+                        div()
+                            .id(("field", i))
+                            .flex_1()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .bg(t.bg_alt)
+                            .border_1()
+                            .border_color(if active { t.accent } else { t.line })
+                            .overflow_hidden()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(form) = this.form.as_mut() {
+                                    form.active = i;
+                                }
+                                this.form_focus.focus(window, cx);
+                                cx.notify();
+                            }))
+                            .child(shown)
+                            .when(active, |d| d.child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))),
+                    ),
+            );
+        }
+
+        if let Some(err) = &form.error {
+            card = card.child(div().text_size(px(12.0)).text_color(rgb(ERROR_COLOR)).child(err.clone()));
+        }
+
+        let button = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .px(px(14.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .when(primary, |d| d.bg(t.accent).text_color(rgb(0xffffff)))
+                .when(!primary, |d| d.bg(t.sel_inactive))
+                .child(label)
+        };
+        card.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(8.0))
+                .mt(px(4.0))
+                .child(button("form-cancel", "취소", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.form = None;
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    button("form-ok", if form.busy { "연결 중…" } else { "연결" }, true)
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_form(cx))),
+                ),
+        )
+    }
 }
 
 fn human_size(bytes: u64) -> String {
@@ -424,13 +798,28 @@ fn human_size(bytes: u64) -> String {
 impl Render for TopaView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let status = format!(
-            "패널 {}개 · 포커스 {}",
-            self.layout.pane_count(),
-            self.layout.focus() + 1
-        );
+        let focus = self.layout.focus();
+        let count = match self.data.get(&focus) {
+            Some(PaneData::Ready(list)) => format!("{}개 항목", list.len()),
+            Some(PaneData::Failed(_)) => "오류".to_string(),
+            _ => "불러오는 중".to_string(),
+        };
+        let status = format!("패널 {}개 · 포커스 {} · {}", self.layout.pane_count(), focus + 1, count);
         let root = self.node(self.layout.root(), cx);
+        let dialog = self.form.as_ref().map(|form| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000059))
+                .child(self.connect_dialog(form, cx))
+        });
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -444,7 +833,7 @@ impl Render for TopaView {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .child(self.sidebar())
+                    .child(self.sidebar(cx))
                     .child(div().flex_1().min_w(px(0.0)).child(root)),
             )
             .child(
@@ -461,5 +850,6 @@ impl Render for TopaView {
                     .text_color(t.text2)
                     .child(status),
             )
+            .children(dialog)
     }
 }

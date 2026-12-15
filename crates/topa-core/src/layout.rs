@@ -115,6 +115,10 @@ impl Layout {
         layout
     }
 
+    pub fn pane(&self, id: PaneId) -> Option<&Pane> {
+        find_pane(&self.root, id)
+    }
+
     /// 패널을 수정하기 위해 가져온다.
     pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
         find_pane_mut(&mut self.root, id)
@@ -181,6 +185,13 @@ impl Layout {
             self.focus = self.previous_focus.take().unwrap_or_else(|| self.pane_ids()[0]);
         }
         true
+    }
+}
+
+fn find_pane(node: &LayoutNode, id: PaneId) -> Option<&Pane> {
+    match node {
+        LayoutNode::Pane(p) => (p.id == id).then_some(p),
+        LayoutNode::Split { children, .. } => children.iter().find_map(|c| find_pane(&c.node, id)),
     }
 }
 
