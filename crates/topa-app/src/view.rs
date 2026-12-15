@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, Context, FontWeight, IntoElement, MouseButton, ParentElement, Render, Rgba,
-    Styled, Window, div, prelude::*, px,
+    Styled, Window, WindowControlArea, div, prelude::*, px,
 };
 use topa_core::{Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Vfs};
 use topa_platform::LocalVfs;
@@ -73,6 +73,53 @@ impl TopaView {
             list.truncate(MAX_ROWS);
             self.entries.insert(id, list);
         }
+    }
+
+    // ---- 타이틀바 ----
+
+    /// 직접 그리는 타이틀바. macOS 는 신호등 버튼이 왼쪽에 남고,
+    /// 그 밖의 OS 는 오른쪽에 최소화/최대화/닫기 버튼을 그린다.
+    fn titlebar(&self) -> impl IntoElement {
+        let t = self.theme;
+        let left_pad = if cfg!(target_os = "macos") { 92.0 } else { 12.0 };
+        let bar = div()
+            .window_control_area(WindowControlArea::Drag)
+            .h(px(36.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .pl(px(left_pad))
+            .bg(t.toolbar)
+            .border_b_1()
+            .border_color(t.line)
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("topa"))
+            .child(div().flex_1());
+        #[cfg(not(target_os = "macos"))]
+        let bar = {
+            let button = |id: &'static str, glyph: &'static str, area: WindowControlArea| {
+                div()
+                    .id(id)
+                    .window_control_area(area)
+                    .w(px(46.0))
+                    .h(px(36.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(t.text2)
+                    .hover(|d| {
+                        if area == WindowControlArea::Close {
+                            d.bg(gpui::rgb(0xe81123)).text_color(gpui::rgb(0xffffff))
+                        } else {
+                            d.bg(t.sel_inactive)
+                        }
+                    })
+                    .child(glyph)
+            };
+            bar.child(button("win-min", "—", WindowControlArea::Min))
+                .child(button("win-max", "▢", WindowControlArea::Max))
+                .child(button("win-close", "✕", WindowControlArea::Close))
+        };
+        bar
     }
 
     // ---- 툴바 ----
@@ -390,6 +437,7 @@ impl Render for TopaView {
             .bg(t.bg)
             .text_color(t.text)
             .text_size(px(13.0))
+            .child(self.titlebar())
             .child(self.toolbar(cx))
             .child(
                 div()

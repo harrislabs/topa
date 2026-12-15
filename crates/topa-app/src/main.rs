@@ -4,7 +4,7 @@ mod preset;
 mod theme;
 mod view;
 
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size};
 use gpui_platform::application;
 
 fn main() {
@@ -13,6 +13,12 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // 시스템 타이틀바를 숨기고 직접 그린다.
+                titlebar: Some(TitlebarOptions {
+                    title: Some("topa".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(12.0))),
+                }),
                 ..Default::default()
             },
             |_, cx| cx.new(|_| view::TopaView::new(theme::Theme::from_env())),
