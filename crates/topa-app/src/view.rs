@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, prelude::*,
+    MouseButton, MouseMoveEvent, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, prelude::*,
     px, rgb, rgba, uniform_list,
 };
 use topa_core::{
@@ -138,8 +138,20 @@ pub struct TopaView {
     form_focus: FocusHandle,
     /// 화면 전체 단축키를 받는 포커스.
     main_focus: FocusHandle,
-    sidebar_open: bool,
+    /// 사이드바를 아이콘 열로 접었는지.
+    sidebar_collapsed: bool,
+    /// 펼쳤을 때의 너비. 가장자리를 끌어 바꾼다.
+    sidebar_width: f32,
+    /// 사이드바 가장자리를 끌고 있는 중.
+    resizing: bool,
 }
+
+const SIDEBAR_DEFAULT: f32 = 208.0;
+const SIDEBAR_MIN: f32 = 160.0;
+const SIDEBAR_MAX: f32 = 420.0;
+const SIDEBAR_RAIL: f32 = 52.0;
+/// 끌다가 이 너비보다 좁아지면 아이콘 열로 접는다.
+const SIDEBAR_COLLAPSE_BELOW: f32 = (SIDEBAR_RAIL + SIDEBAR_MIN) / 2.0;
 
 impl TopaView {
     pub fn new(theme: Theme, cx: &mut Context<Self>) -> Self {
@@ -176,7 +188,9 @@ impl TopaView {
             form: None,
             form_focus: cx.focus_handle(),
             main_focus: cx.focus_handle(),
-            sidebar_open: true,
+            sidebar_collapsed: false,
+            sidebar_width: SIDEBAR_DEFAULT,
+            resizing: false,
         };
         view.apply_preset(Preset::Grid, cx);
         view
@@ -256,7 +270,22 @@ impl TopaView {
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_open = !self.sidebar_open;
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
+    /// 가장자리를 끄는 동안 마우스 위치로 너비를 정한다. 너무 좁아지면 접는다.
+    fn on_main_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.resizing {
+            return;
+        }
+        let x: f32 = event.position.x.into();
+        if x < SIDEBAR_COLLAPSE_BELOW {
+            self.sidebar_collapsed = true;
+        } else {
+            self.sidebar_collapsed = false;
+            self.sidebar_width = x.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        }
         cx.notify();
     }
 
@@ -482,7 +511,7 @@ impl TopaView {
                     .items_center()
                     .justify_center()
                     .rounded(px(6.0))
-                    .when(self.sidebar_open, |d| d.bg(t.sel_inactive))
+                    .when(!self.sidebar_collapsed, |d| d.bg(t.sel_inactive))
                     .hover(|d| d.bg(t.sel_inactive))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
                     .child("▥"),
@@ -514,28 +543,47 @@ impl TopaView {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let rail = self.sidebar_collapsed;
         let heading = |s: &str| {
-            div()
-                .mt(px(12.0))
-                .mb(px(4.0))
-                .px(px(8.0))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text2)
-                .child(s.to_string())
+            if rail {
+                // 접힌 상태에서는 제목 대신 가는 구분선만 둔다.
+                div().mt(px(8.0)).mb(px(6.0)).mx(px(8.0)).h(px(1.0)).bg(t.line)
+            } else {
+                div()
+                    .mt(px(12.0))
+                    .mb(px(4.0))
+                    .px(px(8.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text2)
+                    .child(s.to_string())
+            }
         };
-        let item = |id: String, name: String, color: Rgba| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .hover(|d| d.bg(t.sel_inactive))
-                .child(div().w(px(12.0)).h(px(12.0)).rounded(px(3.0)).bg(color))
-                .child(name)
+        // 펼치면 "아이콘 + 이름", 접으면 글자가 든 아이콘만 보인다.
+        let item = |id: String, name: String, glyph: String, color: Rgba| {
+            let base = div().id(id).flex().items_center().rounded(px(6.0)).hover(|d| d.bg(t.sel_inactive));
+            if rail {
+                base.justify_center().py(px(4.0)).child(
+                    div()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .bg(color)
+                        .text_color(rgb(0xffffff))
+                        .text_size(px(if glyph.chars().count() > 1 { 10.0 } else { 13.0 }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(glyph),
+                )
+            } else {
+                base.gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .child(div().w(px(12.0)).h(px(12.0)).flex_none().rounded(px(3.0)).bg(color))
+                    .child(div().flex_1().truncate().child(name))
+            }
         };
 
         let mut favorites = div().flex().flex_col();
@@ -546,7 +594,7 @@ impl TopaView {
                 d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             };
             let loc = Location::local(&d.to_string_lossy());
-            favorites = favorites.child(item(format!("fav-{i}"), name, t.accent).on_click(
+            favorites = favorites.child(item(format!("fav-{i}"), name.clone(), glyph_of(&name), t.accent).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, loc.clone(), cx);
@@ -557,7 +605,7 @@ impl TopaView {
         let mut network = div().flex().flex_col();
         for (i, (authority, root)) in self.ftp.connections().into_iter().enumerate() {
             let label = format!("{} · FTP", authority.rsplit('@').next().unwrap_or(&authority));
-            network = network.child(item(format!("ftp-{i}"), label, rgb(0x2fa84f)).on_click(
+            network = network.child(item(format!("ftp-{i}"), label, "F".into(), rgb(0x2fa84f)).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, root.clone(), cx);
@@ -566,7 +614,7 @@ impl TopaView {
         }
         for (i, (authority, root)) in self.sftp.connections().into_iter().enumerate() {
             let label = format!("{} · SFTP", authority.rsplit('@').next().unwrap_or(&authority));
-            network = network.child(item(format!("sftp-{i}"), label, rgb(0x2fa84f)).on_click(
+            network = network.child(item(format!("sftp-{i}"), label, "S".into(), rgb(0x2fa84f)).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, root.clone(), cx);
@@ -574,12 +622,14 @@ impl TopaView {
             ));
         }
         network = network.child(
-            item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), rgb(0xe08a00))
+            item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), "+".into(), rgb(0xe08a00))
                 .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
         );
 
+        let width = if rail { SIDEBAR_RAIL } else { self.sidebar_width };
         div()
-            .w(px(208.0))
+            .relative()
+            .w(px(width))
             .flex_none()
             .flex()
             .flex_col()
@@ -591,6 +641,24 @@ impl TopaView {
             .child(favorites)
             .child(heading("네트워크"))
             .child(network)
+            // 오른쪽 가장자리의 끌기 손잡이.
+            .child(
+                div()
+                    .id("sidebar-resize")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(-3.0))
+                    .w(px(6.0))
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.resizing = true;
+                            cx.notify();
+                        }),
+                    ),
+            )
     }
 
     // ---- 분할 트리 ----
@@ -945,6 +1013,14 @@ impl TopaView {
     }
 }
 
+/// 접힌 사이드바 아이콘에 넣을 글자(이름의 앞 세 글자).
+fn glyph_of(name: &str) -> String {
+    let mut chars = name.chars().take(3);
+    let mut out: String = chars.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    out.extend(chars);
+    out
+}
+
 fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut v = bytes as f64;
@@ -987,6 +1063,11 @@ impl Render for TopaView {
             .id("main")
             .track_focus(&self.main_focus)
             .on_key_down(cx.listener(Self::on_main_key))
+            .on_mouse_move(cx.listener(Self::on_main_mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.resizing = false),
+            )
             .relative()
             .size_full()
             .flex()
@@ -1001,7 +1082,7 @@ impl Render for TopaView {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .when(self.sidebar_open, |d| d.child(self.sidebar(cx)))
+                    .child(self.sidebar(cx))
                     .child(div().flex_1().min_w(px(0.0)).child(root)),
             )
             .child(
