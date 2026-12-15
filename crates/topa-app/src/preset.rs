@@ -24,6 +24,23 @@ impl Preset {
         Preset::MainTop,
     ];
 
+    /// 설정 파일에 적는 이름.
+    pub fn key(self) -> &'static str {
+        match self {
+            Preset::One => "one",
+            Preset::Cols2 => "cols2",
+            Preset::Cols3 => "cols3",
+            Preset::Rows2 => "rows2",
+            Preset::Grid => "grid",
+            Preset::MainLeft => "main_left",
+            Preset::MainTop => "main_top",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Preset> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
     pub fn build(self, location: Location) -> Layout {
         match self {
             Preset::One => Layout::single(location),
@@ -53,5 +70,18 @@ impl Preset {
             Preset::MainLeft => &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 0.5), (0.5, 0.5, 0.5, 0.5)],
             Preset::MainTop => &[(0.0, 0.0, 1.0, 0.5), (0.0, 0.5, 0.5, 0.5), (0.5, 0.5, 0.5, 0.5)],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_round_trip() {
+        for p in Preset::ALL {
+            assert_eq!(Preset::from_key(p.key()), Some(p));
+        }
+        assert_eq!(Preset::from_key("???"), None);
     }
 }

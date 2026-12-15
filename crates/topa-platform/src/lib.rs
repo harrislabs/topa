@@ -4,10 +4,12 @@
 //! 다른 OS 는 같은 인터페이스로 뒤따른다.
 
 pub mod local;
+pub mod settings;
 #[cfg(windows)]
 pub mod windows;
 
 pub use local::LocalVfs;
+pub use settings::Settings;
 
 /// 현재 빌드 대상 OS 이름.
 pub fn os_name() -> &'static str {

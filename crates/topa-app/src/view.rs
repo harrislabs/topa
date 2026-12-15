@@ -13,7 +13,7 @@ use gpui::{
 use topa_core::{
     Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, VfsRegistry,
 };
-use topa_platform::LocalVfs;
+use topa_platform::{LocalVfs, Settings};
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 
 use crate::preset::Preset;
@@ -146,7 +146,6 @@ pub struct TopaView {
     resizing: bool,
 }
 
-const SIDEBAR_DEFAULT: f32 = 208.0;
 const SIDEBAR_MIN: f32 = 160.0;
 const SIDEBAR_MAX: f32 = 420.0;
 const SIDEBAR_RAIL: f32 = 52.0;
@@ -167,6 +166,8 @@ impl TopaView {
         if dirs.is_empty() {
             dirs.push(PathBuf::from("."));
         }
+        let saved = Settings::load();
+        let preset = Preset::from_key(&saved.preset).unwrap_or(Preset::Grid);
         let ftp = Arc::new(FtpVfs::new());
         let mut registry = VfsRegistry::new();
         registry.register(Arc::new(LocalVfs));
@@ -176,7 +177,7 @@ impl TopaView {
 
         let mut view = Self {
             theme,
-            preset: Preset::Grid,
+            preset,
             layout: Layout::single(Location::local(".")),
             dirs,
             data: HashMap::new(),
@@ -188,11 +189,11 @@ impl TopaView {
             form: None,
             form_focus: cx.focus_handle(),
             main_focus: cx.focus_handle(),
-            sidebar_collapsed: false,
-            sidebar_width: SIDEBAR_DEFAULT,
+            sidebar_collapsed: saved.sidebar_collapsed,
+            sidebar_width: saved.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resizing: false,
         };
-        view.apply_preset(Preset::Grid, cx);
+        view.apply_preset(preset, cx);
         view
     }
 
@@ -271,7 +272,20 @@ impl TopaView {
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.persist();
         cx.notify();
+    }
+
+    /// 지금 상태를 설정 파일에 저장한다. 실패해도 앱 동작에는 영향이 없다.
+    fn persist(&self) {
+        let settings = Settings {
+            sidebar_collapsed: self.sidebar_collapsed,
+            sidebar_width: self.sidebar_width,
+            preset: self.preset.key().to_string(),
+        };
+        if let Err(err) = settings.save() {
+            eprintln!("설정을 저장하지 못했습니다: {err}");
+        }
     }
 
     /// 가장자리를 끄는 동안 마우스 위치로 너비를 정한다. 너무 좁아지면 접는다.
@@ -462,6 +476,7 @@ impl TopaView {
             .hover(|d| d.bg(t.sel_inactive))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.apply_preset(preset, cx);
+                this.persist();
                 cx.notify();
             }))
             .child(icon)
@@ -563,7 +578,10 @@ impl TopaView {
         let item = |id: String, name: String, glyph: String, color: Rgba| {
             let base = div().id(id).flex().items_center().rounded(px(6.0)).hover(|d| d.bg(t.sel_inactive));
             if rail {
-                base.justify_center().py(px(4.0)).child(
+                base.justify_center().py(px(4.0)).tooltip({
+                    let name = name.clone();
+                    move |_, cx| cx.new(|_| Tip(name.clone())).into()
+                }).child(
                     div()
                         .w(px(28.0))
                         .h(px(28.0))
@@ -1013,6 +1031,22 @@ impl TopaView {
     }
 }
 
+/// 마우스를 올렸을 때 나오는 짧은 설명.
+struct Tip(String);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x2b2b2e))
+            .text_color(rgb(0xffffff))
+            .text_size(px(12.0))
+            .child(self.0.clone())
+    }
+}
+
 /// 접힌 사이드바 아이콘에 넣을 글자(이름의 앞 세 글자).
 fn glyph_of(name: &str) -> String {
     let mut chars = name.chars().take(3);
@@ -1066,7 +1100,12 @@ impl Render for TopaView {
             .on_mouse_move(cx.listener(Self::on_main_mouse_move))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.resizing = false),
+                cx.listener(|this, _, _, _| {
+                    // 끌기가 끝나면 한 번만 저장한다.
+                    if std::mem::take(&mut this.resizing) {
+                        this.persist();
+                    }
+                }),
             )
             .relative()
             .size_full()
