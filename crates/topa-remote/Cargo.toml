@@ -8,6 +8,10 @@ publish.workspace = true
 [dependencies]
 topa-core.workspace = true
 suppaftp = "13.1.0"
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2"] }
+russh-sftp = "4.0.0"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+rand = "0.10"
 
 [lints]
 workspace = true

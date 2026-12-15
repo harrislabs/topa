@@ -13,7 +13,7 @@ use topa_core::{
     Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, VfsRegistry,
 };
 use topa_platform::LocalVfs;
-use topa_remote::{FtpProfile, FtpVfs};
+use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 
 use crate::preset::Preset;
 use crate::theme::Theme;
@@ -34,8 +34,37 @@ struct Field {
     secret: bool,
 }
 
-/// FTP 접속 입력 창의 상태.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proto {
+    Ftp,
+    Sftp,
+}
+
+impl Proto {
+    fn label(self) -> &'static str {
+        match self {
+            Proto::Ftp => "FTP",
+            Proto::Sftp => "SFTP",
+        }
+    }
+
+    fn default_port(self) -> &'static str {
+        match self {
+            Proto::Ftp => "21",
+            Proto::Sftp => "22",
+        }
+    }
+}
+
+/// 입력한 접속 정보.
+enum Target {
+    Ftp(FtpProfile),
+    Sftp(SftpProfile),
+}
+
+/// 접속 입력 창의 상태.
 struct ConnectForm {
+    proto: Proto,
     fields: [Field; 4],
     active: usize,
     error: Option<String>,
@@ -46,6 +75,7 @@ impl ConnectForm {
     fn new() -> Self {
         let field = |label, value: &str, secret| Field { label, value: value.into(), secret };
         Self {
+            proto: Proto::Ftp,
             fields: [
                 field("호스트", "", false),
                 field("포트", "21", false),
@@ -58,7 +88,15 @@ impl ConnectForm {
         }
     }
 
-    fn profile(&self) -> Result<FtpProfile, String> {
+    /// 프로토콜을 바꾸고, 포트가 이전 기본값 그대로면 새 기본값으로 바꾼다.
+    fn set_proto(&mut self, proto: Proto) {
+        if self.fields[1].value == self.proto.default_port() {
+            self.fields[1].value = proto.default_port().into();
+        }
+        self.proto = proto;
+    }
+
+    fn target(&self) -> Result<Target, String> {
         let host = self.fields[0].value.trim().to_string();
         if host.is_empty() {
             return Err("호스트를 입력하세요".into());
@@ -69,8 +107,19 @@ impl ConnectForm {
             .parse::<u16>()
             .map_err(|_| "포트는 1~65535 사이 숫자여야 합니다".to_string())?;
         let user = self.fields[2].value.trim().to_string();
-        let user = if user.is_empty() { "anonymous".to_string() } else { user };
-        Ok(FtpProfile { host, port, user, password: self.fields[3].value.clone() })
+        let password = self.fields[3].value.clone();
+        Ok(match self.proto {
+            Proto::Ftp => {
+                let user = if user.is_empty() { "anonymous".to_string() } else { user };
+                Target::Ftp(FtpProfile { host, port, user, password })
+            }
+            Proto::Sftp => {
+                if user.is_empty() {
+                    return Err("SFTP 는 사용자를 입력해야 합니다".into());
+                }
+                Target::Sftp(SftpProfile { host, port, user, password })
+            }
+        })
     }
 }
 
@@ -83,6 +132,7 @@ pub struct TopaView {
     selected: HashMap<PaneId, usize>,
     registry: VfsRegistry,
     ftp: Arc<FtpVfs>,
+    sftp: Arc<SftpVfs>,
     home: PathBuf,
     form: Option<ConnectForm>,
     form_focus: FocusHandle,
@@ -106,6 +156,8 @@ impl TopaView {
         let mut registry = VfsRegistry::new();
         registry.register(Arc::new(LocalVfs));
         registry.register(ftp.clone());
+        let sftp = Arc::new(SftpVfs::new());
+        registry.register(sftp.clone());
 
         let mut view = Self {
             theme,
@@ -116,6 +168,7 @@ impl TopaView {
             selected: HashMap::new(),
             registry,
             ftp,
+            sftp,
             home,
             form: None,
             form_focus: cx.focus_handle(),
@@ -204,8 +257,8 @@ impl TopaView {
         if form.busy {
             return;
         }
-        let profile = match form.profile() {
-            Ok(p) => p,
+        let target = match form.target() {
+            Ok(t) => t,
             Err(msg) => {
                 form.error = Some(msg);
                 return;
@@ -214,8 +267,17 @@ impl TopaView {
         form.busy = true;
         form.error = None;
         let ftp = self.ftp.clone();
+        let sftp = self.sftp.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { ftp.connect(profile) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match target {
+                        Target::Ftp(p) => ftp.connect(p),
+                        Target::Sftp(p) => sftp.connect(p),
+                    }
+                })
+                .await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(root) => {
@@ -465,8 +527,17 @@ impl TopaView {
                 }),
             ));
         }
+        for (i, (authority, root)) in self.sftp.connections().into_iter().enumerate() {
+            let label = format!("{} · SFTP", authority.rsplit('@').next().unwrap_or(&authority));
+            network = network.child(item(format!("sftp-{i}"), label, rgb(0x2fa84f)).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    let focus = this.layout.focus();
+                    this.navigate(focus, root.clone(), cx);
+                }),
+            ));
+        }
         network = network.child(
-            item("ftp-new".into(), "새 FTP 연결…".into(), rgb(0xe08a00))
+            item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), rgb(0xe08a00))
                 .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
         );
 
@@ -697,6 +768,31 @@ impl TopaView {
 
     // ---- 접속 창 ----
 
+    fn proto_switch(&self, form: &ConnectForm, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let mut row = div().flex().gap(px(6.0));
+        for (i, proto) in [Proto::Ftp, Proto::Sftp].into_iter().enumerate() {
+            let on = form.proto == proto;
+            row = row.child(
+                div()
+                    .id(("proto", i))
+                    .px(px(12.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .when(on, |d| d.bg(t.accent).text_color(rgb(0xffffff)))
+                    .when(!on, |d| d.bg(t.sel_inactive))
+                    .child(proto.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(form) = this.form.as_mut() {
+                            form.set_proto(proto);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        row
+    }
+
     fn connect_dialog(&self, form: &ConnectForm, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let mut card = div()
@@ -713,7 +809,8 @@ impl TopaView {
             .border_1()
             .border_color(t.line)
             .shadow_lg()
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.0)).child("FTP 연결"));
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.0)).child("서버 연결"))
+            .child(self.proto_switch(form, cx));
 
         for (i, f) in form.fields.iter().enumerate() {
             let active = form.active == i;
