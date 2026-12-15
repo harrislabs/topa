@@ -89,6 +89,37 @@ impl Layout {
         layout
     }
 
+    /// 위아래로 쌓은 패널 `n` 개. `n` 이 0 이면 1 로 본다.
+    pub fn rows(n: usize, location: Location) -> Self {
+        let mut layout = Self::single(location.clone());
+        for _ in 1..n.max(1) {
+            let last = *layout.pane_ids().last().expect("패널은 항상 하나 이상");
+            layout.split(last, Axis::Vertical, location.clone());
+        }
+        layout
+    }
+
+    /// 왼쪽에 큰 패널 하나, 오른쪽에 위아래 두 패널.
+    pub fn main_left(location: Location) -> Self {
+        let mut layout = Self::single(location.clone());
+        let right = layout.split(0, Axis::Horizontal, location.clone()).expect("패널 0 은 존재");
+        layout.split(right, Axis::Vertical, location);
+        layout
+    }
+
+    /// 위에 큰 패널 하나, 아래에 좌우 두 패널.
+    pub fn main_top(location: Location) -> Self {
+        let mut layout = Self::single(location.clone());
+        let bottom = layout.split(0, Axis::Vertical, location.clone()).expect("패널 0 은 존재");
+        layout.split(bottom, Axis::Horizontal, location);
+        layout
+    }
+
+    /// 패널을 수정하기 위해 가져온다.
+    pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        find_pane_mut(&mut self.root, id)
+    }
+
     pub fn root(&self) -> &LayoutNode {
         &self.root
     }
@@ -153,6 +184,15 @@ impl Layout {
     }
 }
 
+fn find_pane_mut(node: &mut LayoutNode, id: PaneId) -> Option<&mut Pane> {
+    match node {
+        LayoutNode::Pane(p) => (p.id == id).then_some(p),
+        LayoutNode::Split { children, .. } => {
+            children.iter_mut().find_map(|c| find_pane_mut(&mut c.node, id))
+        }
+    }
+}
+
 fn collect_ids(node: &LayoutNode, out: &mut Vec<PaneId>) {
     match node {
         LayoutNode::Pane(p) => out.push(p.id),
@@ -182,9 +222,18 @@ fn split_pane(
     }
     match node {
         LayoutNode::Pane(_) => false,
-        LayoutNode::Split { children, .. } => children
-            .iter_mut()
-            .any(|c| split_pane(&mut c.node, target, axis, new_id, location)),
+        LayoutNode::Split { axis: parent_axis, children } => {
+            // 부모와 같은 방향이면 중첩하지 않고 형제로 끼워 넣는다 (열 3개가 균등하도록).
+            let direct = children
+                .iter()
+                .position(|c| matches!(&c.node, LayoutNode::Pane(p) if p.id == target));
+            if let Some(i) = direct.filter(|_| *parent_axis == axis) {
+                let new_pane = LayoutNode::Pane(Pane::new(new_id, location.clone()));
+                children.insert(i + 1, Child { node: new_pane, weight: 1.0 });
+                return true;
+            }
+            children.iter_mut().any(|c| split_pane(&mut c.node, target, axis, new_id, location))
+        }
     }
 }
 
@@ -228,6 +277,32 @@ mod tests {
         assert_eq!(Layout::columns(3, loc()).pane_count(), 3);
         assert_eq!(Layout::columns(0, loc()).pane_count(), 1);
         assert_eq!(Layout::grid_2x2(loc()).pane_count(), 4);
+    }
+
+    #[test]
+    fn same_axis_split_is_flat_not_nested() {
+        let l = Layout::columns(3, loc());
+        let LayoutNode::Split { axis, children } = l.root() else { panic!() };
+        assert_eq!(*axis, Axis::Horizontal);
+        assert_eq!(children.len(), 3);
+        assert!(children.iter().all(|c| matches!(c.node, LayoutNode::Pane(_))));
+    }
+
+    #[test]
+    fn rows_and_asymmetric_presets() {
+        assert_eq!(Layout::rows(2, loc()).pane_count(), 2);
+        assert_eq!(Layout::main_left(loc()).pane_count(), 3);
+        assert_eq!(Layout::main_top(loc()).pane_count(), 3);
+    }
+
+    #[test]
+    fn pane_mut_changes_location() {
+        let mut l = Layout::columns(2, loc());
+        l.pane_mut(1).unwrap().tabs[0].location = Location::local("/tmp");
+        assert!(l.pane_mut(7).is_none());
+        let LayoutNode::Split { children, .. } = l.root() else { panic!() };
+        let LayoutNode::Pane(p) = &children[1].node else { panic!() };
+        assert_eq!(p.active_tab().location.path(), "/tmp");
     }
 
     #[test]
