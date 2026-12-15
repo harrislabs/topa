@@ -1,13 +1,14 @@
 //! 메인 화면. `topa_core::Layout` 트리를 그대로 GPUI 요소로 그린다.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, prelude::*,
-    px, rgb, rgba,
+    px, rgb, rgba, uniform_list,
 };
 use topa_core::{
     Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, VfsRegistry,
@@ -18,13 +19,12 @@ use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 use crate::preset::Preset;
 use crate::theme::Theme;
 
-const MAX_ROWS: usize = 300;
 const ERROR_COLOR: u32 = 0xd92d20;
 
 /// 패널 하나의 목록 상태.
 enum PaneData {
     Loading,
-    Ready(Vec<Entry>),
+    Ready(Arc<Vec<Entry>>),
     Failed(String),
 }
 
@@ -208,19 +208,23 @@ impl TopaView {
         self.data.insert(id, PaneData::Loading);
         cx.spawn(async move |this, cx| {
             let requested = loc.clone();
-            let result = cx.background_executor().spawn(async move { vfs.list(&requested) }).await;
+            // 목록 조회와 정렬은 백그라운드에서 끝내서, 항목이 많아도 화면 스레드는 막지 않는다.
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut list = vfs.list(&requested)?;
+                    list.retain(|e| !e.name.starts_with('.'));
+                    list.sort_by_cached_key(|e| (e.kind != EntryKind::Dir, e.name.to_lowercase()));
+                    Ok::<_, topa_core::VfsError>(list)
+                })
+                .await;
             this.update(cx, |this, cx| {
                 // 기다리는 사이 다른 곳으로 이동했다면 오래된 결과는 버린다.
                 if this.pane_location(id).as_ref() != Some(&loc) {
                     return;
                 }
                 let state = match result {
-                    Ok(mut list) => {
-                        list.retain(|e| !e.name.starts_with('.'));
-                        list.sort_by_key(|e| (e.kind != EntryKind::Dir, e.name.to_lowercase()));
-                        list.truncate(MAX_ROWS);
-                        PaneData::Ready(list)
-                    }
+                    Ok(list) => PaneData::Ready(Arc::new(list)),
                     Err(err) => PaneData::Failed(err.to_string()),
                 };
                 this.data.insert(id, state);
@@ -583,6 +587,72 @@ impl TopaView {
         }
     }
 
+    /// 목록의 보이는 범위(`range`)에 해당하는 행들.
+    fn rows(
+        &self,
+        id: PaneId,
+        entries: &[Entry],
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let t = self.theme;
+        let focused = self.layout.focus() == id;
+        let selected = self.selected.get(&id).copied();
+        range
+            .map(|i| {
+                let e = &entries[i];
+                let is_dir = e.kind == EntryKind::Dir;
+                let sel = selected == Some(i);
+                let (row_bg, row_fg, meta_fg) = match (sel, focused) {
+                    (true, true) => (Some(t.accent), rgb(0xffffff), rgba(0xffffffcc)),
+                    (true, false) => (Some(t.sel_inactive), t.text, t.text2),
+                    _ if i % 2 == 1 => (Some(t.bg_alt), t.text, t.text2),
+                    _ => (None, t.text, t.text2),
+                };
+                let name = e.name.clone();
+                div()
+                    .id(("row", i))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_color(row_fg)
+                    .when_some(row_bg, |d, bg| d.bg(bg))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        this.layout.set_focus(id);
+                        this.selected.insert(id, i);
+                        if ev.click_count() >= 2 && is_dir {
+                            if let Some(loc) = this.pane_location(id) {
+                                this.navigate(id, loc.join(&name), cx);
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(if is_dir { 14.0 } else { 11.0 }))
+                            .h(px(if is_dir { 11.0 } else { 14.0 }))
+                            .flex_none()
+                            .rounded(px(2.0))
+                            .bg(if is_dir { t.folder } else { t.file }),
+                    )
+                    .child(div().flex_1().truncate().child(e.name.clone()))
+                    .child(
+                        div()
+                            .w(px(80.0))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .text_color(meta_fg)
+                            .child(if is_dir { "—".to_string() } else { human_size(e.size) }),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn pane(&self, pane: &Pane, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let id = pane.id;
@@ -678,57 +748,18 @@ impl TopaView {
                 list = list.child(notice("비어 있음".into(), t.text2));
             }
             Some(PaneData::Ready(entries)) => {
-                let selected = self.selected.get(&id).copied();
-                for (i, e) in entries.iter().enumerate() {
-                    let is_dir = e.kind == EntryKind::Dir;
-                    let sel = selected == Some(i);
-                    let (row_bg, row_fg, meta_fg) = match (sel, focused) {
-                        (true, true) => (Some(t.accent), rgb(0xffffff), rgba(0xffffffcc)),
-                        (true, false) => (Some(t.sel_inactive), t.text, t.text2),
-                        _ if i % 2 == 1 => (Some(t.bg_alt), t.text, t.text2),
-                        _ => (None, t.text, t.text2),
-                    };
-                    let name = e.name.clone();
-                    list = list.child(
-                        div()
-                            .id(("row", id as usize * 100_000 + i))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .px(px(10.0))
-                            .py(px(3.0))
-                            .text_color(row_fg)
-                            .when_some(row_bg, |d, bg| d.bg(bg))
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                this.layout.set_focus(id);
-                                this.selected.insert(id, i);
-                                if ev.click_count() >= 2 && is_dir {
-                                    if let Some(loc) = this.pane_location(id) {
-                                        this.navigate(id, loc.join(&name), cx);
-                                    }
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(if is_dir { 14.0 } else { 11.0 }))
-                                    .h(px(if is_dir { 11.0 } else { 14.0 }))
-                                    .flex_none()
-                                    .rounded(px(2.0))
-                                    .bg(if is_dir { t.folder } else { t.file }),
-                            )
-                            .child(div().flex_1().truncate().child(e.name.clone()))
-                            .child(
-                                div()
-                                    .w(px(80.0))
-                                    .flex_none()
-                                    .flex()
-                                    .justify_end()
-                                    .text_color(meta_fg)
-                                    .child(if is_dir { "—".to_string() } else { human_size(e.size) }),
-                            ),
-                    );
-                }
+                // 화면에 보이는 행만 만든다. 10만 개짜리 폴더도 한 화면 분량만 그린다.
+                let entries = entries.clone();
+                list = list.child(
+                    uniform_list(
+                        ("rows", id as usize),
+                        entries.len(),
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            this.rows(id, &entries, range, cx)
+                        }),
+                    )
+                    .flex_1(),
+                );
             }
         }
 
