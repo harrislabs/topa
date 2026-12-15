@@ -136,6 +136,9 @@ pub struct TopaView {
     home: PathBuf,
     form: Option<ConnectForm>,
     form_focus: FocusHandle,
+    /// 화면 전체 단축키를 받는 포커스.
+    main_focus: FocusHandle,
+    sidebar_open: bool,
 }
 
 impl TopaView {
@@ -172,6 +175,8 @@ impl TopaView {
             home,
             form: None,
             form_focus: cx.focus_handle(),
+            main_focus: cx.focus_handle(),
+            sidebar_open: true,
         };
         view.apply_preset(Preset::Grid, cx);
         view
@@ -247,6 +252,20 @@ impl TopaView {
     fn go_up(&mut self, id: PaneId, cx: &mut Context<Self>) {
         if let Some(parent) = self.pane_location(id).and_then(|l| l.parent()) {
             self.navigate(id, parent, cx);
+        }
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    /// 화면 전체 단축키. macOS 는 Cmd, 그 밖의 OS 는 Ctrl.
+    fn on_main_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        let command = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
+        if self.form.is_none() && command && event.keystroke.key == "b" {
+            self.toggle_sidebar(cx);
         }
     }
 
@@ -454,6 +473,20 @@ impl TopaView {
             .bg(t.toolbar)
             .border_b_1()
             .border_color(t.line)
+            .child(
+                div()
+                    .id("toggle-sidebar")
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .when(self.sidebar_open, |d| d.bg(t.sel_inactive))
+                    .hover(|d| d.bg(t.sel_inactive))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+                    .child("▥"),
+            )
             .child(up)
             .child(
                 div()
@@ -924,8 +957,12 @@ fn human_size(bytes: u64) -> String {
 }
 
 impl Render for TopaView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        // 포커스가 어디에도 없으면(창을 처음 열었거나 접속 창을 닫은 뒤) 단축키를 받도록 되돌린다.
+        if window.focused(cx).is_none() {
+            self.main_focus.focus(window, cx);
+        }
         let focus = self.layout.focus();
         let count = match self.data.get(&focus) {
             Some(PaneData::Ready(list)) => format!("{}개 항목", list.len()),
@@ -947,6 +984,9 @@ impl Render for TopaView {
                 .child(self.connect_dialog(form, cx))
         });
         div()
+            .id("main")
+            .track_focus(&self.main_focus)
+            .on_key_down(cx.listener(Self::on_main_key))
             .relative()
             .size_full()
             .flex()
@@ -961,7 +1001,7 @@ impl Render for TopaView {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .child(self.sidebar(cx))
+                    .when(self.sidebar_open, |d| d.child(self.sidebar(cx)))
                     .child(div().flex_1().min_w(px(0.0)).child(root)),
             )
             .child(
