@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- 16~32px 용: 그림자·종이 없이 큰 형태만. 큰 아이콘(topa.svg)과 같은 색 -->
+  <defs>
+    <linearGradient id="bgL" x1="0" y1="0" x2="0.35" y2="1"><stop offset="0" stop-color="#8cc6ff"/><stop offset="1" stop-color="#3f8cff"/></linearGradient>
+    <linearGradient id="bgR" x1="0" y1="0" x2="0.35" y2="1"><stop offset="0" stop-color="#2f86ff"/><stop offset="1" stop-color="#1544c4"/></linearGradient>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f7b42c"/><stop offset="1" stop-color="#d98606"/></linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe070"/><stop offset="1" stop-color="#ffb81f"/></linearGradient>
+    <linearGradient id="lensFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff3c0"/><stop offset="1" stop-color="#ffd25a"/></linearGradient>
+    <clipPath id="sq"><rect x="24" y="24" width="976" height="976" rx="200"/></clipPath>
+  </defs>
+  <g clip-path="url(#sq)">
+    <rect x="24" y="24" width="488" height="976" fill="url(#bgL)"/>
+    <rect x="512" y="24" width="488" height="976" fill="url(#bgR)"/>
+  </g>
+  <path d="M130 300 q0-44 44-44 h180 q24 0 40 18 l40 46 h336 q44 0 44 44 v380 q0 44-44 44 H174 q-44 0-44-44 z" fill="url(#back)"/>
+  <path d="M110 440 q0-30 30-30 h744 q30 0 30 30 l-4 330 q-4 54-58 54 H172 q-54 0-58-54 z" fill="url(#front)"/>
+  <rect x="500" y="410" width="24" height="414" fill="#c97f05" opacity="0.6"/>
+  <path d="M780 780 L930 930" stroke="#0f1a3d" stroke-width="110" stroke-linecap="round"/>
+  <circle cx="660" cy="640" r="170" fill="url(#lensFill)" stroke="#0f1a3d" stroke-width="64"/>
+  <path d="M560 590 a110 110 0 0 1 80-74" fill="none" stroke="#ffffff" stroke-width="34" stroke-linecap="round"/>
+</svg>

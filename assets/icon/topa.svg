@@ -1,24 +1,119 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#4f9bff"/>
-      <stop offset="1" stop-color="#1f5fe0"/>
+    <!-- 배경 두 톤: 왼쪽 밝은 하늘색, 오른쪽 깊은 파랑 -->
+    <linearGradient id="bgL" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#9fd0ff"/>
+      <stop offset="1" stop-color="#4a92ff"/>
     </linearGradient>
+    <linearGradient id="bgR" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#3d93ff"/>
+      <stop offset="1" stop-color="#1747c9"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="0.45" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <!-- 폴더 -->
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f7b42c"/>
+      <stop offset="1" stop-color="#dc8a08"/>
+    </linearGradient>
+    <linearGradient id="frontL" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffe58a"/>
+      <stop offset="1" stop-color="#ffbf3a"/>
+    </linearGradient>
+    <linearGradient id="frontR" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd760"/>
+      <stop offset="1" stop-color="#f5a81c"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e9eef7"/>
+    </linearGradient>
+    <!-- 돋보기 -->
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4a5c8f"/>
+      <stop offset="0.5" stop-color="#1e2a52"/>
+      <stop offset="1" stop-color="#0f1734"/>
+    </linearGradient>
+    <radialGradient id="glass" cx="0.38" cy="0.32" r="0.8">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.55" stop-color="#d8ecff" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#8fc2ff" stop-opacity="0.75"/>
+    </radialGradient>
+    <linearGradient id="handle" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#33457a"/>
+      <stop offset="0.45" stop-color="#1b264c"/>
+      <stop offset="1" stop-color="#0c1330"/>
+    </linearGradient>
+    <linearGradient id="lensFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff0b0"/>
+      <stop offset="1" stop-color="#ffcf55"/>
+    </linearGradient>
+    <radialGradient id="lensEdge" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0.7" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#b86a00" stop-opacity="0.35"/>
+    </radialGradient>
+    <clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+    <clipPath id="lens"><circle cx="668" cy="642" r="112"/></clipPath>
+    <filter id="drop" x="-20%" y="-20%" width="140%" height="150%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14"/>
+      <feOffset dy="14"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.30"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="160%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="18"/>
+      <feOffset dy="22"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.28"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
   </defs>
-  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
-  <!-- 분할된 창 -->
-  <rect x="190" y="230" width="644" height="520" rx="56" fill="#ffffff"/>
-  <rect x="190" y="230" width="644" height="110" rx="56" fill="#dce8ff"/>
-  <rect x="190" y="290" width="644" height="50" fill="#dce8ff"/>
-  <rect x="496" y="340" width="32" height="410" fill="#c4d6f5"/>
-  <rect x="236" y="390" width="216" height="36" rx="18" fill="#9db9ee"/>
-  <rect x="236" y="458" width="170" height="36" rx="18" fill="#c4d6f5"/>
-  <rect x="236" y="526" width="196" height="36" rx="18" fill="#c4d6f5"/>
-  <!-- 돋보기: 흰 테두리로 창 위에서도 또렷하게 -->
-  <g stroke-linecap="round" fill="none">
-    <circle cx="640" cy="560" r="112" stroke="#ffffff" stroke-width="96"/>
-    <path d="M722 642 L850 770" stroke="#ffffff" stroke-width="108"/>
-    <circle cx="640" cy="560" r="112" fill="#e8f0ff" stroke="#1b4fc4" stroke-width="44"/>
-    <path d="M722 642 L850 770" stroke="#1b4fc4" stroke-width="56"/>
+
+  <!-- 바탕 타일 -->
+  <g filter="url(#drop)">
+    <g clip-path="url(#sq)">
+      <rect x="100" y="100" width="412" height="824" fill="url(#bgL)"/>
+      <rect x="512" y="100" width="412" height="824" fill="url(#bgR)"/>
+      <!-- 가운데 이음매: 분할 창 -->
+      <rect x="509" y="100" width="6" height="824" fill="#ffffff" opacity="0.55"/>
+      <rect x="100" y="100" width="824" height="824" fill="url(#gloss)"/>
+    </g>
+    <rect x="101.5" y="101.5" width="821" height="821" rx="185" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="3"/>
+  </g>
+
+  <!-- 폴더 -->
+  <g filter="url(#soft)">
+    <!-- 뒤판 + 탭 -->
+    <path d="M232 332 q0-38 38-38 h148 q20 0 33 15 l30 35 h273 q38 0 38 38 v330 q0 38-38 38 H270 q-38 0-38-38 z" fill="url(#back)"/>
+    <!-- 종이 -->
+    <rect x="286" y="352" width="452" height="300" rx="18" fill="url(#paper)" transform="rotate(-4 512 500)"/>
+    <rect x="300" y="372" width="440" height="290" rx="18" fill="#ffffff" transform="rotate(2.5 512 500)"/>
+    <rect x="340" y="404" width="200" height="16" rx="8" fill="#c9d6ec" transform="rotate(2.5 512 500)"/>
+    <rect x="340" y="438" width="300" height="16" rx="8" fill="#dde5f3" transform="rotate(2.5 512 500)"/>
+    <!-- 앞판: 왼쪽·오른쪽 두 쪽 -->
+    <path d="M222 458 q0-26 26-26 h264 v330 H262 q-34 0-38-34 z" fill="url(#frontL)"/>
+    <path d="M512 432 h264 q26 0 26 26 l-2 270 q-4 34-38 34 H512 z" fill="url(#frontR)"/>
+    <!-- 앞판 위 모서리 빛 -->
+    <path d="M236 446 q4-10 16-10 h520 q12 0 16 10" fill="none" stroke="#fff6cf" stroke-width="6" stroke-linecap="round" opacity="0.9"/>
+    <!-- 이음매 홈 -->
+    <rect x="509" y="432" width="6" height="330" fill="#d18a0c" opacity="0.55"/>
+    <rect x="515" y="432" width="3" height="330" fill="#fff2b8" opacity="0.6"/>
+  </g>
+
+  <!-- 돋보기 -->
+  <g filter="url(#soft)">
+    <path d="M748 722 L842 816" stroke="url(#handle)" stroke-width="64" stroke-linecap="round"/>
+    <path d="M760 724 L838 802" stroke="#5a6ea8" stroke-width="10" stroke-linecap="round" opacity="0.6"/>
+    <!-- 렌즈 속: 확대되어 더 밝게 보이는 앞판 -->
+    <g clip-path="url(#lens)">
+      <rect x="540" y="520" width="260" height="250" fill="url(#lensFill)"/>
+      <circle cx="668" cy="642" r="112" fill="url(#lensEdge)"/>
+      <ellipse cx="700" cy="700" rx="60" ry="26" fill="#ffffff" opacity="0.25" transform="rotate(-35 700 700)"/>
+    </g>
+    <circle cx="668" cy="642" r="112" fill="none" stroke="url(#rim)" stroke-width="34"/>
+    <circle cx="668" cy="642" r="128" fill="none" stroke="#ffffff" stroke-opacity="0.25" stroke-width="3"/>
+    <!-- 반사광 -->
+    <path d="M598 600 a80 80 0 0 1 62-56" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" opacity="0.9"/>
   </g>
 </svg>
