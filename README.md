@@ -1,31 +1,114 @@
 # topa
 
-**톺아보기** 를 영문으로 옮긴 이름. 샅샅이 살펴본다는 뜻처럼, 여러 폴더를 한 화면에서 훑어보는 파일 관리자.
+A split-pane file manager written in Rust. Browse several folders at once,
+copy and move between them with one key, and treat SFTP and FTP servers like
+local folders.
 
-Windows 에서 쓰는 것을 우선으로 만들고, 크로스 플랫폼을 염두에 둔다. Rust 로 core 와 GUI(GPUI)를 만든다.
+The name comes from **톺아보기** (*topabogi*), a Korean word meaning "to look
+through something thoroughly, leaving nothing unseen". "Topa" is how its first
+part, 톺아, is pronounced. That is the idea of the app: see all your folders in
+one window.
 
-## 목표 기능
+> **Status: early.** It is developed and used on macOS. The OS-specific
+> Windows code compiles, but the app has not been built or run on Windows yet
+> (see [`docs/windows.md`](docs/windows.md)). Expect rough edges.
 
-- 화면 분할: 자유 분할 트리, 패널마다 탭
-- 네트워크 연결: SFTP, FTP 를 로컬과 같은 방식으로 탐색
-- 복사·이동은 직전에 포커스했던 패널로
+## Features
 
-## 구성
+- **Free split layout** – a split tree rather than a fixed two-pane view, with
+  presets (1, 2 or 3 columns, 2 rows, 2×2, main + side panes). Each pane has
+  its own tabs; tabs remember their selection and scroll position and are
+  restored on the next launch.
+- **Copy / move target is the last focused other pane** – press `F5` / `F6`
+  and the items go to the pane you were in just before.
+- **Local, FTP and SFTP behind one interface** – browse, copy (including
+  server to server), move, rename, delete and create folders the same way
+  everywhere. SFTP supports password and key-file login and remembers host
+  key fingerprints (`known_hosts.txt`); a changed key is refused.
+- **Transfer queue** – start another copy while one is running and it waits
+  its turn. `Esc` cancels the running transfer and the queue.
+- **Safe deletion** – local files go to the system trash by default.
+- **Saved connections** – host, port and user are remembered; the password is
+  stored only if you opt in, in the OS keychain (macOS Keychain, Windows
+  Credential Manager, Linux kernel keyring).
+- **Korean (and other IME) input** in rename and connection dialogs.
+- Light and dark themes (`TOPA_THEME=dark`).
 
-| crate | 역할 |
+### Keyboard
+
+| Key | Action |
 |---|---|
-| `topa-core` | 레이아웃 모델, `Vfs` trait. 외부 의존성 없는 순수 로직 |
-| `topa-platform` | OS 종속 코드, 로컬 `Vfs` 구현 |
-| `topa-remote` | 원격 저장소(FTP·SFTP) |
-| `topa-app` | 실행 파일(`topa`) |
+| `↑` `↓` `PageUp` `PageDown` `Home` `End` | Move the selection (with `Shift` to extend) |
+| `Enter` / double click | Open a folder, or open a local file with the default app |
+| `Backspace` | Go to the parent folder |
+| `Tab` / `Shift+Tab` | Switch pane |
+| `F5` / `F6` | Copy / move to the target pane |
+| `F2` / `F7` | Rename / new folder |
+| `F8` / `Delete` | Delete (`Shift` = permanently) |
+| `Ctrl/Cmd+A` | Select all |
+| `Ctrl/Cmd+T` / `Ctrl/Cmd+W` | New tab / close tab |
+| `Ctrl/Cmd+1…9`, `Ctrl+PageUp/PageDown` | Switch tab |
+| `Ctrl/Cmd+Enter`, middle click | Open the selected folder in a new tab |
+| `Ctrl/Cmd+B` | Toggle the sidebar |
 
-## 빌드 (Windows)
+Right-clicking a row or an empty area shows a context menu with the same
+actions.
 
-Rust 툴체인(`rustup`)이 필요하다.
+## Install
 
-```bash
-cargo test --workspace
-cargo run -p topa-app
+Prebuilt macOS (Apple silicon) disk images are attached to the
+[GitHub releases](../../releases). They are ad-hoc signed but not notarized,
+so macOS will warn on first launch. Open the app with right click → *Open*,
+or run:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Topa.app
 ```
 
-창이 열리고 로컬 폴더를 분할 패널로 탐색할 수 있다. 툴바의 레이아웃 아이콘으로 1분할, 2열, 3열, 2행, 2×2 등을 전환한다. `TOPA_THEME=dark` 로 다크 테마. 사이드바의 "새 연결…"로 FTP·SFTP 서버에 접속하고(접속한 서버는 기억해 두고, 비밀번호는 원할 때만 OS 보안 저장소에 저장한다), 폴더는 더블클릭으로 열고 툴바 ↑ 로 올라간다.
+For other platforms, build from source.
+
+## Build from source
+
+You need a recent stable Rust toolchain (`rustup`).
+
+```sh
+cargo run --release -p topa-app
+cargo test --workspace
+```
+
+- **macOS** – GPUI needs Xcode's Metal toolchain:
+  `xcodebuild -downloadComponent MetalToolchain`.
+- **Windows** – install Visual Studio Build Tools (C++ and the Windows SDK)
+  and LLVM (GPUI's build script needs `llvm-rc`).
+- **Linux** – not tested.
+
+To try the network features without a server, two tiny fake servers are
+included (user `demo`, password `demo`):
+
+```sh
+cargo run -p topa-remote --example fake_ftp 2121
+cargo run -p topa-remote --example fake_sftp 2222
+```
+
+To build the macOS disk image yourself: `scripts/package-macos.sh`.
+
+## Project layout
+
+| Crate | Role |
+|---|---|
+| `topa-core` | Layout tree, the `Vfs` trait, the copy/move/delete engine. Standard library only |
+| `topa-platform` | OS-specific code: local `Vfs`, settings, saved connections, keychain, trash, icons |
+| `topa-remote` | FTP and SFTP `Vfs` implementations and the fake servers |
+| `topa-app` | The `topa` binary (GPUI user interface) |
+
+Settings live in `%APPDATA%\topa` on Windows, `~/Library/Application Support/topa`
+on macOS and `~/.config/topa` on Linux (override with `TOPA_CONFIG_DIR`).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

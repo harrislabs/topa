@@ -13,4 +13,17 @@ desktop.ini
 
 # Local
 .env
+
+# Release artifacts
+dist/
+
+# AI assistant files (kept local, never published)
+.claude/
+CLAUDE.md
 CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.cursor/
+.cursorrules
+.aider*
+.codex/
