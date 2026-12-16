@@ -2294,7 +2294,8 @@ impl TopaView {
                 .h(px(28.0))
                 .max_w(px(180.0))
                 .pl(px(10.0))
-                .pr(px(4.0))
+                // 닫기 버튼이 없을 때(탭이 하나)는 왼쪽과 같은 여백을 둔다.
+                .pr(px(if many { 4.0 } else { 10.0 }))
                 .rounded_t(px(8.0))
                 .cursor_pointer()
                 .when(active, |d| d.bg(t.sel_inactive).text_color(t.text))
