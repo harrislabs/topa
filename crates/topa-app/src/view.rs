@@ -3322,6 +3322,11 @@ impl TopaView {
         let focused = self.layout.focus() == id;
         let selected = self.selected.get(&id).cloned().unwrap_or_default();
         let col_w = self.col_widths;
+        let inline_rename = self
+            .renaming
+            .as_ref()
+            .filter(|r| !r.create && r.pane == id)
+            .map(|r| (r.old.clone(), r.ed.text.clone(), utf16_to_byte(&r.ed.text, r.ed.cursor), r.ed.fresh));
         let pane_w = self.pane_widths.get(&id).copied().unwrap_or(600.0);
         let (show_modified, show_kind, show_size) = visible_columns(pane_w, self.show_cols);
         // 이름 칸에 쓸 수 있는 너비의 어림값(아이콘·여백·다른 열을 뺀 값).
@@ -3437,7 +3442,47 @@ impl TopaView {
                             .bg(if is_dir { t.folder } else { t.file })
                             .into_any_element(),
                     })
-                    .child(div().flex_1().min_w(px(0.0)).truncate().child(middle_ellipsis(&e.name, name_w)))
+                                        .child(match inline_rename.as_ref().filter(|(old, ..)| *old == e.name) {
+                        Some((_, text, b, fresh)) => {
+                            let (focus, entity) = (self.main_focus.clone(), cx.entity());
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(22.0))
+                                .px(px(4.0))
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .rounded(px(4.0))
+                                .bg(t.bg)
+                                .text_color(t.text)
+                                .border_1()
+                                .border_color(t.accent)
+                                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                .child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, window, cx| {
+                                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                                        },
+                                    )
+                                    .absolute()
+                                    .size_full(),
+                                )
+                                .child(if *fresh {
+                                    div().bg(t.accent_soft).text_color(t.text).child(text.clone())
+                                } else {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .child(text[..*b].to_string())
+                                        .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
+                                        .child(text[*b..].to_string())
+                                })
+                                .into_any_element()
+                        }
+                        None => div().flex_1().min_w(px(0.0)).truncate().child(middle_ellipsis(&e.name, name_w)).into_any_element(),
+                    })
                     .when(show_modified, |d| {
                         d.child(
                             div()
@@ -5268,7 +5313,7 @@ impl Render for TopaView {
                 )
                 .child(card)
         });
-        let rename = self.renaming.as_ref().map(|r| {
+        let rename = self.renaming.as_ref().filter(|r| r.create).map(|r| {
             div()
                 .absolute()
                 .top_0()
@@ -5346,6 +5391,15 @@ impl Render for TopaView {
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_main_mouse_move))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    // 목록 안에서 이름을 고치던 중에 다른 곳을 누르면 그대로 확정한다.
+                    if this.renaming.as_ref().is_some_and(|r| !r.create) {
+                        this.confirm_rename(cx);
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
