@@ -17,15 +17,10 @@ env:
 
 jobs:
   macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-14
-            name: macos-arm64
-          - runner: macos-15-intel
-            name: macos-x64
-    runs-on: ${{ matrix.runner }}
+    # Apple silicon only. GitHub sometimes has no free arm64 macOS runner;
+    # the release is then published without the dmg and the dmg is added
+    # by hand (see the release skill).
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -37,7 +32,7 @@ jobs:
         run: scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: macos-arm64
           path: |
             dist/*.dmg
             dist/*.sha256
@@ -62,7 +57,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ always() && needs.windows.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     needs: [macos, windows]
     runs-on: ubuntu-latest
     permissions:
