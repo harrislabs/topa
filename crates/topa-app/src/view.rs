@@ -3300,7 +3300,7 @@ impl Render for TopaView {
                         .flex()
                         .flex_col()
                         .gap(px(16.0))
-                        .rounded(px(14.0))
+                        .rounded(px(12.0))
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.line)
@@ -3502,7 +3502,7 @@ impl Render for TopaView {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .rounded(px(10.0))
+                        .rounded(px(12.0))
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.line)
@@ -3598,13 +3598,13 @@ impl Render for TopaView {
                         shell_rows.push(
                             div()
                                 .id("shell-back")
-                                .mx(px(4.0))
+                                .mx(px(6.0))
                                 .px(px(10.0))
-                                .py(px(5.0))
+                                .h(px(28.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .rounded(px(5.0))
+                                .rounded(px(6.0))
                                 .hover(|d| d.bg(t.sel_inactive))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(s) = this.shell.as_mut() {
@@ -3619,23 +3619,23 @@ impl Render for TopaView {
                     }
                     for (n, item) in items.iter().enumerate() {
                         if item.separator {
-                            shell_rows.push(div().h(px(1.0)).my(px(4.0)).bg(t.line).into_any_element());
+                            shell_rows.push(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.line).into_any_element());
                             continue;
                         }
                         let (id, has_sub, enabled) = (item.id, !item.children.is_empty(), !item.disabled);
                         shell_rows.push(
                             div()
                                 .id(("shell-item", n))
-                                .mx(px(4.0))
+                                .mx(px(6.0))
                                 .px(px(10.0))
-                                .py(px(5.0))
+                                .h(px(28.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .rounded(px(5.0))
+                                .rounded(px(6.0))
                                 .text_color(if enabled { t.text } else { t.text2 })
                                 .when(enabled, |d| {
-                                    d.hover(|d| d.bg(t.accent).text_color(rgb(0xffffff))).on_click(cx.listener(
+                                    d.hover(|d| d.bg(t.sel_inactive)).active(|d| d.bg(t.press)).on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             if has_sub {
                                                 if let Some(s) = this.shell.as_mut() {
@@ -3677,10 +3677,10 @@ impl Render for TopaView {
                 .w(px(250.0))
                 .max_h(px((vh - top - 8.0).max(120.0)))
                 .overflow_y_scroll()
-                .py(px(5.0))
+                .py(px(6.0))
                 .flex()
                 .flex_col()
-                .rounded(px(8.0))
+                .rounded(px(12.0))
                 .bg(t.bg)
                 .border_1()
                 .border_color(t.line)
@@ -3694,20 +3694,20 @@ impl Render for TopaView {
             } else {
                 for (n, row) in rows.into_iter().enumerate() {
                     card = match row {
-                        None => card.child(div().h(px(1.0)).my(px(4.0)).bg(t.line)),
+                        None => card.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.line)),
                         Some((label, key, enabled, action, check)) => card.child(
                             div()
                                 .id(("menu-item", n))
-                                .mx(px(4.0))
+                                .mx(px(6.0))
                                 .px(px(10.0))
-                                .py(px(5.0))
+                                .h(px(28.0))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .rounded(px(5.0))
-                                .text_color(if enabled { t.text } else { t.text2 })
+                                .rounded(px(6.0))
+                                .text_color(if !enabled { t.text2 } else if matches!(action, MenuAction::Delete) { rgb(ERROR_COLOR) } else { t.text })
                                 .when(enabled, |d| {
-                                    d.hover(|d| d.bg(t.accent).text_color(rgb(0xffffff)))
+                                    d.hover(|d| d.bg(t.sel_inactive)).active(|d| d.bg(t.press))
                                         .on_click(cx.listener(move |this, _, _, cx| this.run_menu_action(action, cx)))
                                 })
                                 .child(
@@ -3727,7 +3727,7 @@ impl Render for TopaView {
                     };
                 }
                 if !shell_rows.is_empty() {
-                    card = card.child(div().h(px(1.0)).my(px(4.0)).bg(t.line)).children(shell_rows);
+                    card = card.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.line)).children(shell_rows);
                 }
             }
             let card = card.into_any_element();
@@ -3769,7 +3769,7 @@ impl Render for TopaView {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .rounded(px(10.0))
+                        .rounded(px(12.0))
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.line)
