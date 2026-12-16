@@ -4298,6 +4298,8 @@ impl TopaView {
                     }),
                 )
                 .tooltip(move |_, cx| cx.new(|_| Tip(full_path.clone())).into())
+                // 원격 위치의 탭은 제목 앞에 네트워크 아이콘을 붙여 로컬 탭과 구분한다.
+                .when(tab.location.scheme() != "local", |d| d.child(widgets::icon(Icon::Network, 11.0, if active { t.text } else { t.text2 })))
                 .child(div().flex_1().min_w(px(0.0)).truncate().child(title));
             if many {
                 // 닫기 버튼은 활성 탭이거나 마우스가 올라간 탭에서만 보인다.
