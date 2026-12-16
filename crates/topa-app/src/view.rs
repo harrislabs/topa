@@ -314,6 +314,7 @@ pub struct TopaView {
     resizing: bool,
     /// 패널 분할선을 끄는 중.
     split_drag: Option<SplitDrag>,
+    palette: Option<Palette>,
     /// 열 너비(수정한 날짜·유형·크기)와 열 경계를 끄는 중인 상태 `(열, 시작 x, 시작 너비)`.
     col_widths: [f32; 3],
     col_drag: Option<(usize, f32, f32)>,
@@ -499,6 +500,75 @@ enum MenuAction {
     ToggleHidden,
     /// 경로 상자에 보이는 현재 폴더 경로를 복사한다.
     CopyBarPath,
+    NewTab,
+    CloseTab,
+    ReopenTab,
+    GoUp,
+    GoBack,
+    GoForward,
+    Refresh,
+    SwapPanes,
+    MirrorPane,
+    ToggleSidebar,
+    EditPath,
+    Palette,
+    Help,
+}
+
+/// 명령 팔레트·단축키 도움말에 나오는 명령. 이름은 문구 표의 키이고 단축키는 OS 에 맞춰 둘 중 하나를 쓴다.
+struct Command {
+    name: &'static str,
+    mac: &'static str,
+    other: &'static str,
+    action: MenuAction,
+}
+
+impl Command {
+    fn keys(&self) -> &'static str {
+        if cfg!(target_os = "macos") { self.mac } else { self.other }
+    }
+}
+
+fn commands() -> Vec<Command> {
+    use MenuAction::*;
+    let c = |name, mac, other, action| Command { name, mac, other, action };
+    vec![
+        c("열기", "↵", "Enter", Open),
+        c("새 탭에서 열기", "⌘↵", "Ctrl+Enter", OpenNewTab),
+        c("반대편 패널에서 열기", "⌥⌘↵", "Ctrl+Alt+Enter", OpenOther),
+        c("현재 폴더를 반대편에도 열기", "⌥⌘O", "Ctrl+Alt+O", MirrorPane),
+        c("패널 맞바꾸기", "⌘U", "Ctrl+U", SwapPanes),
+        c("새 탭", "⌘T", "Ctrl+T", NewTab),
+        c("탭 닫기", "⌘W", "Ctrl+W", CloseTab),
+        c("닫은 탭 다시 열기", "⇧⌘T", "Ctrl+Shift+T", ReopenTab),
+        c("상위 폴더", "⌘↑", "Alt+↑", GoUp),
+        c("뒤로", "⌘[", "Alt+←", GoBack),
+        c("앞으로", "⌘]", "Alt+→", GoForward),
+        c("새로 고침", "⌘R", "Ctrl+R", Refresh),
+        c("경로 입력", "⌘L", "Ctrl+L", EditPath),
+        c("이름으로 거르기", "⌘F", "Ctrl+F", Filter),
+        c("숨김 파일 켜기/끄기", "⇧⌘.", "Ctrl+H", ToggleHidden),
+        c("모두 선택", "⌘A", "Ctrl+A", SelectAll),
+        c("복사해 두기", "⌘C", "Ctrl+C", ClipCopy),
+        c("잘라 두기", "⌘X", "Ctrl+X", ClipCut),
+        c("붙여넣기", "⌘V", "Ctrl+V", Paste),
+        c("복사", "F5", "F5", Copy),
+        c("이동", "F6", "F6", Move),
+        c("이름 바꾸기", "F2", "F2", Rename),
+        c("새 폴더", "⇧⌘N", "Ctrl+Shift+N", NewFolder),
+        c("삭제", "⌘⌫", "Delete", Delete),
+        c("경로 복사", "⇧⌘C", "Ctrl+Shift+C", CopyPath),
+        c("사이드바 접기/펼치기", "⌘B", "Ctrl+B", ToggleSidebar),
+        c("명령 팔레트", "⇧⌘P", "Ctrl+Shift+P", Palette),
+        c("단축키 도움말", "⌘/", "Ctrl+/", Help),
+    ]
+}
+
+/// 명령 팔레트(`help` 면 단축키 도움말). 팔레트는 입력한 글자가 이름에 들어 있는 명령만 보인다.
+struct Palette {
+    ed: Edit,
+    sel: usize,
+    help: bool,
 }
 
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
@@ -692,6 +762,7 @@ impl TopaView {
             sidebar_width: saved.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resizing: false,
             split_drag: None,
+            palette: None,
             col_widths: saved.column_widths.map(|w| w.clamp(COL_MIN, COL_MAX)),
             col_drag: None,
             split_sizes: Default::default(),
@@ -969,6 +1040,74 @@ impl TopaView {
     // ---- 필터 · 타이핑 선택 · 숨김 항목 ----
 
     /// Cmd/Ctrl+F: 포커스 패널 아래에 필터 칸을 연다. 이미 열려 있으면 그 패널로 옮긴다.
+    fn open_palette(&mut self, help: bool, cx: &mut Context<Self>) {
+        self.close_menu();
+        self.palette = Some(Palette { ed: Edit::new("", false), sel: 0, help });
+        cx.notify();
+    }
+
+    /// 팔레트에 입력한 글자가 이름(현재 언어)에 들어 있는 명령의 번호들.
+    fn palette_matches(&self) -> Vec<usize> {
+        let Some(p) = self.palette.as_ref() else { return Vec::new() };
+        let q = p.ed.text.trim().to_lowercase();
+        commands()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| q.is_empty() || i18n::tr_in(i18n::Lang::En, c.name).to_lowercase().contains(&q) || c.name.contains(&q))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn run_palette_command(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.palette = None;
+        if let Some(c) = commands().into_iter().nth(index) {
+            self.run_menu_action(c.action, cx);
+        }
+        cx.notify();
+    }
+
+    /// 팔레트·도움말이 열려 있는 동안의 키. 글자는 입력기(`EntityInputHandler`)로 들어온다.
+    fn on_palette_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        let command = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
+        let key = event.keystroke.key.as_str();
+        let help = self.palette.as_ref().is_some_and(|p| p.help);
+        let matches = self.palette_matches();
+        match key {
+            "escape" => self.palette = None,
+            "/" if command && help => self.palette = None,
+            "up" | "down" if !help => {
+                if let Some(p) = self.palette.as_mut() {
+                    let n = matches.len().max(1);
+                    p.sel = if key == "up" { (p.sel + n - 1) % n } else { (p.sel + 1) % n };
+                }
+            }
+            "enter" if !help => {
+                if let Some(&i) = self.palette.as_ref().and_then(|p| matches.get(p.sel)) {
+                    self.run_palette_command(i, cx);
+                }
+            }
+            "backspace" | "delete" | "left" | "right" | "home" | "end" if !help && !command => {
+                if let Some(p) = self.palette.as_mut() {
+                    if !p.ed.edit_key(key) {
+                        return;
+                    }
+                    p.sel = 0;
+                }
+            }
+            "v" if command && !help => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && let Some(p) = self.palette.as_mut()
+                {
+                    p.ed.insert(&text.replace(['\r', '\n'], ""), None);
+                    p.sel = 0;
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
     fn open_filter(&mut self, cx: &mut Context<Self>) {
         let id = self.layout.focus();
         if self.filter.as_ref().is_some_and(|f| f.pane == id) {
@@ -1819,6 +1958,24 @@ impl TopaView {
     fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
         self.close_menu();
         match action {
+            MenuAction::NewTab => self.new_tab(self.layout.focus(), cx),
+            MenuAction::CloseTab => {
+                let id = self.layout.focus();
+                if let Some(active) = self.layout.pane(id).map(|p| p.active) {
+                    self.close_tab(id, active, cx);
+                }
+            }
+            MenuAction::ReopenTab => self.reopen_tab(cx),
+            MenuAction::GoUp => self.go_up(self.layout.focus(), cx),
+            MenuAction::GoBack => self.go_back(self.layout.focus(), cx),
+            MenuAction::GoForward => self.go_forward(self.layout.focus(), cx),
+            MenuAction::Refresh => self.refresh(self.layout.focus(), cx),
+            MenuAction::SwapPanes => self.swap_panes(cx),
+            MenuAction::MirrorPane => self.mirror_to_other_pane(cx),
+            MenuAction::ToggleSidebar => self.toggle_sidebar(cx),
+            MenuAction::EditPath => self.start_path_edit(self.layout.focus(), cx),
+            MenuAction::Palette => self.open_palette(false, cx),
+            MenuAction::Help => self.open_palette(true, cx),
             MenuAction::Open => self.open_cursor(cx),
             MenuAction::NewFolder => self.ask_new_folder(cx),
             MenuAction::Copy => self.start_transfer(TransferOp::Copy, None, cx),
@@ -1996,6 +2153,9 @@ impl TopaView {
 
     /// 지금 글자를 받는 입력 칸. 이름 바꾸기 창이 있으면 그것, 아니면 접속 창의 선택된 칸.
     fn editor(&mut self) -> Option<&mut Edit> {
+        if let Some(p) = self.palette.as_mut() {
+            return (!p.help).then_some(&mut p.ed);
+        }
         if let Some(p) = self.path_edit.as_mut() {
             return Some(&mut p.ed);
         }
@@ -2447,6 +2607,10 @@ impl TopaView {
             }
             return;
         }
+        if self.palette.is_some() {
+            self.on_palette_key(event, cx);
+            return;
+        }
         if self.menu.is_some() {
             if event.keystroke.key == "escape" {
                 self.close_menu();
@@ -2502,6 +2666,9 @@ impl TopaView {
                 self.focus_pane(Err(key.parse::<usize>().unwrap_or(1) - 1), cx)
             }
             "u" if command => self.swap_panes(cx),
+            "p" if command && mods.shift => self.open_palette(false, cx),
+            "/" if command => self.open_palette(true, cx),
+            "f1" => self.open_palette(true, cx),
             "b" if command => self.toggle_sidebar(cx),
             "a" if command => self.select_all(cx),
             "c" if command && mods.shift => self.copy_paths(false, cx),
@@ -4201,6 +4368,9 @@ impl EntityInputHandler for TopaView {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if let Some(p) = self.palette.as_ref() {
+            return p.ed.marked.clone();
+        }
         if let Some(p) = self.path_edit.as_ref() {
             return p.ed.marked.clone();
         }
@@ -4234,6 +4404,9 @@ impl EntityInputHandler for TopaView {
             e.marked = None;
         }
         self.refilter_if_editing(cx);
+        if let Some(p) = self.palette.as_mut() {
+            p.sel = 0;
+        }
         cx.notify();
     }
 
@@ -4693,6 +4866,109 @@ impl Render for TopaView {
                         ),
                 )
         });
+        let palette = self.palette.as_ref().map(|p| {
+            let (focus, entity) = (self.main_focus.clone(), cx.entity());
+            let all = commands();
+            let matches = self.palette_matches();
+            let sel = p.sel.min(matches.len().saturating_sub(1));
+            let b = utf16_to_byte(&p.ed.text, p.ed.cursor);
+            let shown: Vec<usize> = if p.help { (0..all.len()).collect() } else { matches.clone() };
+            // 목록이 길면 선택한 줄이 보이는 10줄만 그린다.
+            let start = if p.help { 0 } else { sel.saturating_sub(9) };
+            let end = if p.help { shown.len() } else { (start + 10).min(shown.len()) };
+            let mut list = div().id("palette-list").flex().flex_col().p(px(6.0)).max_h(px(470.0));
+            if p.help {
+                list = list.overflow_y_scroll();
+            }
+            if shown.is_empty() {
+                list = list.child(div().p(px(10.0)).text_color(t.text2).child(tr("일치하는 명령이 없습니다")));
+            }
+            for (row, &ci) in shown.iter().enumerate().take(end).skip(start) {
+                let c = &all[ci];
+                let active = !p.help && row == sel;
+                list = list.child(
+                    div()
+                        .id(("palette-row", ci))
+                        .h(px(28.0))
+                        .flex_none()
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .when(active, |d| d.bg(t.accent).text_color(rgb(0xffffff)))
+                        .when(!active, |d| d.hover(|d| d.bg(t.sel_inactive)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.run_palette_command(ci, cx)))
+                        .child(tr(c.name))
+                        .child(div().text_size(px(12.0)).text_color(if active { rgb(0xffffff) } else { t.text2 }).child(c.keys())),
+                );
+            }
+            let input = div()
+                .h(px(40.0))
+                .flex_none()
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(if p.ed.text.is_empty() {
+                    div().flex().items_center().child(div().w(px(1.0)).h(px(16.0)).bg(t.accent)).child(div().ml(px(2.0)).text_color(t.text2).child(tr("명령 검색…")))
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(p.ed.text[..b].to_string())
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(t.accent))
+                        .child(p.ed.text[b..].to_string())
+                });
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(90.0))
+                .bg(rgba(0x00000040))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.palette = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("palette-card")
+                        .relative()
+                        .w(px(480.0))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(10.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .shadow_lg()
+                        .text_size(px(13.0))
+                        .text_color(t.text)
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(if p.help {
+                            div().h(px(40.0)).flex_none().px(px(14.0)).flex().items_center().border_b_1().border_color(t.line).font_weight(FontWeight::SEMIBOLD).child(tr("단축키"))
+                        } else {
+                            input
+                        })
+                        .child(list),
+                )
+        });
         let menu = self.menu.as_ref().map(|m| {
             let entries = self.selected_entries(self.layout.focus());
             let one = entries.len() == 1;
@@ -5074,6 +5350,7 @@ impl Render for TopaView {
             .children(settings_dialog)
             .children(rename)
             .children(menu)
+            .children(palette)
     }
 }
 

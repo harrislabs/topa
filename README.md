@@ -75,6 +75,9 @@ Drag the gap between panes to resize them (double-click it to even them out),
 and drag a column header's left edge to change that column's width (double-click
 to reset); column widths are remembered.
 
+`Ctrl/Cmd+Shift+P` opens the command palette (type to search every command,
+`Enter` runs it), and `Ctrl/Cmd+/` or `F1` shows all keyboard shortcuts.
+
 Clicking a sidebar favorite or a path segment with `Ctrl/Cmd` (or the middle
 button) opens it in a new tab; with `Alt` it opens in the other pane. Right-click
 a tab for duplicate, send to the other pane, and close-others/close-right.
