@@ -150,6 +150,18 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "폴더를 자기 자신 안으로는 옮길 수 없습니다" => "A folder cannot be moved into itself",
         "새 탭에서 열기" => "Open in New Tab",
         "반대편 패널에서 열기" => "Open in Other Pane",
+        "반대편 패널로 복사" => "Copy to Other Pane",
+        "반대편 패널로 이동" => "Move to Other Pane",
+        "현재 폴더 경로 복사" => "Copy Folder Path",
+        "휴지통으로 이동" => {
+            if cfg!(target_os = "macos") { "Move to Trash" } else { "Move to Recycle Bin" }
+        }
+        "목록에서 제거…" => "Remove from List…",
+        "저장된 연결을 제거할까요?" => "Remove this saved connection?",
+        "목록과 이 컴퓨터의 보안 저장소에 저장한 비밀번호가 지워집니다." => {
+            "It is removed from the list, and any password saved in this computer's secure storage is deleted."
+        }
+        "제거" => "Remove",
         "탭 복제" => "Duplicate Tab",
         "반대편 패널로 보내기" => "Send to Other Pane",
         "다른 탭 닫기" => "Close Other Tabs",

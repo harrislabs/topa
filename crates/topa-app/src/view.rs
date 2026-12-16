@@ -331,6 +331,10 @@ pub struct TopaView {
     queue_failures: Vec<String>,
     /// 삭제 확인 창에 떠 있는 항목.
     confirm_delete: Option<PendingDelete>,
+    /// 확인을 기다리는 저장된 연결 제거.
+    confirm_saved: Option<SavedConnection>,
+    /// 마우스가 마지막으로 있던 자리. 키보드로 메뉴를 열 때 그 자리에 연다.
+    mouse: Point<Pixels>,
     /// 같은 이름이 있을 때 덮어쓸지 묻는 창.
     confirm_overwrite: Option<PendingOverwrite>,
     /// 패널별 탭 막대 스크롤. 탭이 많을 때 활성 탭을 보이는 곳으로 옮기는 데 쓴다.
@@ -432,6 +436,8 @@ struct Selection {
 struct ContextMenu {
     pos: Point<Pixels>,
     kind: MenuKind,
+    /// 강조된 줄. 항목 줄(`menu_rows`)에 이어 탐색기 항목이 붙은 순서의 번호이고, 마우스와 키보드가 같이 쓴다.
+    hover: Option<usize>,
 }
 
 /// 메뉴 한 줄: 이름, 단축키, 쓸 수 있는지, 동작, 체크 상태(없으면 체크 칸 없음).
@@ -440,8 +446,10 @@ type MenuRow = (&'static str, &'static str, bool, MenuAction, Option<bool>);
 /// 우클릭한 자리에 따라 다른 메뉴가 뜬다.
 #[derive(Clone, Copy, PartialEq)]
 enum MenuKind {
-    /// 항목 행이나 빈 곳.
+    /// 항목 행.
     Items,
+    /// 목록의 빈 곳: 폴더 자체에 하는 일.
+    Background,
     /// 열 머리: 열 표시를 켜고 끈다.
     Columns,
     /// 사이드바의 즐겨찾기 항목(번호).
@@ -450,6 +458,10 @@ enum MenuKind {
     Path,
     /// 탭 막대의 탭(패널, 탭 번호).
     Tab(PaneId, usize),
+    /// 사이드바 "기기" 의 볼륨(번호).
+    Volume(usize),
+    /// 사이드바 "네트워크" 의 저장된 연결(번호).
+    Saved(usize),
 }
 
 /// 읽어 온(또는 읽는 중인) 셸 메뉴와 지금 들어가 있는 하위 메뉴 경로.
@@ -470,6 +482,14 @@ impl ShellState {
         }
         Some(items)
     }
+}
+
+/// 사이드바 항목 우클릭 메뉴의 동작 종류.
+#[derive(Clone, Copy)]
+enum SidebarOpen {
+    Tab,
+    Other,
+    Copy,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -494,6 +514,16 @@ enum MenuAction {
     /// 선택한 폴더를 새 탭·반대편 패널에서 연다.
     OpenNewTab,
     OpenOther,
+    /// 사이드바 즐겨찾기·기기를 새 탭·반대편 패널에서 열거나 경로를 복사한다.
+    FavOpenTab(usize),
+    FavOpenOther(usize),
+    FavCopyPath(usize),
+    VolOpenTab(usize),
+    VolOpenOther(usize),
+    VolCopyPath(usize),
+    /// 저장된 연결로 접속 창을 열거나, 확인 뒤 목록에서 지운다.
+    SavedConnect(usize),
+    SavedRemove(usize),
     /// 탭 우클릭 메뉴(패널, 탭 번호).
     TabDuplicate(PaneId, usize),
     TabSend(PaneId, usize),
@@ -569,6 +599,47 @@ enum UndoOp {
 /// 되돌리기 목록에 남겨 두는 작업 수.
 const UNDO_KEPT: usize = 20;
 
+/// 키보드로 고를 수 있는 메뉴 줄.
+#[derive(Clone, Copy)]
+enum NavItem {
+    Row(MenuAction),
+    Shell { id: u32, has_sub: bool },
+}
+
+/// `from` 다음(`forward` 가 아니면 이전)의 고를 수 있는 줄. 끝에서 반대쪽으로 이어지고, `from` 이 없으면 처음(끝)부터 찾는다.
+fn menu_step(nav: &[Option<NavItem>], from: Option<usize>, forward: bool) -> Option<usize> {
+    let n = nav.len();
+    if n == 0 {
+        return None;
+    }
+    let mut i = match (from, forward) {
+        (Some(f), _) => f.min(n - 1),
+        (None, true) => n - 1,
+        (None, false) => 0,
+    };
+    for _ in 0..n {
+        i = if forward { (i + 1) % n } else { (i + n - 1) % n };
+        if nav[i].is_some() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// 우클릭 메뉴의 폭.
+fn menu_width(kind: MenuKind) -> f32 {
+    match kind {
+        MenuKind::Items | MenuKind::Background => 250.0,
+        MenuKind::Favorite(_) | MenuKind::Volume(_) | MenuKind::Saved(_) => 220.0,
+        _ => 200.0,
+    }
+}
+
+/// 우클릭 메뉴 상자의 세로 길이(항목 28, 구분선 9, 위아래 여백과 테두리 14).
+fn menu_height(rows: &[Option<MenuRow>]) -> f32 {
+    rows.iter().map(|r| if r.is_some() { 28.0 } else { 9.0 }).sum::<f32>() + 14.0
+}
+
 /// 명령 팔레트·단축키 도움말에 나오는 명령. 이름은 문구 표의 키이고 단축키는 OS 에 맞춰 둘 중 하나를 쓴다.
 struct Command {
     name: &'static str,
@@ -606,8 +677,8 @@ fn commands() -> Vec<Command> {
         c("복사해 두기", "⌘C", "Ctrl+C", ClipCopy),
         c("잘라 두기", "⌘X", "Ctrl+X", ClipCut),
         c("붙여넣기", "⌘V", "Ctrl+V", Paste),
-        c("복사", "F5", "F5", Copy),
-        c("이동", "F6", "F6", Move),
+        c("반대편 패널로 복사", "F5", "F5", Copy),
+        c("반대편 패널로 이동", "F6", "F6", Move),
         c("이름 바꾸기", "F2", "F2", Rename),
         c("새 폴더", "⇧⌘N", "Ctrl+Shift+N", NewFolder),
         c("삭제", "⌘⌫", "Delete", Delete),
@@ -835,6 +906,8 @@ impl TopaView {
             tab_cache: HashMap::new(),
             queue_failures: Vec::new(),
             confirm_delete: None,
+            confirm_saved: None,
+            mouse: gpui::point(px(300.0), px(120.0)),
             renaming: None,
             saved: saved::load(),
             confirm_overwrite: None,
@@ -1860,20 +1933,21 @@ impl TopaView {
     }
 
     /// 클릭한 자리에 우클릭 메뉴를 연다. 화면 가장자리에서 잘리지 않게 안쪽으로 당긴다.
-    fn open_menu(&mut self, ev: &MouseDownEvent, window: &Window, cx: &mut Context<Self>) {
-        self.open_menu_kind(ev, window, MenuKind::Items);
+    fn open_menu(&mut self, pos: Point<Pixels>, window: &Window, kind: MenuKind, cx: &mut Context<Self>) {
+        self.open_menu_kind(pos, window, kind);
         self.open_shell_menu(cx);
     }
 
-    fn open_menu_kind(&mut self, ev: &MouseDownEvent, window: &Window, kind: MenuKind) {
+    fn open_menu_kind(&mut self, pos: Point<Pixels>, window: &Window, kind: MenuKind) {
         let size = window.viewport_size();
-        let x: f32 = ev.position.x.into();
-        let y: f32 = ev.position.y.into();
+        let x: f32 = pos.x.into();
+        let y: f32 = pos.y.into();
         let (w, h): (f32, f32) = (size.width.into(), size.height.into());
         self.menu = Some(ContextMenu {
-            // 메뉴 폭은 250. 세로는 메뉴 내용 높이를 아는 그리는 쪽에서 맞춘다.
-            pos: gpui::point(px(x.min(w - 258.0).max(0.0)), px(y.min(h - 8.0).max(0.0))),
+            // 세로는 메뉴 내용 높이를 아는 그리는 쪽에서 맞춘다.
+            pos: gpui::point(px(x.min(w - menu_width(kind) - 8.0).max(0.0)), px(y.min(h - 8.0).max(0.0))),
             kind,
+            hover: None,
         });
     }
 
@@ -2034,6 +2108,212 @@ impl TopaView {
         cx.notify();
     }
 
+    /// 마우스가 메뉴의 `pos` 번째 줄에 들어오거나 나갔을 때의 강조.
+    fn set_menu_hover(&mut self, pos: usize, on: bool, cx: &mut Context<Self>) {
+        if let Some(m) = self.menu.as_mut() {
+            let next = if on { Some(pos) } else if m.hover == Some(pos) { None } else { m.hover };
+            if next != m.hover {
+                m.hover = next;
+                cx.notify();
+            }
+        }
+    }
+
+    /// 탐색기 하위 메뉴로 들어간다(`n` 은 지금 보이는 항목들 안의 번호).
+    fn drill_shell(&mut self, n: usize, cx: &mut Context<Self>) {
+        if let Some(s) = self.shell.as_mut() {
+            s.trail.push(n);
+        }
+        if let Some(m) = self.menu.as_mut() {
+            m.hover = None;
+        }
+        cx.notify();
+    }
+
+    /// 탐색기 하위 메뉴에서 한 단계 나온다.
+    fn shell_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.shell.as_mut() {
+            s.trail.pop();
+        }
+        if let Some(m) = self.menu.as_mut() {
+            m.hover = None;
+        }
+        cx.notify();
+    }
+
+    /// 키보드로 고를 수 있는 줄들. 그려지는 순서(항목 줄, 이어서 탐색기 항목)와 번호가 같고, 구분선·흐린 줄은 `None`.
+    fn menu_nav(&self, kind: MenuKind) -> Vec<Option<NavItem>> {
+        let drilled = self.shell.as_ref().is_some_and(|s| !s.trail.is_empty());
+        let mut nav = Vec::new();
+        if !drilled {
+            nav.extend(self.menu_rows(kind).into_iter().map(|r| r.and_then(|(_, _, ok, a, _)| ok.then_some(NavItem::Row(a)))));
+        }
+        if let Some(items) = self.shell.as_ref().and_then(|s| s.current()) {
+            nav.extend(items.iter().map(|i| {
+                (!i.separator && !i.disabled).then_some(NavItem::Shell { id: i.id, has_sub: !i.children.is_empty() })
+            }));
+        }
+        nav
+    }
+
+    /// 우클릭 메뉴가 열려 있는 동안의 키: ↑↓ 이동, Enter 실행, → 하위 메뉴, ← 뒤로, Esc 닫기.
+    fn on_menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, hover)) = self.menu.as_ref().map(|m| (m.kind, m.hover)) else { return };
+        let drilled = self.shell.as_ref().is_some_and(|s| !s.trail.is_empty());
+        let nav = self.menu_nav(kind);
+        let shell_base = if drilled { 0 } else { self.menu_rows(kind).len() };
+        let set = |this: &mut Self, h: Option<usize>| {
+            if let Some(m) = this.menu.as_mut() {
+                m.hover = h;
+            }
+        };
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_menu(),
+            "down" => set(self, menu_step(&nav, hover, true)),
+            "up" => set(self, menu_step(&nav, hover, false)),
+            "home" => set(self, menu_step(&nav, None, true)),
+            "end" => set(self, menu_step(&nav, None, false)),
+            "left" if drilled => self.shell_back(cx),
+            "right" => {
+                if let Some(pos) = hover
+                    && let Some(Some(NavItem::Shell { has_sub: true, .. })) = nav.get(pos)
+                {
+                    self.drill_shell(pos - shell_base, cx);
+                }
+            }
+            "enter" | "space" => {
+                if let Some(pos) = hover {
+                    match nav.get(pos).copied().flatten() {
+                        Some(NavItem::Row(action)) => self.run_menu_item(action, window, cx),
+                        Some(NavItem::Shell { has_sub: true, .. }) => self.drill_shell(pos - shell_base, cx),
+                        Some(NavItem::Shell { id, .. }) => self.invoke_shell_item(id, cx),
+                        None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// 키보드(Shift+F10·메뉴 키)로 우클릭 메뉴를 연다: 선택한 항목이 있으면 항목 메뉴, 없으면 빈 곳 메뉴.
+    fn open_menu_by_key(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let kind = if self.selected_entries(pane).is_empty() { MenuKind::Background } else { MenuKind::Items };
+        self.open_menu(self.mouse, window, kind, cx);
+        // 첫 줄부터 바로 ↑↓ 로 고를 수 있게 한다.
+        let first = self.menu.as_ref().map(|m| m.kind).and_then(|k| menu_step(&self.menu_nav(k), None, true));
+        if let Some(m) = self.menu.as_mut() {
+            m.hover = first;
+        }
+        cx.notify();
+    }
+
+    /// 우클릭 메뉴의 줄들(`None` 은 구분선). 그리기와 키보드 이동이 같은 목록을 쓰고, 단축키는 `commands()` 표에서 가져온다.
+    fn menu_rows(&self, kind: MenuKind) -> Vec<Option<MenuRow>> {
+        use MenuAction::*;
+        let cmds = commands();
+        let key = |a: MenuAction| cmds.iter().find(|c| c.action == a).map_or("", |c| c.keys());
+        let pane = self.layout.focus();
+        let entries = self.selected_entries(pane);
+        let one = entries.len() == 1;
+        let any = !entries.is_empty();
+        let open_dir_ok = one && entries.first().is_some_and(|e| e.kind == EntryKind::Dir);
+        let other_ok = self.layout.copy_target().is_some();
+        let local = self.pane_location(pane).is_some_and(|l| l.scheme() == "local");
+        let mut rows: Vec<Option<MenuRow>> = Vec::new();
+        match kind {
+            MenuKind::Favorite(i) => {
+                let last = self.dirs.len().saturating_sub(1);
+                rows.push(Some((tr("새 탭에서 열기"), "", true, FavOpenTab(i), None)));
+                rows.push(Some((tr("반대편 패널에서 열기"), "", other_ok, FavOpenOther(i), None)));
+                rows.push(Some((tr("경로 복사"), "", true, FavCopyPath(i), None)));
+                rows.push(None);
+                rows.push(Some((tr("위로 이동"), "", i > 0, MoveFavorite(i, -1), None)));
+                rows.push(Some((tr("아래로 이동"), "", i < last, MoveFavorite(i, 1), None)));
+                rows.push(None);
+                rows.push(Some((tr("즐겨찾기에서 제거"), "", true, RemoveFavorite(i), None)));
+            }
+            MenuKind::Volume(i) => {
+                rows.push(Some((tr("새 탭에서 열기"), "", true, VolOpenTab(i), None)));
+                rows.push(Some((tr("반대편 패널에서 열기"), "", other_ok, VolOpenOther(i), None)));
+                rows.push(Some((tr("경로 복사"), "", true, VolCopyPath(i), None)));
+            }
+            MenuKind::Saved(i) => {
+                rows.push(Some((tr("연결"), "", true, SavedConnect(i), None)));
+                rows.push(None);
+                rows.push(Some((tr("목록에서 제거…"), "", true, SavedRemove(i), None)));
+            }
+            MenuKind::Tab(pid, ti) => {
+                let count = self.layout.pane(pid).map_or(0, |p| p.tabs.len());
+                rows.push(Some((tr("탭 복제"), "", true, TabDuplicate(pid, ti), None)));
+                rows.push(Some((tr("반대편 패널로 보내기"), "", count > 1 && self.other_pane(pid).is_some(), TabSend(pid, ti), None)));
+                rows.push(None);
+                rows.push(Some((tr("다른 탭 닫기"), "", count > 1, TabCloseOthers(pid, ti), None)));
+                rows.push(Some((tr("오른쪽 탭 닫기"), "", ti + 1 < count, TabCloseRight(pid, ti), None)));
+                rows.push(None);
+                rows.push(Some((tr("경로 복사"), "", true, TabCopyPath(pid, ti), None)));
+            }
+            MenuKind::Path => rows.push(Some((tr("경로 복사"), "", true, CopyBarPath, None))),
+            MenuKind::Columns => {
+                let c = self.show_cols;
+                // 이름 열은 항상 보여야 하므로 눌러도 바뀌지 않는 체크 항목으로 둔다.
+                rows.push(Some((tr("이름"), "", false, SelectAll, Some(true))));
+                rows.push(Some((tr("수정한 날짜"), "", true, ToggleColumn(Column::Modified), Some(c.modified))));
+                rows.push(Some((tr("유형"), "", true, ToggleColumn(Column::Kind), Some(c.kind))));
+                rows.push(Some((tr("크기"), "", true, ToggleColumn(Column::Size), Some(c.size))));
+            }
+            MenuKind::Items => {
+                rows.push(Some((tr("열기"), key(Open), one, Open, None)));
+                // 폴더 하나를 골랐을 때만 새 탭·반대편 패널로 여는 줄을 보인다.
+                if open_dir_ok {
+                    rows.push(Some((tr("새 탭에서 열기"), key(OpenNewTab), true, OpenNewTab, None)));
+                    rows.push(Some((tr("반대편 패널에서 열기"), key(OpenOther), other_ok, OpenOther, None)));
+                }
+                rows.push(None);
+                rows.push(Some((tr("복사해 두기"), key(ClipCopy), any, ClipCopy, None)));
+                rows.push(Some((tr("잘라 두기"), key(ClipCut), any, ClipCut, None)));
+                rows.push(Some((tr("붙여넣기"), key(Paste), self.file_clip.is_some(), Paste, None)));
+                rows.push(None);
+                rows.push(Some((tr("반대편 패널로 복사"), key(Copy), any && other_ok, Copy, None)));
+                rows.push(Some((tr("반대편 패널로 이동"), key(Move), any && other_ok, Move, None)));
+                rows.push(Some((tr("이름 바꾸기"), key(Rename), one, Rename, None)));
+                rows.push(None);
+                rows.push(Some((tr("경로 복사"), key(CopyPath), true, CopyPath, None)));
+                if let Some(target) = self.favorite_target() {
+                    let already = self.dirs.contains(&target);
+                    rows.push(Some((if already { tr("즐겨찾기에서 제거") } else { tr("즐겨찾기에 추가") }, "", true, ToggleFavorite, None)));
+                }
+                rows.push(None);
+                // 로컬은 휴지통으로 가고(Shift 로 영구 삭제), 원격은 바로 지워진다.
+                rows.push(Some((if local { tr("휴지통으로 이동") } else { tr("삭제") }, key(Delete), any, Delete, None)));
+            }
+            MenuKind::Background => {
+                rows.push(Some((tr("새 폴더"), key(NewFolder), true, NewFolder, None)));
+                rows.push(Some((tr("붙여넣기"), key(Paste), self.file_clip.is_some(), Paste, None)));
+                rows.push(None);
+                rows.push(Some((tr("모두 선택"), key(SelectAll), true, SelectAll, None)));
+                rows.push(Some((tr("현재 폴더 경로 복사"), key(CopyPath), true, CopyPath, None)));
+                rows.push(None);
+                rows.push(Some((tr("새로 고침"), key(Refresh), true, Refresh, None)));
+                rows.push(Some((tr("이름으로 거르기"), key(Filter), true, Filter, None)));
+                rows.push(Some((
+                    if self.show_hidden { tr("숨김 파일 숨기기") } else { tr("숨김 파일 보기") },
+                    key(ToggleHidden),
+                    true,
+                    ToggleHidden,
+                    None,
+                )));
+                if let Some(target) = self.favorite_target() {
+                    let already = self.dirs.contains(&target);
+                    rows.push(None);
+                    rows.push(Some((if already { tr("즐겨찾기에서 제거") } else { tr("즐겨찾기에 추가") }, "", true, ToggleFavorite, None)));
+                }
+            }
+        }
+        rows
+    }
+
     fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
         self.close_menu();
         match action {
@@ -2086,6 +2366,57 @@ impl TopaView {
             MenuAction::ToggleHidden => self.toggle_hidden(cx),
             MenuAction::CopyPath => self.copy_paths(false, cx),
             MenuAction::CopyBarPath => self.copy_paths(true, cx),
+            MenuAction::FavOpenTab(i) => self.open_sidebar_path(self.dirs.get(i).cloned(), SidebarOpen::Tab, cx),
+            MenuAction::FavOpenOther(i) => self.open_sidebar_path(self.dirs.get(i).cloned(), SidebarOpen::Other, cx),
+            MenuAction::FavCopyPath(i) => self.open_sidebar_path(self.dirs.get(i).cloned(), SidebarOpen::Copy, cx),
+            MenuAction::VolOpenTab(i) => self.open_sidebar_path(self.volumes.get(i).map(|v| v.path.clone()), SidebarOpen::Tab, cx),
+            MenuAction::VolOpenOther(i) => self.open_sidebar_path(self.volumes.get(i).map(|v| v.path.clone()), SidebarOpen::Other, cx),
+            MenuAction::VolCopyPath(i) => self.open_sidebar_path(self.volumes.get(i).map(|v| v.path.clone()), SidebarOpen::Copy, cx),
+            // 접속 창은 창(포커스)이 필요해 `run_menu_item` 이 따로 처리한다.
+            MenuAction::SavedConnect(_) => {}
+            MenuAction::SavedRemove(i) => self.confirm_saved = self.saved.get(i).cloned(),
+        }
+        cx.notify();
+    }
+
+    /// 사이드바 항목(즐겨찾기·기기)의 우클릭 메뉴 동작: 새 탭이나 반대편 패널에서 열거나 경로를 복사한다.
+    fn open_sidebar_path(&mut self, path: Option<PathBuf>, how: SidebarOpen, cx: &mut Context<Self>) {
+        let Some(path) = path else { return };
+        let focus = self.layout.focus();
+        let loc = Location::local(&path.to_string_lossy());
+        match how {
+            SidebarOpen::Tab => self.open_tab_at(focus, loc, cx),
+            SidebarOpen::Other => {
+                if let Some(other) = self.other_pane(focus) {
+                    self.navigate(other, loc, cx);
+                }
+            }
+            SidebarOpen::Copy => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.to_string_lossy().into_owned()));
+                self.notice = Some(tr("경로를 복사했습니다").into());
+            }
+        }
+    }
+
+    /// 메뉴 줄을 실행한다. 접속 창처럼 창이 필요한 동작만 여기서 먼저 처리한다.
+    fn run_menu_item(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        if let MenuAction::SavedConnect(i) = action {
+            self.close_menu();
+            if let Some(c) = self.saved.get(i).cloned() {
+                self.open_saved(&c, window, cx);
+            }
+            cx.notify();
+        } else {
+            self.run_menu_action(action, cx);
+        }
+    }
+
+    /// 저장된 연결을 목록과 보안 저장소에서 지운다.
+    fn remove_saved(&mut self, c: &SavedConnection, cx: &mut Context<Self>) {
+        secrets::delete(&secrets::account_key(&c.proto, &c.user, &c.host, c.port));
+        self.saved.retain(|s| s != c);
+        if let Err(err) = saved::save(&self.saved) {
+            eprintln!("접속 정보를 저장하지 못했습니다: {err}");
         }
         cx.notify();
     }
@@ -2801,6 +3132,7 @@ impl TopaView {
 
     /// 가장자리를 끄는 동안 마우스 위치로 너비를 정한다. 너무 좁아지면 접는다.
     fn on_main_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.mouse = event.position;
         if let Some((col, start, w0)) = self.col_drag {
             let x: f32 = event.position.x.into();
             self.col_widths[col] = (w0 - (x - start)).clamp(COL_MIN, COL_MAX);
@@ -2833,7 +3165,7 @@ impl TopaView {
     }
 
     /// 화면 전체 단축키. macOS 는 Cmd, 그 밖의 OS 는 Ctrl.
-    fn on_main_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_main_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = &event.keystroke.modifiers;
         let command = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
         if self.form.is_some() {
@@ -2867,10 +3199,20 @@ impl TopaView {
             return;
         }
         if self.menu.is_some() {
-            if event.keystroke.key == "escape" {
-                self.close_menu();
-                cx.notify();
+            self.on_menu_key(event, window, cx);
+            return;
+        }
+        if self.confirm_saved.is_some() {
+            match event.keystroke.key.as_str() {
+                "enter" => {
+                    if let Some(c) = self.confirm_saved.take() {
+                        self.remove_saved(&c, cx);
+                    }
+                }
+                "escape" => self.confirm_saved = None,
+                _ => {}
             }
+            cx.notify();
             return;
         }
         if self.renaming.is_some() {
@@ -2984,6 +3326,8 @@ impl TopaView {
             }
             "f5" => self.start_transfer(TransferOp::Copy, None, cx),
             "f6" => self.start_transfer(TransferOp::Move, None, cx),
+            "f10" if mods.shift => self.open_menu_by_key(window, cx),
+            "menu" => self.open_menu_by_key(window, cx),
             "f2" => self.ask_rename(cx),
             "f7" => self.ask_new_folder(cx),
             "f8" | "delete" => self.ask_delete(mods.shift, cx),
@@ -3349,7 +3693,7 @@ impl TopaView {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        this.open_menu_kind(ev, window, MenuKind::Favorite(i));
+                        this.open_menu_kind(ev.position, window, MenuKind::Favorite(i));
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -3378,6 +3722,14 @@ impl TopaView {
                         cx.listener(move |this, _, _, cx| {
                             let focus = this.layout.focus();
                             this.open_tab_at(focus, middle.clone(), cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.open_menu_kind(ev.position, window, MenuKind::Volume(i));
+                            cx.stop_propagation();
+                            cx.notify();
                         }),
                     ),
             );
@@ -3415,18 +3767,16 @@ impl TopaView {
                 continue;
             }
             let label = format!("{}@{} · {}", c.user, c.host, c.proto.to_uppercase());
-            let (open, remove) = (c.clone(), c.clone());
+            let open = c.clone();
             network = network.child(
                 item(format!("saved-{i}"), label, Icon::Star, rgb(0x8a8f98), self.icons.get(NETWORK_ICON).cloned())
                     .on_click(cx.listener(move |this, _, window, cx| this.open_saved(&open, window, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
-                            secrets::delete(&secrets::account_key(&remove.proto, &remove.user, &remove.host, remove.port));
-                            this.saved.retain(|s| *s != remove);
-                            if let Err(err) = saved::save(&this.saved) {
-                                eprintln!("접속 정보를 저장하지 못했습니다: {err}");
-                            }
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            // 바로 지우지 않고 메뉴를 연다. 제거는 확인을 거친다.
+                            this.open_menu_kind(ev.position, window, MenuKind::Saved(i));
+                            cx.stop_propagation();
                             cx.notify();
                         }),
                     ),
@@ -3658,7 +4008,7 @@ impl TopaView {
                             if !sel.items.contains(&i) {
                                 *sel = Selection { anchor: i, cursor: i, items: BTreeSet::from([i]) };
                             }
-                            this.open_menu(ev, window, cx);
+                            this.open_menu(ev.position, window, MenuKind::Items, cx);
                             cx.notify();
                         }),
                     )
@@ -3924,7 +4274,7 @@ impl TopaView {
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         this.layout.set_focus(id);
                         this.close_menu();
-                        this.open_menu_kind(ev, window, MenuKind::Tab(id, i));
+                        this.open_menu_kind(ev.position, window, MenuKind::Tab(id, i));
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -4016,7 +4366,7 @@ impl TopaView {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.layout.set_focus(id);
                     this.close_menu();
-                    this.open_menu_kind(ev, window, MenuKind::Path);
+                    this.open_menu_kind(ev.position, window, MenuKind::Path);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -4225,7 +4575,7 @@ impl TopaView {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.layout.set_focus(id);
-                    this.open_menu_kind(ev, window, MenuKind::Columns);
+                    this.open_menu_kind(ev.position, window, MenuKind::Columns);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -4310,7 +4660,7 @@ impl TopaView {
                     // 행이 아닌 빈 곳: 선택을 비우고 메뉴를 연다.
                     this.layout.set_focus(id);
                     this.selected.insert(id, Selection::default());
-                    this.open_menu(ev, window, cx);
+                    this.open_menu(ev.position, window, MenuKind::Background, cx);
                     cx.notify();
                 }),
             )
@@ -5072,6 +5422,80 @@ impl Render for TopaView {
                         ),
                 )
         });
+        let confirm_saved = self.confirm_saved.as_ref().map(|c| {
+            let label = format!("{}@{} · {}", c.user, c.host, c.proto.to_uppercase());
+            let danger = rgb(ERROR_COLOR);
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000066))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w(px(400.0))
+                        .max_w(gpui::relative(0.92))
+                        .p(px(22.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .rounded(px(12.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(tr("저장된 연결을 제거할까요?")))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(t.text2)
+                                        .child(tr("목록과 이 컴퓨터의 보안 저장소에 저장한 비밀번호가 지워집니다.")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(t.bg_alt)
+                                .border_1()
+                                .border_color(t.line)
+                                .child(div().flex_1().min_w(px(0.0)).truncate().child(label)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(widgets::dialog_button("saved-cancel", tr("취소"), "Esc", t.sel_inactive, t.text).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirm_saved = None;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(widgets::dialog_button("saved-ok", tr("제거"), "Enter", danger, rgb(0xffffff)).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(c) = this.confirm_saved.take() {
+                                            this.remove_saved(&c, cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+        });
         let settings_dialog = self.settings_open.then(|| {
             let option = |id: &'static str, label: &'static str, value: &'static str| {
                 let on = self.language == value;
@@ -5511,86 +5935,11 @@ impl Render for TopaView {
                 )
         });
         let menu = self.menu.as_ref().map(|m| {
-            let entries = self.selected_entries(self.layout.focus());
-            let one = entries.len() == 1;
-            let any = !entries.is_empty();
-            let open_ok = one;
-            let open_dir_ok = one && entries.first().is_some_and(|e| e.kind == EntryKind::Dir);
-            let (open_tab_key, open_other_key) =
-                if cfg!(target_os = "macos") { ("⌘↵", "⌥⌘↵") } else { ("Ctrl+Enter", "Ctrl+Alt+Enter") };
-            let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
-            let copy_path_key = if cfg!(target_os = "macos") { "⇧⌘C" } else { "Ctrl+Shift+C" };
-            let (clip_copy_key, clip_cut_key, paste_key) =
-                if cfg!(target_os = "macos") { ("⌘C", "⌘X", "⌘V") } else { ("Ctrl+C", "Ctrl+X", "Ctrl+V") };
-            let filter_key = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
-            let hidden_key = if cfg!(target_os = "macos") { "⇧⌘." } else { "Ctrl+H" };
-            let mut rows: Vec<Option<MenuRow>> = Vec::new();
-            if let MenuKind::Favorite(i) = m.kind {
-                let last = self.dirs.len().saturating_sub(1);
-                rows.push(Some((tr("위로 이동"), "", i > 0, MenuAction::MoveFavorite(i, -1), None)));
-                rows.push(Some((tr("아래로 이동"), "", i < last, MenuAction::MoveFavorite(i, 1), None)));
-                rows.push(None);
-                rows.push(Some((tr("즐겨찾기에서 제거"), "", true, MenuAction::RemoveFavorite(i), None)));
-            } else if let MenuKind::Tab(pid, ti) = m.kind {
-                let count = self.layout.pane(pid).map_or(0, |p| p.tabs.len());
-                rows.push(Some((tr("탭 복제"), "", true, MenuAction::TabDuplicate(pid, ti), None)));
-                rows.push(Some((tr("반대편 패널로 보내기"), "", count > 1 && self.other_pane(pid).is_some(), MenuAction::TabSend(pid, ti), None)));
-                rows.push(None);
-                rows.push(Some((tr("다른 탭 닫기"), "", count > 1, MenuAction::TabCloseOthers(pid, ti), None)));
-                rows.push(Some((tr("오른쪽 탭 닫기"), "", ti + 1 < count, MenuAction::TabCloseRight(pid, ti), None)));
-                rows.push(None);
-                rows.push(Some((tr("경로 복사"), "", true, MenuAction::TabCopyPath(pid, ti), None)));
-            } else if m.kind == MenuKind::Path {
-                rows.push(Some((tr("경로 복사"), "", true, MenuAction::CopyBarPath, None)));
-            } else if m.kind == MenuKind::Columns {
-                let c = self.show_cols;
-                // 이름 열은 항상 보여야 하므로 눌러도 바뀌지 않는 체크 항목으로 둔다.
-                rows.push(Some((tr("이름"), "", false, MenuAction::SelectAll, Some(true))));
-                rows.push(Some((tr("수정한 날짜"), "", true, MenuAction::ToggleColumn(Column::Modified), Some(c.modified))));
-                rows.push(Some((tr("유형"), "", true, MenuAction::ToggleColumn(Column::Kind), Some(c.kind))));
-                rows.push(Some((tr("크기"), "", true, MenuAction::ToggleColumn(Column::Size), Some(c.size))));
-            } else {
-                rows.extend([
-                    Some((tr("열기"), "Enter", open_ok, MenuAction::Open, None)),
-                    Some((tr("새 탭에서 열기"), open_tab_key, open_dir_ok, MenuAction::OpenNewTab, None)),
-                    Some((tr("반대편 패널에서 열기"), open_other_key, open_dir_ok, MenuAction::OpenOther, None)),
-                    Some((tr("새 폴더"), "F7", true, MenuAction::NewFolder, None)),
-                    None,
-                    Some((tr("복사"), "F5", any, MenuAction::Copy, None)),
-                    Some((tr("이동"), "F6", any, MenuAction::Move, None)),
-                    Some((tr("이름 바꾸기"), "F2", one, MenuAction::Rename, None)),
-                    Some((tr("삭제"), "F8", any, MenuAction::Delete, None)),
-                    None,
-                    Some((tr("복사해 두기"), clip_copy_key, any, MenuAction::ClipCopy, None)),
-                    Some((tr("잘라 두기"), clip_cut_key, any, MenuAction::ClipCut, None)),
-                    Some((tr("붙여넣기"), paste_key, self.file_clip.is_some(), MenuAction::Paste, None)),
-                    None,
-                    Some((tr("모두 선택"), all_key, true, MenuAction::SelectAll, None)),
-                    Some((tr("경로 복사"), copy_path_key, true, MenuAction::CopyPath, None)),
-                    None,
-                    Some((tr("이름으로 거르기"), filter_key, true, MenuAction::Filter, None)),
-                    Some((
-                        if self.show_hidden { tr("숨김 파일 숨기기") } else { tr("숨김 파일 보기") },
-                        hidden_key,
-                        true,
-                        MenuAction::ToggleHidden,
-                        None,
-                    )),
-                ]);
-                if let Some(target) = self.favorite_target() {
-                    let already = self.dirs.contains(&target);
-                    rows.push(None);
-                    rows.push(Some((
-                        if already { tr("즐겨찾기에서 제거") } else { tr("즐겨찾기에 추가") },
-                        "",
-                        true,
-                        MenuAction::ToggleFavorite,
-                        None,
-                    )));
-                }
-            }
+            let rows = self.menu_rows(m.kind);
             let vh: f32 = window.viewport_size().height.into();
             let drilled = self.shell.as_ref().is_some_and(|s| !s.trail.is_empty());
+            // 키보드·마우스 강조 번호: 항목 줄 다음에 탐색기 항목이 이어진다(하위 메뉴 안에서는 탐색기 항목만).
+            let shell_base = if drilled { 0 } else { rows.len() };
             let note = |text: String| div().flex_none().px(px(14.0)).py(px(6.0)).text_size(px(12.0)).text_color(t.text2).child(text);
 
             // 탐색기(셸) 항목들: 우클릭 메뉴 아래에 이어 붙이거나, 하위 메뉴로 들어갔을 때는 이것만 보인다.
@@ -5612,12 +5961,7 @@ impl Render for TopaView {
                                 .gap(px(6.0))
                                 .rounded(px(6.0))
                                 .hover(|d| d.bg(t.sel_inactive))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(s) = this.shell.as_mut() {
-                                        s.trail.pop();
-                                    }
-                                    cx.notify();
-                                }))
+                                .on_click(cx.listener(|this, _, _, cx| this.shell_back(cx)))
                                 .child(widgets::icon(Icon::ArrowLeft, 12.0, t.text2))
                                 .child(tr("뒤로"))
                                 .into_any_element(),
@@ -5630,6 +5974,8 @@ impl Render for TopaView {
                             continue;
                         }
                         let (id, has_sub, enabled) = (item.id, !item.children.is_empty(), !item.disabled);
+                        let pos = shell_base + n;
+                        let hl = enabled && m.hover == Some(pos);
                         shell_rows.push(
                             div()
                                 .id(("shell-item", n))
@@ -5642,19 +5988,17 @@ impl Render for TopaView {
                                 .justify_between()
                                 .rounded(px(6.0))
                                 .text_color(if enabled { t.text } else { t.text2 })
+                                .when(hl, |d| d.bg(t.sel_inactive))
                                 .when(enabled, |d| {
-                                    d.hover(|d| d.bg(t.sel_inactive)).active(|d| d.bg(t.press)).on_click(cx.listener(
-                                        move |this, _, _, cx| {
+                                    d.active(|d| d.bg(t.press))
+                                        .on_hover(cx.listener(move |this, on: &bool, _, cx| this.set_menu_hover(pos, *on, cx)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             if has_sub {
-                                                if let Some(s) = this.shell.as_mut() {
-                                                    s.trail.push(n);
-                                                }
-                                                cx.notify();
+                                                this.drill_shell(n, cx);
                                             } else {
                                                 this.invoke_shell_item(id, cx);
                                             }
-                                        },
-                                    ))
+                                        }))
                                 })
                                 .child(
                                     div()
@@ -5679,14 +6023,14 @@ impl Render for TopaView {
 
             // 메뉴 상자. 길어지면 화면 안에서 스크롤한다.
             // 짧은 메뉴는 커서 자리에 그대로 두고, 탐색기 항목이 이어 붙는 긴 메뉴만 위로 끌어올린다.
-            let est_h = if m.kind == MenuKind::Items { 520.0 } else { rows.len() as f32 * 28.0 + 16.0 };
+            let est_h = menu_height(&rows) + if self.shell.is_some() { 300.0 } else { 0.0 };
             let top = f32::from(m.pos.y).min((vh - est_h).max(8.0));
             let mut card = div()
                 .id("context-menu")
                 .absolute()
                 .left(m.pos.x)
                 .top(px(top))
-                .w(px(if m.kind == MenuKind::Items { 250.0 } else { 200.0 }))
+                .w(px(menu_width(m.kind)))
                 .max_h(px((vh - top - 8.0).max(120.0)))
                 .overflow_y_scroll()
                 .py(px(6.0))
@@ -5700,7 +6044,9 @@ impl Render for TopaView {
                 .text_size(px(13.0))
                 // 메뉴 안쪽 클릭이 바깥 배경으로 새어 닫히지 않게 한다.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                // 메뉴 안에서 휠로 스크롤할 때는 닫히지 않게 한다(바깥에서 돌리면 닫힌다).
+                .on_scroll(|_, _, cx| cx.stop_propagation());
             if drilled {
                 card = card.children(shell_rows);
             } else {
@@ -5710,6 +6056,7 @@ impl Render for TopaView {
                         Some((label, key, enabled, action, check)) => card.child(
                             div()
                                 .id(("menu-item", n))
+                                .when(enabled && m.hover == Some(n), |d| d.bg(t.sel_inactive))
                                 .mx(px(6.0))
                                 .px(px(10.0))
                                 .h(px(28.0))
@@ -5720,8 +6067,9 @@ impl Render for TopaView {
                                 .rounded(px(6.0))
                                 .text_color(if !enabled { t.text2 } else if matches!(action, MenuAction::Delete) { rgb(ERROR_COLOR) } else { t.text })
                                 .when(enabled, |d| {
-                                    d.hover(|d| d.bg(t.sel_inactive)).active(|d| d.bg(t.press))
-                                        .on_click(cx.listener(move |this, _, _, cx| this.run_menu_action(action, cx)))
+                                    d.active(|d| d.bg(t.press))
+                                        .on_hover(cx.listener(move |this, on: &bool, _, cx| this.set_menu_hover(n, *on, cx)))
+                                        .on_click(cx.listener(move |this, _, window, cx| this.run_menu_item(action, window, cx)))
                                 })
                                 .child(
                                     div()
@@ -5763,6 +6111,10 @@ impl Render for TopaView {
                         cx.notify();
                     }),
                 )
+                .on_scroll(cx.listener(|this, _, _, cx| {
+                    this.close_menu();
+                    cx.notify();
+                }))
                 .child(card)
         });
         let rename = self.renaming.as_ref().filter(|r| r.create).map(|r| {
@@ -5913,6 +6265,7 @@ impl Render for TopaView {
             )
             .children(dialog)
             .children(confirm)
+            .children(confirm_saved)
             .children(overwrite_dialog)
             .children(settings_dialog)
             .children(rename)
@@ -5948,6 +6301,20 @@ mod tests {
         assert_eq!(names, ["Report.pdf", "REPORT-final.doc"]);
         assert_eq!(filter_entries(&list, "").len(), 3);
         assert!(filter_entries(&list, "zzz").is_empty());
+    }
+
+    #[test]
+    fn menu_step_skips_unselectable_and_wraps() {
+        let row = Some(NavItem::Row(MenuAction::Open));
+        let nav = [row, None, None, row, row, None];
+        assert_eq!(menu_step(&nav, None, true), Some(0));
+        assert_eq!(menu_step(&nav, None, false), Some(4));
+        assert_eq!(menu_step(&nav, Some(0), true), Some(3));
+        assert_eq!(menu_step(&nav, Some(4), true), Some(0));
+        assert_eq!(menu_step(&nav, Some(0), false), Some(4));
+        assert_eq!(menu_step(&nav, Some(3), false), Some(0));
+        assert_eq!(menu_step(&[None, None], Some(0), true), None);
+        assert_eq!(menu_step(&[], None, true), None);
     }
 
     #[test]
