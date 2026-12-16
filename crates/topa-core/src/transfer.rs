@@ -115,8 +115,9 @@ pub fn move_into(
     dst_dir: &Location,
     progress: &Progress,
 ) -> Result<(), VfsError> {
+    let before = progress.skipped.load(Ordering::Relaxed);
     copy_into(registry, src, kind, dst_dir, progress)?;
-    let skipped = progress.skipped.load(Ordering::Relaxed);
+    let skipped = progress.skipped.load(Ordering::Relaxed) - before;
     if skipped > 0 {
         return Err(VfsError::new(format!(
             "이미 있는 항목 {skipped}개를 건너뛰어 원본은 지우지 않았습니다"
@@ -409,5 +410,18 @@ mod tests {
         delete_tree(&reg, &loc("a", "/t"), EntryKind::Dir, &p).unwrap();
         assert!(!a.has("/t") && !a.has("/t/x.txt"));
         assert_eq!(p.files.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_skip_in_one_move_does_not_block_the_next_move() {
+        let (a, b, reg) = setup(None);
+        a.put("/f", Some(b"1"));
+        a.put("/g", Some(b"2"));
+        b.put("/d", None);
+        b.put("/d/f", Some(b"old"));
+        let p = Progress::default();
+        assert!(move_into(&reg, &loc("a", "/f"), EntryKind::File, &loc("b", "/d"), &p).is_err());
+        move_into(&reg, &loc("a", "/g"), EntryKind::File, &loc("b", "/d"), &p).unwrap();
+        assert!(a.has("/f") && !a.has("/g"));
     }
 }

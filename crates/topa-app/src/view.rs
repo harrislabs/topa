@@ -1,6 +1,6 @@
 //! 메인 화면. `topa_core::Layout` 트리를 그대로 GPUI 요소로 그린다.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -133,7 +133,7 @@ pub struct TopaView {
     layout: Layout,
     dirs: Vec<PathBuf>,
     data: HashMap<PaneId, PaneData>,
-    selected: HashMap<PaneId, usize>,
+    selected: HashMap<PaneId, Selection>,
     registry: VfsRegistry,
     ftp: Arc<FtpVfs>,
     sftp: Arc<SftpVfs>,
@@ -182,6 +182,13 @@ impl TransferOp {
     }
 }
 
+/// 패널 하나의 선택. `anchor` 는 Shift 로 범위를 잡을 때의 기준 행.
+#[derive(Default, Clone)]
+struct Selection {
+    anchor: usize,
+    items: BTreeSet<usize>,
+}
+
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
 struct Renaming {
     pane: PaneId,
@@ -192,7 +199,7 @@ struct Renaming {
 /// 확인을 기다리는 삭제.
 struct PendingDelete {
     pane: PaneId,
-    entry: Entry,
+    entries: Vec<Entry>,
 }
 
 /// 진행 중인 복사·이동·삭제.
@@ -342,11 +349,23 @@ impl TopaView {
         cx.notify();
     }
 
-    /// 패널에서 선택한 항목.
-    fn selected_entry(&self, pane: PaneId) -> Option<Entry> {
+    /// 패널에서 선택한 항목들(목록 순서).
+    fn selected_entries(&self, pane: PaneId) -> Vec<Entry> {
         match (self.data.get(&pane), self.selected.get(&pane)) {
-            (Some(PaneData::Ready(list)), Some(&i)) => list.get(i).cloned(),
-            _ => None,
+            (Some(PaneData::Ready(list)), Some(sel)) => {
+                sel.items.iter().filter_map(|&i| list.get(i).cloned()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// 패널의 모든 항목을 선택한다.
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        if let Some(PaneData::Ready(list)) = self.data.get(&pane) {
+            let items: BTreeSet<usize> = (0..list.len()).collect();
+            self.selected.insert(pane, Selection { anchor: 0, items });
+            cx.notify();
         }
     }
 
@@ -356,11 +375,14 @@ impl TopaView {
             return;
         }
         let pane = self.layout.focus();
-        match self.selected_entry(pane) {
-            Some(entry) => {
-                self.renaming = Some(Renaming { pane, text: entry.name.clone(), old: entry.name })
+        let mut entries = self.selected_entries(pane);
+        match entries.len() {
+            1 => {
+                let entry = entries.remove(0);
+                self.renaming = Some(Renaming { pane, text: entry.name.clone(), old: entry.name });
             }
-            None => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
+            0 => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
+            _ => self.notice = Some("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다".into()),
         }
         cx.notify();
     }
@@ -435,9 +457,11 @@ impl TopaView {
             return;
         }
         let pane = self.layout.focus();
-        match self.selected_entry(pane) {
-            Some(entry) => self.confirm_delete = Some(PendingDelete { pane, entry }),
-            None => self.notice = Some("삭제할 항목을 먼저 선택하세요".into()),
+        let entries = self.selected_entries(pane);
+        if entries.is_empty() {
+            self.notice = Some("삭제할 항목을 먼저 선택하세요".into());
+        } else {
+            self.confirm_delete = Some(PendingDelete { pane, entries });
         }
         cx.notify();
     }
@@ -465,8 +489,8 @@ impl TopaView {
             };
             Some(to)
         };
-        let entry = pending.map(|p| p.entry).or_else(|| self.selected_entry(from));
-        let (Some(entry), Some(src_dir)) = (entry, self.pane_location(from)) else {
+        let entries = pending.map_or_else(|| self.selected_entries(from), |p| p.entries);
+        let (false, Some(src_dir)) = (entries.is_empty(), self.pane_location(from)) else {
             self.notice = Some(format!("{verb}할 항목을 먼저 선택하세요"));
             cx.notify();
             return;
@@ -482,14 +506,18 @@ impl TopaView {
             cx.notify();
             return;
         }
-        let src = src_dir.join(&entry.name);
         let progress = Arc::new(Progress::default());
         self.notice = None;
+        let label =
+            if entries.len() == 1 { entries[0].name.clone() } else { format!("{}개 항목", entries.len()) };
         self.transfer = Some(ActiveTransfer {
             op,
             progress: progress.clone(),
-            label: entry.name.clone(),
-            total: (entry.kind == EntryKind::File && op != TransferOp::Delete).then_some(entry.size),
+            label,
+            total: match entries.as_slice() {
+                [e] if e.kind == EntryKind::File && op != TransferOp::Delete => Some(e.size),
+                _ => None,
+            },
         });
 
         // 작업은 백그라운드 스레드에서 하고, 화면은 0.1초마다 진행 상황을 읽어 그린다.
@@ -498,15 +526,27 @@ impl TopaView {
         let outcome = Arc::new(Mutex::new(None));
         {
             let (progress, done, outcome) = (progress.clone(), done.clone(), outcome.clone());
-            let kind = entry.kind;
             let dst_dir = dst_dir.clone();
+            let src_dir = src_dir.clone();
             cx.background_executor()
                 .spawn(async move {
-                    let result = match (op, &dst_dir) {
-                        (TransferOp::Copy, Some(dst)) => copy_into(&registry, &src, kind, dst, &progress),
-                        (TransferOp::Move, Some(dst)) => move_into(&registry, &src, kind, dst, &progress),
-                        _ => delete_tree(&registry, &src, kind, &progress),
-                    };
+                    // 항목을 차례로 처리한다. 하나가 실패해도 나머지는 계속하고(취소 제외),
+                    // 처음 만난 오류를 결과로 남긴다.
+                    let mut result = Ok(());
+                    for entry in &entries {
+                        let (src, kind) = (src_dir.join(&entry.name), entry.kind);
+                        let one = match (op, &dst_dir) {
+                            (TransferOp::Copy, Some(dst)) => copy_into(&registry, &src, kind, dst, &progress),
+                            (TransferOp::Move, Some(dst)) => move_into(&registry, &src, kind, dst, &progress),
+                            _ => delete_tree(&registry, &src, kind, &progress),
+                        };
+                        if result.is_ok() {
+                            result = one;
+                        }
+                        if progress.cancelled() {
+                            break;
+                        }
+                    }
                     *outcome.lock().expect("결과 잠금") = Some(result);
                     done.store(true, Ordering::Release);
                 })
@@ -620,6 +660,7 @@ impl TopaView {
         }
         match event.keystroke.key.as_str() {
             "b" if command => self.toggle_sidebar(cx),
+            "a" if command => self.select_all(cx),
             "f5" => self.start_transfer(TransferOp::Copy, None, cx),
             "f6" => self.start_transfer(TransferOp::Move, None, cx),
             "f2" => self.ask_rename(cx),
@@ -1121,13 +1162,13 @@ impl TopaView {
     ) -> Vec<AnyElement> {
         let t = self.theme;
         let focused = self.layout.focus() == id;
-        let selected = self.selected.get(&id).copied();
+        let selected = self.selected.get(&id).cloned().unwrap_or_default();
         range
             .map(|i| {
                 let e = &entries[i];
                 let is_dir = e.kind == EntryKind::Dir;
                 let icon = self.type_icon(&type_key(e), cx);
-                let sel = selected == Some(i);
+                let sel = selected.items.contains(&i);
                 let (row_bg, row_fg, meta_fg) = match (sel, focused) {
                     (true, true) => (Some(t.accent), rgb(0xffffff), rgba(0xffffffcc)),
                     (true, false) => (Some(t.sel_inactive), t.text, t.text2),
@@ -1147,7 +1188,21 @@ impl TopaView {
                     .when_some(row_bg, |d, bg| d.bg(bg))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.layout.set_focus(id);
-                        this.selected.insert(id, i);
+                        let m = ev.modifiers();
+                        let command = if cfg!(target_os = "macos") { m.platform } else { m.control };
+                        let sel = this.selected.entry(id).or_default();
+                        if m.shift {
+                            let (lo, hi) = (sel.anchor.min(i), sel.anchor.max(i));
+                            sel.items = (lo..=hi).collect();
+                        } else if command {
+                            if !sel.items.remove(&i) {
+                                sel.items.insert(i);
+                            }
+                            sel.anchor = i;
+                        } else {
+                            sel.items = BTreeSet::from([i]);
+                            sel.anchor = i;
+                        }
                         if ev.click_count() >= 2 && is_dir {
                             if let Some(loc) = this.pane_location(id) {
                                 this.navigate(id, loc.join(&name), cx);
@@ -1529,7 +1584,13 @@ impl Render for TopaView {
                 .child(self.connect_dialog(form, cx))
         });
         let confirm = self.confirm_delete.as_ref().map(|p| {
-            let what = if p.entry.kind == EntryKind::Dir { "폴더와 안의 모든 항목을" } else { "파일을" };
+            let (title, what) = match p.entries.as_slice() {
+                [e] => (
+                    format!("'{}' 삭제", e.name),
+                    if e.kind == EntryKind::Dir { "폴더와 안의 모든 항목을" } else { "파일을" }.to_string(),
+                ),
+                many => (format!("{}개 항목 삭제", many.len()), "선택한 항목과 폴더 안의 모든 것을".to_string()),
+            };
             div()
                 .absolute()
                 .top_0()
@@ -1550,7 +1611,7 @@ impl Render for TopaView {
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.line)
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("'{}' 삭제", p.entry.name)))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                         .child(div().text_color(t.text2).child(format!("{what} 지웁니다. 되돌릴 수 없습니다.")))
                         .child(
                             div()
