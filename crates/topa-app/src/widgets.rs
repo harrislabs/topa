@@ -30,21 +30,20 @@ pub fn tool_button(id: impl Into<ElementId>, t: Theme, enabled: bool) -> Statefu
     }
 }
 
-/// 대화상자 버튼: 이름은 한 줄로, 단축키는 그 아래 작은 글씨로 보여 준다.
+/// 대화상자 버튼: "이름 (단축키)" 를 한 줄로 보여 주고, 괄호 안은 조금 작고 옅게 그린다.
 pub fn dialog_button(id: &'static str, label: &'static str, hint: &'static str, fill: Rgba, fg: Rgba) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
         .px(px(14.0))
-        .py(px(6.0))
+        .py(px(7.0))
         .rounded(px(6.0))
         .flex()
-        .flex_col()
         .items_center()
-        .gap(px(1.0))
+        .gap(px(5.0))
         .bg(fill)
         .text_color(fg)
         .cursor_pointer()
         .child(div().child(label))
-        .child(div().text_size(px(10.0)).opacity(0.7).child(hint))
+        .child(div().text_size(px(11.0)).opacity(0.75).child(format!("({hint})")))
 }
