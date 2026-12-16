@@ -2125,6 +2125,23 @@ impl TopaView {
         }
     }
 
+    /// 하위 메뉴 줄에 마우스가 잠시 머물면 그 하위 메뉴로 들어간다.
+    fn drill_shell_after_hover(&mut self, pos: usize, n: usize, cx: &mut Context<Self>) {
+        let depth = self.shell.as_ref().map_or(0, |s| s.trail.len());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            this.update(cx, |this, cx| {
+                let same = this.menu.as_ref().is_some_and(|m| m.hover == Some(pos))
+                    && this.shell.as_ref().is_some_and(|s| s.trail.len() == depth);
+                if same {
+                    this.drill_shell(n, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 탐색기 하위 메뉴로 들어간다(`n` 은 지금 보이는 항목들 안의 번호).
     fn drill_shell(&mut self, n: usize, cx: &mut Context<Self>) {
         if let Some(s) = self.shell.as_mut() {
@@ -2573,6 +2590,22 @@ impl TopaView {
                     if let Some(e) = self.editor() {
                         e.insert(&text.replace(['\r', '\n'], ""), None);
                     }
+                }
+            }
+            "c" | "x" if mods.platform || mods.control => {
+                cx.stop_propagation();
+                // 입력 칸에는 선택 범위가 없으므로 전체를 다룬다.
+                if let Some(r) = self.renaming.as_mut() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(r.ed.text.clone()));
+                    if event.keystroke.key == "x" {
+                        r.ed = Edit::new("", false);
+                    }
+                }
+            }
+            "a" if mods.platform || mods.control => {
+                cx.stop_propagation();
+                if let Some(r) = self.renaming.as_mut() {
+                    r.ed.fresh = true;
                 }
             }
             _ => return,
@@ -6044,7 +6077,12 @@ impl Render for TopaView {
                                 .when(hl, |d| d.bg(t.sel_inactive))
                                 .when(enabled, |d| {
                                     d.active(|d| d.bg(t.press))
-                                        .on_hover(cx.listener(move |this, on: &bool, _, cx| this.set_menu_hover(pos, *on, cx)))
+                                        .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                                            this.set_menu_hover(pos, *on, cx);
+                                            if *on && has_sub {
+                                                this.drill_shell_after_hover(pos, n, cx);
+                                            }
+                                        }))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if has_sub {
                                                 this.drill_shell(n, cx);
@@ -6063,7 +6101,7 @@ impl Render for TopaView {
                                                 d.child(widgets::icon(Icon::Check, 14.0, if enabled { t.text } else { t.text2 }))
                                             }))
                                         })
-                                        .child(div().truncate().child(item.label.clone())),
+                                        .child(div().whitespace_nowrap().child(item.label.clone())),
                                 )
                                 .when(has_sub, |d| d.child(widgets::icon(Icon::ChevronRight, 12.0, t.text2)))
                                 .into_any_element(),
@@ -6078,12 +6116,26 @@ impl Render for TopaView {
             // 짧은 메뉴는 커서 자리에 그대로 두고, 탐색기 항목이 이어 붙는 긴 메뉴만 위로 끌어올린다.
             let est_h = menu_height(&rows) + if self.shell.is_some() { 300.0 } else { 0.0 };
             let top = f32::from(m.pos.y).min((vh - est_h).max(8.0));
+            // 탐색기 항목의 가장 긴 이름이 잘리지 않게 폭을 늘린다(한글·전각은 2칸으로 어림).
+            let vw: f32 = window.viewport_size().width.into();
+            let longest = self
+                .shell
+                .as_ref()
+                .and_then(|s| s.current())
+                .map_or(0.0, |items| {
+                    items
+                        .iter()
+                        .map(|i| i.label.chars().map(|c| if c.is_ascii() { 7.0 } else { 13.0 }).sum::<f32>())
+                        .fold(0.0, f32::max)
+                });
+            let width = menu_width(m.kind).max(longest + 70.0).min((vw - 16.0).max(200.0));
+            let left = f32::from(m.pos.x).min((vw - width - 8.0).max(8.0));
             let mut card = div()
                 .id("context-menu")
                 .absolute()
-                .left(m.pos.x)
+                .left(px(left))
                 .top(px(top))
-                .w(px(menu_width(m.kind)))
+                .w(px(width))
                 .max_h(px((vh - top - 8.0).max(120.0)))
                 .overflow_y_scroll()
                 .py(px(6.0))
