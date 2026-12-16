@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4f9bff"/>
+      <stop offset="1" stop-color="#1f5fe0"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <!-- 분할된 창 -->
+  <rect x="190" y="230" width="644" height="520" rx="56" fill="#ffffff"/>
+  <rect x="190" y="230" width="644" height="110" rx="56" fill="#dce8ff"/>
+  <rect x="190" y="290" width="644" height="50" fill="#dce8ff"/>
+  <rect x="496" y="340" width="32" height="410" fill="#c4d6f5"/>
+  <rect x="236" y="390" width="216" height="36" rx="18" fill="#9db9ee"/>
+  <rect x="236" y="458" width="170" height="36" rx="18" fill="#c4d6f5"/>
+  <rect x="236" y="526" width="196" height="36" rx="18" fill="#c4d6f5"/>
+  <!-- 돋보기: 흰 테두리로 창 위에서도 또렷하게 -->
+  <g stroke-linecap="round" fill="none">
+    <circle cx="640" cy="560" r="112" stroke="#ffffff" stroke-width="96"/>
+    <path d="M722 642 L850 770" stroke="#ffffff" stroke-width="108"/>
+    <circle cx="640" cy="560" r="112" fill="#e8f0ff" stroke="#1b4fc4" stroke-width="44"/>
+    <path d="M722 642 L850 770" stroke="#1b4fc4" stroke-width="56"/>
+  </g>
+</svg>

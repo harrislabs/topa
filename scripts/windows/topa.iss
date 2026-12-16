@@ -8,6 +8,7 @@
 [Setup]
 AppId={{252B7288-C4B5-4B5F-B563-50CE6988FD80}
 AppName=Topa
+SetupIconFile=..\..\assets\icon\topa.ico
 AppVersion={#AppVersion}
 AppPublisher=Topa
 DefaultDirName={localappdata}\Programs\Topa

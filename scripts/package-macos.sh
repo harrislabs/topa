@@ -21,6 +21,8 @@ cargo build --release -p topa-app
 rm -rf dist/stage dist/Topa.app
 mkdir -p dist/stage dist/Topa.app/Contents/MacOS
 cp target/release/topa dist/Topa.app/Contents/MacOS/topa
+mkdir -p dist/Topa.app/Contents/Resources
+cp assets/icon/topa.icns dist/Topa.app/Contents/Resources/topa.icns
 
 cat > dist/Topa.app/Contents/Info.plist <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -31,6 +33,7 @@ cat > dist/Topa.app/Contents/Info.plist <<PLIST
   <key>CFBundleDisplayName</key><string>Topa</string>
   <key>CFBundleIdentifier</key><string>${bundle_id}</string>
   <key>CFBundleExecutable</key><string>topa</string>
+  <key>CFBundleIconFile</key><string>topa</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>${version}</string>
