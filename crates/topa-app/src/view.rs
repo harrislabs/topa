@@ -564,7 +564,7 @@ impl TopaView {
             type_icons: HashMap::new(),
             type_icons_loading: HashSet::new(),
         };
-        view.apply_preset(preset, cx);
+        view.build_layout(preset, false, cx);
         view.restore_tabs(&saved.panes, cx);
         if view.check_updates {
             view.check_for_update(cx);
@@ -627,15 +627,48 @@ impl TopaView {
     // ---- 상태 변경 ----
 
     fn apply_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
+        self.build_layout(preset, true, cx);
+    }
+
+    /// `keep_tabs` 가 거짓이면(처음 켤 때) 이전 탭을 옮기지 않는다.
+    fn build_layout(&mut self, preset: Preset, keep_tabs: bool, cx: &mut Context<Self>) {
+        // 레이아웃을 바꿔도 열어 둔 탭은 남긴다: 패널 순서대로 옮기고, 패널이 줄어 남는 탭은
+        // 마지막 패널에 이어 붙인다. 새로 생긴 패널은 즐겨찾기 폴더로 시작한다.
+        let old: Vec<(Vec<Location>, usize)> = if keep_tabs {
+            self.layout
+                .pane_ids()
+                .into_iter()
+                .filter_map(|id| self.layout.pane(id))
+                .map(|p| (p.tabs.iter().map(|t| t.location.clone()).collect(), p.active))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.preset = preset;
         self.layout = preset.build(Location::local("."));
         self.data.clear();
         self.selected.clear();
         self.tab_cache.clear();
-        for (i, id) in self.layout.pane_ids().into_iter().enumerate() {
-            let dir = if self.dirs.is_empty() { &self.home } else { &self.dirs[i % self.dirs.len()] };
+        let ids = self.layout.pane_ids();
+        let last = ids.len().saturating_sub(1);
+        for (i, id) in ids.into_iter().enumerate() {
+            let fallback = if self.dirs.is_empty() { &self.home } else { &self.dirs[i % self.dirs.len()] };
+            let mut tabs: Vec<Location> = Vec::new();
+            let mut active = 0;
+            if let Some((locations, act)) = old.get(i) {
+                tabs.extend(locations.iter().cloned());
+                active = *act;
+            }
+            if i == last {
+                for (locations, _) in old.iter().skip(i + 1) {
+                    tabs.extend(locations.iter().cloned());
+                }
+            }
+            if tabs.is_empty() {
+                tabs.push(Location::local(&fallback.to_string_lossy()));
+            }
             if let Some(pane) = self.layout.pane_mut(id) {
-                pane.tabs[0].location = Location::local(&dir.to_string_lossy());
+                pane.set_tabs(tabs, active);
             }
             self.load(id, cx);
         }
