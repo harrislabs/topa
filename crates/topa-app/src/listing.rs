@@ -45,11 +45,11 @@ fn secs(t: Option<SystemTime>) -> u64 {
 /// "유형" 열에 보여 줄 글자.
 pub fn type_label(e: &Entry) -> String {
     if e.kind == EntryKind::Dir {
-        return "파일 폴더".into();
+        return crate::i18n::tr("파일 폴더").into();
     }
     match e.name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => format!("{} 파일", ext.to_uppercase()),
-        _ => "파일".into(),
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => crate::trf!("{ext} 파일", ext = ext.to_uppercase()),
+        _ => crate::i18n::tr("파일").into(),
     }
 }
 

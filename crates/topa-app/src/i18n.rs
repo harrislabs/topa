@@ -1,0 +1,231 @@
+//! 화면 문구의 한국어/영어 전환. 소스에는 한국어 문구를 그대로 쓰고,
+//! 영어일 때만 아래 표에서 짝을 찾는다(표에 없으면 한국어 그대로 보인다).
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Ko,
+    En,
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+pub fn set(lang: Lang) {
+    CURRENT.store(lang as u8, Ordering::Relaxed);
+}
+
+pub fn current() -> Lang {
+    if CURRENT.load(Ordering::Relaxed) == 0 { Lang::Ko } else { Lang::En }
+}
+
+/// OS 로케일 이름(`ko-KR`, `en_US.UTF-8` …)이 한국어인지. 한국어가 아니면 영어를 쓴다.
+pub fn lang_of_locale(locale: &str) -> Lang {
+    if locale.trim().to_ascii_lowercase().starts_with("ko") { Lang::Ko } else { Lang::En }
+}
+
+/// 설정값(`system` / `ko` / `en`)을 실제 언어로 바꾼다.
+pub fn resolve(setting: &str, system_locale: &str) -> Lang {
+    match setting {
+        "ko" => Lang::Ko,
+        "en" => Lang::En,
+        _ => lang_of_locale(system_locale),
+    }
+}
+
+/// 지금 언어로 문구를 돌려준다.
+pub fn tr(ko: &'static str) -> &'static str {
+    tr_in(current(), ko)
+}
+
+/// `{이름}` 자리를 채운 문구. `{Verb}` 처럼 첫 글자를 대문자로 쓴 자리는 값의 첫 글자를 키운다.
+pub fn trf(ko: &'static str, args: &[(&str, String)]) -> String {
+    let mut out = tr(ko).to_string();
+    for (key, value) in args {
+        out = out.replace(&format!("{{{key}}}"), value);
+        let mut cap = key.chars();
+        if let Some(first) = cap.next() {
+            let cap_key = format!("{{{}{}}}", first.to_uppercase(), cap.as_str());
+            let mut v = value.chars();
+            let cap_value = v.next().map(|c| c.to_uppercase().collect::<String>() + v.as_str()).unwrap_or_default();
+            out = out.replace(&cap_key, &cap_value);
+        }
+    }
+    out
+}
+
+#[macro_export]
+macro_rules! trf {
+    ($ko:literal $(, $k:ident = $v:expr)* $(,)?) => {
+        $crate::i18n::trf($ko, &[$((stringify!($k), ($v).to_string())),*])
+    };
+}
+
+pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
+    if lang == Lang::Ko {
+        return ko;
+    }
+    match ko {
+        "호스트" => "Host",
+        "포트" => "Port",
+        "사용자" => "User",
+        "비밀번호" => "Password",
+        "키 파일" => "Key file",
+        "호스트를 입력하세요" => "Enter a host",
+        "포트는 1~65535 사이 숫자여야 합니다" => "The port must be a number from 1 to 65535",
+        "SFTP 는 사용자를 입력해야 합니다" => "SFTP needs a user name",
+        "업데이트하지 못했습니다: {err}" => "Update failed: {err}",
+        "지원하지 않는 위치입니다" => "Unsupported location",
+        "'{text}' 폴더를 찾을 수 없습니다" => "Folder '{text}' was not found",
+        "열기: {name}" => "Opened: {name}",
+        "열기 실패: {err}" => "Could not open: {err}",
+        "원격 파일은 먼저 로컬로 복사한 뒤 열 수 있습니다" => "Copy remote files locally before opening them",
+        "새 폴더" => "New folder",
+        "이름을 바꿀 항목을 먼저 선택하세요" => "Select an item to rename first",
+        "이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다" => "Rename works on a single item",
+        "이름에는 / 와 \\ 를 쓸 수 없습니다" => "Names cannot contain / or \\",
+        "새 폴더: {name}" => "New folder: {name}",
+        "새 폴더 만들기 실패: {err}" => "Could not create the folder: {err}",
+        "이름 바꿈: {old} → {new}" => "Renamed: {old} → {new}",
+        "이름 바꾸기 실패: {err}" => "Could not rename: {err}",
+        "삭제할 항목을 먼저 선택하세요" => "Select items to delete first",
+        "{verb}할 대상 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요" => {
+            "There is no target pane to {verb} to. Split the layout into two or more panes"
+        }
+        "{verb}할 항목을 먼저 선택하세요" => "Select items to {verb} first",
+        "같은 폴더로는 {verb}할 수 없습니다" => "Cannot {verb} into the same folder",
+        "대기열에 추가했습니다 (대기 {n}건)" => "Queued ({n} waiting)",
+        "{n}개 항목" => "{n} items",
+        "{verb} 취소됨: {label}" => "{Verb} cancelled: {label}",
+        "{verb} 완료: {label} · {files}개 {verb}, 이미 있어서 {skipped}개 건너뜀" => {
+            "{Verb} done: {label} · {files} files, {skipped} skipped (already exist)"
+        }
+        "{verb} 완료: {label} · {files}개 파일" => "{Verb} done: {label} · {files} files",
+        "{verb} 실패: {label} · {err}" => "{Verb} failed: {label} · {err}",
+        "비밀번호를 저장하지 못했습니다: {err}" => "Could not save the password: {err}",
+        "홈" => "Home",
+        "폴더를 우클릭해 추가하세요" => "Right-click a folder to add it",
+        "새 연결… (FTP·SFTP)" => "New connection… (FTP·SFTP)",
+        "즐겨찾기" => "Favorites",
+        "네트워크" => "Network",
+        "이름" => "Name",
+        "수정한 날짜" => "Date modified",
+        "유형" => "Type",
+        "크기" => "Size",
+        "불러오는 중…" => "Loading…",
+        "비어 있음" => "Empty",
+        "복사 대상" => "Copy target",
+        "서버 연결" => "Connect to server",
+        "키 파일(비공개 키 경로)을 적으면 키로 로그인하며, 비밀번호 칸은 키의 암호입니다(없으면 비워 두세요)." => {
+            "Enter a key file (private key path) to sign in with a key; the password field is then the key's passphrase (leave it empty if none)."
+        }
+        "비밀번호를 이 컴퓨터의 보안 저장소에 저장 ({key}+S)" => "Save the password in this computer's secure store ({key}+S)",
+        "취소" => "Cancel",
+        "연결 중…" => "Connecting…",
+        "연결" => "Connect",
+        "오류" => "Error",
+        "불러오는 중" => "Loading",
+        "{size} · 파일 {files}개 끝" => "{size} · {files} files done",
+        " · 취소하는 중…" => " · Cancelling…",
+        " · Esc 로 취소" => " · Esc to cancel",
+        " · 대기 {n}건" => " · {n} waiting",
+        "{verb} 중: {label} · {amount}{waiting}{cancelling}" => "{Verb}: {label} · {amount}{waiting}{cancelling}",
+        "패널 {panes}개 · 포커스 {focus} · {count}" => "{panes} panes · focus {focus} · {count}",
+        "새 버전 {v} · 업데이트" => "New version {v} · Update",
+        "{v} 내려받는 중…" => "Downloading {v}…",
+        "영구적으로 삭제합니다. 되돌릴 수 없습니다." => "Deletes permanently. This cannot be undone.",
+        "휴지통으로 보냅니다. 휴지통에서 되돌릴 수 있습니다." => {
+            if cfg!(target_os = "macos") {
+                "Moves to the Trash. You can restore it from there."
+            } else {
+                "Moves to the Recycle Bin. You can restore it from there."
+            }
+        }
+        "삭제할까요?" => "Delete this?",
+        "Shift 를 누르면 영구 삭제" => "Hold Shift to delete permanently",
+        "영구 삭제" => "Delete permanently",
+        "휴지통으로" => {
+            if cfg!(target_os = "macos") { "Move to Trash" } else { "Move to Recycle Bin" }
+        }
+        " 외 {n}개" => " and {n} more",
+        "같은 이름이 {n}개 있습니다" => "{n} items with the same name already exist",
+        "덮어쓰면 대상의 같은 이름 파일이 새 파일로 바뀝니다. 건너뛰면 그 항목만 그대로 둡니다." => {
+            "Overwriting replaces the files with the same name in the destination. Skipping leaves only those items untouched."
+        }
+        "건너뛰기" => "Skip",
+        "덮어쓰기" => "Overwrite",
+        "위로 이동" => "Move up",
+        "아래로 이동" => "Move down",
+        "즐겨찾기에서 제거" => "Remove from favorites",
+        "즐겨찾기에 추가" => "Add to favorites",
+        "열기" => "Open",
+        "복사" => "Copy",
+        "이동" => "Move",
+        "이름 바꾸기" => "Rename",
+        "삭제" => "Delete",
+        "모두 선택" => "Select all",
+        "뒤로" => "Back",
+        "탐색기 메뉴를 불러오는 중…" => "Loading the shell menu…",
+        "새 폴더 만들기" => "Create new folder",
+        "'{name}' 이름 바꾸기" => "Rename '{name}'",
+        "Enter 확인 · Esc 취소" => "Enter to confirm · Esc to cancel",
+        "파일 폴더" => "File folder",
+        "{ext} 파일" => "{ext} file",
+        "파일" => "File",
+        // 설정 화면
+        "설정" => "Settings",
+        "언어" => "Language",
+        "시스템 설정 따름" => "Follow system",
+        "시작할 때 새 버전 확인" => "Check for updates at startup",
+        "닫기" => "Close",
+        _ => ko,
+    }
+}
+
+/// 전환 가능한 동사. 문장 속에서 쓰이므로 영어는 소문자다.
+pub fn verb(op: &str) -> &'static str {
+    let ko = current() == Lang::Ko;
+    match (op, ko) {
+        ("copy", true) => "복사",
+        ("move", true) => "이동",
+        ("delete", true) => "삭제",
+        ("copy", false) => "copy",
+        ("move", false) => "move",
+        _ => "delete",
+    }
+}
+
+/// 진행 중일 때의 동사(영어는 -ing).
+pub fn verb_ing(op: &str) -> &'static str {
+    if current() == Lang::Ko {
+        return verb(op);
+    }
+    match op {
+        "copy" => "copying",
+        "move" => "moving",
+        _ => "deleting",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locales() {
+        assert_eq!(lang_of_locale("ko-KR"), Lang::Ko);
+        assert_eq!(lang_of_locale("ko_KR.UTF-8"), Lang::Ko);
+        assert_eq!(lang_of_locale("en-US"), Lang::En);
+        assert_eq!(lang_of_locale(""), Lang::En);
+        assert_eq!(resolve("ko", "en-US"), Lang::Ko);
+        assert_eq!(resolve("en", "ko-KR"), Lang::En);
+        assert_eq!(resolve("system", "ko-KR"), Lang::Ko);
+    }
+
+    #[test]
+    fn table_and_fallback() {
+        assert_eq!(tr_in(Lang::Ko, "취소"), "취소");
+        assert_eq!(tr_in(Lang::En, "취소"), "Cancel");
+        assert_eq!(tr_in(Lang::En, "표에 없는 문구"), "표에 없는 문구");
+    }
+}

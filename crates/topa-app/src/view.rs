@@ -22,6 +22,7 @@ use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 use topa_update::Update;
 
 use crate::assets::Icon;
+use crate::i18n::{self, tr};
 use crate::listing::{self, SortKey};
 use crate::preset::Preset;
 use crate::theme::Theme;
@@ -156,11 +157,11 @@ impl ConnectForm {
         Self {
             proto: Proto::Ftp,
             fields: [
-                field("호스트", "", false),
-                field("포트", "21", false),
-                field("사용자", "", false),
-                field("비밀번호", "", true),
-                field("키 파일", "", false),
+                field(tr("호스트"), "", false),
+                field(tr("포트"), "21", false),
+                field(tr("사용자"), "", false),
+                field(tr("비밀번호"), "", true),
+                field(tr("키 파일"), "", false),
             ],
             active: 0,
             error: None,
@@ -201,14 +202,14 @@ impl ConnectForm {
     fn target(&self) -> Result<Target, String> {
         let host = self.fields[0].edit.text.trim().to_string();
         if host.is_empty() {
-            return Err("호스트를 입력하세요".into());
+            return Err(tr("호스트를 입력하세요").into());
         }
         let port = self.fields[1]
             .edit
             .text
             .trim()
             .parse::<u16>()
-            .map_err(|_| "포트는 1~65535 사이 숫자여야 합니다".to_string())?;
+            .map_err(|_| tr("포트는 1~65535 사이 숫자여야 합니다").to_string())?;
         let user = self.fields[2].edit.text.trim().to_string();
         let password = self.fields[3].edit.text.clone();
         Ok(match self.proto {
@@ -218,7 +219,7 @@ impl ConnectForm {
             }
             Proto::Sftp => {
                 if user.is_empty() {
-                    return Err("SFTP 는 사용자를 입력해야 합니다".into());
+                    return Err(tr("SFTP 는 사용자를 입력해야 합니다").into());
                 }
                 let key = self.fields[4].edit.text.trim();
                 let key_path = (!key.is_empty()).then(|| key.to_string());
@@ -300,6 +301,9 @@ pub struct TopaView {
     pane_widths: HashMap<PaneId, f32>,
     /// 실행할 때 새 버전을 확인할지(설정 파일에서 끈다).
     check_updates: bool,
+    /// 화면 언어 설정: `system` / `ko` / `en`.
+    language: String,
+    settings_open: bool,
     update: Option<UpdateState>,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
     icons: HashMap<String, Arc<Image>>,
@@ -325,9 +329,18 @@ enum TransferOp {
 impl TransferOp {
     fn verb(self) -> &'static str {
         match self {
-            Self::Copy => "복사",
-            Self::Move => "이동",
-            Self::Delete => "삭제",
+            Self::Copy => i18n::verb("copy"),
+            Self::Move => i18n::verb("move"),
+            Self::Delete => i18n::verb("delete"),
+        }
+    }
+
+    /// 진행 중 상태줄에 쓰는 동사.
+    fn verb_ing(self) -> &'static str {
+        match self {
+            Self::Copy => i18n::verb_ing("copy"),
+            Self::Move => i18n::verb_ing("move"),
+            Self::Delete => i18n::verb_ing("delete"),
         }
     }
 }
@@ -501,6 +514,7 @@ impl TopaView {
                 .collect()
         });
         let saved = Settings::load();
+        i18n::set(i18n::resolve(&saved.language, &topa_platform::locale::system_locale()));
         let preset = Preset::from_key(&saved.preset).unwrap_or(Preset::Grid);
         let ftp = Arc::new(FtpVfs::new());
         let mut registry = VfsRegistry::new();
@@ -560,6 +574,8 @@ impl TopaView {
             sort: HashMap::new(),
             pane_widths: HashMap::new(),
             check_updates: saved.check_updates,
+            language: saved.language.clone(),
+            settings_open: false,
             update: None,
             icons,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/app-icon.png").to_vec())),
@@ -617,7 +633,7 @@ impl TopaView {
                 Ok(()) => cx.quit(),
                 Err(err) => {
                     this.update = Some(UpdateState::Available(update));
-                    this.notice = Some(format!("업데이트하지 못했습니다: {err}"));
+                    this.notice = Some(crate::trf!("업데이트하지 못했습니다: {err}", err = err));
                     cx.notify();
                 }
             })
@@ -708,7 +724,7 @@ impl TopaView {
             handle.scroll_to_item_strict(0, ScrollStrategy::Top);
         }
         let Some(vfs) = self.registry.get(&loc) else {
-            self.data.insert(id, PaneData::Failed("지원하지 않는 위치입니다".into()));
+            self.data.insert(id, PaneData::Failed(tr("지원하지 않는 위치입니다").into()));
             return;
         };
         if !(keep && matches!(self.data.get(&id), Some(PaneData::Ready(_)))) {
@@ -959,7 +975,7 @@ impl TopaView {
             };
             if !Path::new(&expanded).is_dir() {
                 self.path_edit = Some(PathEdit { pane: edit.pane, ed: Edit::new(&text, false) });
-                self.notice = Some(format!("'{text}' 폴더를 찾을 수 없습니다"));
+                self.notice = Some(crate::trf!("'{text}' 폴더를 찾을 수 없습니다", text = text));
                 cx.notify();
                 return;
             }
@@ -1063,12 +1079,12 @@ impl TopaView {
         } else if target.scheme() == "local" {
             let path = PathBuf::from(target.path());
             self.notice = Some(match topa_platform::open_with_default(&path) {
-                Ok(()) => format!("열기: {}", entry.name),
-                Err(err) => format!("열기 실패: {err}"),
+                Ok(()) => crate::trf!("열기: {name}", name = entry.name),
+                Err(err) => crate::trf!("열기 실패: {err}", err = err),
             });
             cx.notify();
         } else {
-            self.notice = Some("원격 파일은 먼저 로컬로 복사한 뒤 열 수 있습니다".into());
+            self.notice = Some(tr("원격 파일은 먼저 로컬로 복사한 뒤 열 수 있습니다").into());
             cx.notify();
         }
     }
@@ -1091,7 +1107,7 @@ impl TopaView {
             return;
         }
         let pane = self.layout.focus();
-        self.renaming = Some(Renaming { create: true, pane, old: String::new(), ed: Edit::new("새 폴더", true) });
+        self.renaming = Some(Renaming { create: true, pane, old: String::new(), ed: Edit::new(tr("새 폴더"), true) });
         cx.notify();
     }
 
@@ -1296,8 +1312,8 @@ impl TopaView {
                 let entry = entries.remove(0);
                 self.renaming = Some(Renaming { create: false, pane, ed: Edit::new(&entry.name, true), old: entry.name });
             }
-            0 => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
-            _ => self.notice = Some("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다".into()),
+            0 => self.notice = Some(tr("이름을 바꿀 항목을 먼저 선택하세요").into()),
+            _ => self.notice = Some(tr("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다").into()),
         }
         cx.notify();
     }
@@ -1310,7 +1326,7 @@ impl TopaView {
             return;
         }
         if new_name.contains(['/', '\\']) {
-            self.notice = Some("이름에는 / 와 \\ 를 쓸 수 없습니다".into());
+            self.notice = Some(tr("이름에는 / 와 \\ 를 쓸 수 없습니다").into());
             cx.notify();
             return;
         }
@@ -1326,8 +1342,8 @@ impl TopaView {
                     .await;
                 this.update(cx, |this, cx| {
                     this.notice = Some(match result {
-                        Ok(()) => format!("새 폴더: {new_name}"),
-                        Err(err) => format!("새 폴더 만들기 실패: {err}"),
+                        Ok(()) => crate::trf!("새 폴더: {name}", name = new_name),
+                        Err(err) => crate::trf!("새 폴더 만들기 실패: {err}", err = err),
                     });
                     if this.pane_location(pane).as_ref() == Some(&dir) {
                         this.load(pane, cx);
@@ -1347,8 +1363,8 @@ impl TopaView {
                 .await;
             this.update(cx, |this, cx| {
                 this.notice = Some(match result {
-                    Ok(()) => format!("이름 바꿈: {} → {new_name}", r.old),
-                    Err(err) => format!("이름 바꾸기 실패: {err}"),
+                    Ok(()) => crate::trf!("이름 바꿈: {old} → {new}", old = r.old, new = new_name),
+                    Err(err) => crate::trf!("이름 바꾸기 실패: {err}", err = err),
                 });
                 if this.pane_location(pane).as_ref() == Some(&dir) {
                     this.load(pane, cx);
@@ -1412,7 +1428,7 @@ impl TopaView {
         let pane = self.layout.focus();
         let entries = self.selected_entries(pane);
         if entries.is_empty() {
-            self.notice = Some("삭제할 항목을 먼저 선택하세요".into());
+            self.notice = Some(tr("삭제할 항목을 먼저 선택하세요").into());
         } else {
             self.confirm_delete = Some(PendingDelete { permanent, pane, entries });
         }
@@ -1443,7 +1459,7 @@ impl TopaView {
             None
         } else {
             let Some(to) = self.layout.copy_target() else {
-                self.notice = Some(format!("{verb}할 대상 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요"));
+                self.notice = Some(crate::trf!("{verb}할 대상 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요", verb = verb));
                 cx.notify();
                 return;
             };
@@ -1452,18 +1468,18 @@ impl TopaView {
         let permanent = pending.as_ref().is_some_and(|p| p.permanent);
         let entries = pending.map_or_else(|| self.selected_entries(from), |p| p.entries);
         let (false, Some(src_dir)) = (entries.is_empty(), self.pane_location(from)) else {
-            self.notice = Some(format!("{verb}할 항목을 먼저 선택하세요"));
+            self.notice = Some(crate::trf!("{verb}할 항목을 먼저 선택하세요", verb = verb));
             cx.notify();
             return;
         };
         let dst_dir = to.and_then(|to| self.pane_location(to));
         if op != TransferOp::Delete && dst_dir.is_none() {
-            self.notice = Some(format!("{verb}할 항목을 먼저 선택하세요"));
+            self.notice = Some(crate::trf!("{verb}할 항목을 먼저 선택하세요", verb = verb));
             cx.notify();
             return;
         }
         if dst_dir.as_ref() == Some(&src_dir) {
-            self.notice = Some(format!("같은 폴더로는 {verb}할 수 없습니다"));
+            self.notice = Some(crate::trf!("같은 폴더로는 {verb}할 수 없습니다", verb = verb));
             cx.notify();
             return;
         }
@@ -1491,7 +1507,7 @@ impl TopaView {
         let job = Job { op, from, to, src_dir, dst_dir, entries, overwrite, permanent };
         if self.transfer.is_some() {
             self.queue.push_back(job);
-            self.notice = Some(format!("대기열에 추가했습니다 (대기 {}건)", self.queue.len()));
+            self.notice = Some(crate::trf!("대기열에 추가했습니다 (대기 {n}건)", n = self.queue.len()));
             cx.notify();
         } else {
             self.run_job(job, cx);
@@ -1512,7 +1528,7 @@ impl TopaView {
         progress.overwrite.store(overwrite, Ordering::Relaxed);
         self.notice = None;
         let label =
-            if entries.len() == 1 { entries[0].name.clone() } else { format!("{}개 항목", entries.len()) };
+            if entries.len() == 1 { entries[0].name.clone() } else { crate::trf!("{n}개 항목", n = entries.len()) };
         self.transfer = Some(ActiveTransfer {
             op,
             progress: progress.clone(),
@@ -1574,12 +1590,16 @@ impl TopaView {
                         (p.files.load(Ordering::Relaxed), p.skipped.load(Ordering::Relaxed));
                     let cancelled = p.cancelled();
                     let message = match &result {
-                        _ if cancelled => format!("{verb} 취소됨: {label}"),
-                        Ok(()) if skipped > 0 => format!(
-                            "{verb} 완료: {label} · {files}개 {verb}, 이미 있어서 {skipped}개 건너뜀"
+                        _ if cancelled => crate::trf!("{verb} 취소됨: {label}", verb = verb, label = label),
+                        Ok(()) if skipped > 0 => crate::trf!(
+                            "{verb} 완료: {label} · {files}개 {verb}, 이미 있어서 {skipped}개 건너뜀",
+                            verb = verb,
+                            label = label,
+                            files = files,
+                            skipped = skipped
                         ),
-                        Ok(()) => format!("{verb} 완료: {label} · {files}개 파일"),
-                        Err(err) => format!("{verb} 실패: {label} · {err}"),
+                        Ok(()) => crate::trf!("{verb} 완료: {label} · {files}개 파일", verb = verb, label = label, files = files),
+                        Err(err) => crate::trf!("{verb} 실패: {label} · {err}", verb = verb, label = label, err = err),
                     };
                     if result.is_err() && !cancelled {
                         this.queue_failures.push(message.clone());
@@ -1622,6 +1642,19 @@ impl TopaView {
         }
     }
 
+    fn set_language(&mut self, language: &str, cx: &mut Context<Self>) {
+        self.language = language.to_string();
+        i18n::set(i18n::resolve(language, &topa_platform::locale::system_locale()));
+        self.persist();
+        cx.notify();
+    }
+
+    fn toggle_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.check_updates = !self.check_updates;
+        self.persist();
+        cx.notify();
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         self.persist();
@@ -1649,6 +1682,7 @@ impl TopaView {
                 })
                 .collect(),
             check_updates: self.check_updates,
+            language: self.language.clone(),
             hidden_columns: self.hidden_columns(),
         };
         if let Err(err) = settings.save() {
@@ -1676,6 +1710,13 @@ impl TopaView {
         let mods = &event.keystroke.modifiers;
         let command = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
         if self.form.is_some() {
+            return;
+        }
+        if self.settings_open {
+            if event.keystroke.key == "escape" {
+                self.settings_open = false;
+                cx.notify();
+            }
             return;
         }
         if self.menu.is_some() {
@@ -1823,7 +1864,7 @@ impl TopaView {
                         match password {
                             Some(pw) => {
                                 if let Err(err) = secrets::save(&key, &pw) {
-                                    this.notice = Some(format!("비밀번호를 저장하지 못했습니다: {err}"));
+                                    this.notice = Some(crate::trf!("비밀번호를 저장하지 못했습니다: {err}", err = err));
                                 }
                             }
                             None => secrets::delete(&key),
@@ -2004,6 +2045,14 @@ impl TopaView {
             )
             .child(div().flex_1())
             .child(icons)
+            .child(
+                widgets::tool_button("open-settings", t, true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = true;
+                        cx.notify();
+                    }))
+                    .child(widgets::icon(Icon::Gear, 16.0, t.text)),
+            )
     }
 
     // ---- 사이드바 ----
@@ -2077,7 +2126,7 @@ impl TopaView {
         let mut favorites = div().flex().flex_col();
         for (i, d) in self.dirs.iter().enumerate() {
             let name = if *d == self.home {
-                "홈".to_string()
+                tr("홈").to_string()
             } else {
                 d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string())
             };
@@ -2112,7 +2161,7 @@ impl TopaView {
 
         if self.dirs.is_empty() && !rail {
             favorites = favorites.child(
-                div().px(px(8.0)).py(px(4.0)).text_size(px(12.0)).text_color(t.text2).child("폴더를 우클릭해 추가하세요"),
+                div().px(px(8.0)).py(px(4.0)).text_size(px(12.0)).text_color(t.text2).child(tr("폴더를 우클릭해 추가하세요")),
             );
         }
 
@@ -2166,7 +2215,7 @@ impl TopaView {
             );
         }
         network = network.child(
-            item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), Icon::Plus, rgb(0xe08a00), None)
+            item("ftp-new".into(), tr("새 연결… (FTP·SFTP)").into(), Icon::Plus, rgb(0xe08a00), None)
                 .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
         );
 
@@ -2181,9 +2230,9 @@ impl TopaView {
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.line)
-            .child(heading("즐겨찾기", Icon::Star))
+            .child(heading(tr("즐겨찾기"), Icon::Star))
             .child(favorites)
-            .child(heading("네트워크", Icon::Network))
+            .child(heading(tr("네트워크"), Icon::Network))
             .child(network)
             // 오른쪽 가장자리의 끌기 손잡이.
             .child(
@@ -2696,10 +2745,10 @@ impl TopaView {
             .text_size(px(11.0))
             .border_b_1()
             .border_color(t.line)
-            .child(head_cell(SortKey::Name, "이름", None, false, false))
-            .when(show_modified, |d| d.child(head_cell(SortKey::Modified, "수정한 날짜", Some(COL_MODIFIED), false, true)))
-            .when(show_kind, |d| d.child(head_cell(SortKey::Kind, "유형", Some(COL_KIND), false, true)))
-            .when(show_size, |d| d.child(head_cell(SortKey::Size, "크기", Some(COL_SIZE), true, true)))
+            .child(head_cell(SortKey::Name, tr("이름"), None, false, false))
+            .when(show_modified, |d| d.child(head_cell(SortKey::Modified, tr("수정한 날짜"), Some(COL_MODIFIED), false, true)))
+            .when(show_kind, |d| d.child(head_cell(SortKey::Kind, tr("유형"), Some(COL_KIND), false, true)))
+            .when(show_size, |d| d.child(head_cell(SortKey::Size, tr("크기"), Some(COL_SIZE), true, true)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -2716,13 +2765,13 @@ impl TopaView {
         };
         match self.data.get(&id) {
             None | Some(PaneData::Loading) => {
-                list = list.child(notice("불러오는 중…".into(), t.text2));
+                list = list.child(notice(tr("불러오는 중…").into(), t.text2));
             }
             Some(PaneData::Failed(msg)) => {
                 list = list.child(notice(msg.clone(), rgb(ERROR_COLOR)));
             }
             Some(PaneData::Ready(entries)) if entries.is_empty() => {
-                list = list.child(notice("비어 있음".into(), t.text2));
+                list = list.child(notice(tr("비어 있음").into(), t.text2));
             }
             Some(PaneData::Ready(entries)) => {
                 // 화면에 보이는 행만 만든다. 10만 개짜리 폴더도 한 화면 분량만 그린다.
@@ -2786,7 +2835,7 @@ impl TopaView {
                         .text_size(px(10.0))
                         .bg(t.accent_soft)
                         .text_color(t.accent)
-                        .child("복사 대상"),
+                        .child(tr("복사 대상")),
                 )
             })
     }
@@ -2834,7 +2883,7 @@ impl TopaView {
             .border_1()
             .border_color(t.line)
             .shadow_lg()
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.0)).child("서버 연결"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.0)).child(tr("서버 연결")))
             .child(self.proto_switch(form, cx));
 
         for (i, f) in form.fields.iter().enumerate() {
@@ -2899,7 +2948,7 @@ impl TopaView {
                 div()
                     .text_size(px(12.0))
                     .text_color(t.text2)
-                    .child("키 파일(비공개 키 경로)을 적으면 키로 로그인하며, 비밀번호 칸은 키의 암호입니다(없으면 비워 두세요)."),
+                    .child(tr("키 파일(비공개 키 경로)을 적으면 키로 로그인하며, 비밀번호 칸은 키의 암호입니다(없으면 비워 두세요).")),
             );
         }
         let on = form.remember_password;
@@ -2920,9 +2969,9 @@ impl TopaView {
                     cx.notify();
                 }))
                 .child(div().text_color(if on { t.accent } else { t.text2 }).child(if on { "☑" } else { "☐" }))
-                .child(format!(
-                    "비밀번호를 이 컴퓨터의 보안 저장소에 저장 ({}+S)",
-                    if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }
+                .child(crate::trf!(
+                    "비밀번호를 이 컴퓨터의 보안 저장소에 저장 ({key}+S)",
+                    key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }
                 )),
         );
 
@@ -2946,14 +2995,14 @@ impl TopaView {
                 .justify_end()
                 .gap(px(8.0))
                 .mt(px(4.0))
-                .child(button("form-cancel", "취소", false).on_click(cx.listener(
+                .child(button("form-cancel", tr("취소"), false).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.form = None;
                         cx.notify();
                     },
                 )))
                 .child(
-                    button("form-ok", if form.busy { "연결 중…" } else { "연결" }, true)
+                    button("form-ok", if form.busy { tr("연결 중…") } else { tr("연결") }, true)
                         .on_click(cx.listener(|this, _, _, cx| this.submit_form(cx))),
                 ),
         )
@@ -3161,9 +3210,9 @@ impl Render for TopaView {
         }
         let focus = self.layout.focus();
         let count = match self.data.get(&focus) {
-            Some(PaneData::Ready(list)) => format!("{}개 항목", list.len()),
-            Some(PaneData::Failed(_)) => "오류".to_string(),
-            _ => "불러오는 중".to_string(),
+            Some(PaneData::Ready(list)) => crate::trf!("{n}개 항목", n = list.len()),
+            Some(PaneData::Failed(_)) => tr("오류").to_string(),
+            _ => tr("불러오는 중").to_string(),
         };
         let status = if let Some(t) = &self.transfer {
             let bytes = t.progress.bytes.load(Ordering::Relaxed);
@@ -3172,15 +3221,15 @@ impl Render for TopaView {
                 Some(total) if total > 0 => {
                     format!("{}% ({} / {})", (bytes * 100 / total).min(100), human_size(bytes), human_size(total))
                 }
-                _ => format!("{} · 파일 {files}개 끝", human_size(bytes)),
+                _ => crate::trf!("{size} · 파일 {files}개 끝", size = human_size(bytes), files = files),
             };
-            let cancelling = if t.progress.cancelled() { " · 취소하는 중…" } else { " · Esc 로 취소" };
-            let waiting = if self.queue.is_empty() { String::new() } else { format!(" · 대기 {}건", self.queue.len()) };
-            format!("{} 중: {} · {amount}{waiting}{cancelling}", t.op.verb(), t.label)
+            let cancelling = if t.progress.cancelled() { tr(" · 취소하는 중…") } else { tr(" · Esc 로 취소") };
+            let waiting = if self.queue.is_empty() { String::new() } else { crate::trf!(" · 대기 {n}건", n = self.queue.len()) };
+            crate::trf!("{verb} 중: {label} · {amount}{waiting}{cancelling}", verb = t.op.verb_ing(), label = t.label, amount = amount, waiting = waiting, cancelling = cancelling)
         } else if let Some(notice) = &self.notice {
             notice.clone()
         } else {
-            format!("패널 {}개 · 포커스 {} · {}", self.layout.pane_count(), focus + 1, count)
+            crate::trf!("패널 {panes}개 · 포커스 {focus} · {count}", panes = self.layout.pane_count(), focus = focus + 1, count = count)
         };
         let update_chip = self.update.as_ref().map(|state| match state {
             UpdateState::Available(u) => div()
@@ -3193,10 +3242,10 @@ impl Render for TopaView {
                 .cursor_pointer()
                 .hover(|d| d.bg(t.accent_soft).opacity(0.85))
                 .active(|d| d.opacity(0.7))
-                .child(format!("새 버전 {} · 업데이트", u.version))
+                .child(crate::trf!("새 버전 {v} · 업데이트", v = u.version))
                 .on_click(cx.listener(|this, _, _, cx| this.start_update(cx)))
                 .into_any_element(),
-            UpdateState::Working(u) => div().child(format!("{} 내려받는 중…", u.version)).into_any_element(),
+            UpdateState::Working(u) => div().child(crate::trf!("{v} 내려받는 중…", v = u.version)).into_any_element(),
         });
         // 패널 너비를 화면 폭에서 균등 분할로 어림해 둔다. 좁은 패널은 열을 줄이는 데 쓴다.
         let side = if self.sidebar_collapsed { SIDEBAR_RAIL } else { self.sidebar_width };
@@ -3225,14 +3274,14 @@ impl Render for TopaView {
             let danger = rgb(ERROR_COLOR);
             let (name, is_dir) = match p.entries.as_slice() {
                 [e] => (e.name.clone(), e.kind == EntryKind::Dir),
-                many => (format!("{}개 항목", many.len()), false),
+                many => (crate::trf!("{n}개 항목", n = many.len()), false),
             };
             let accent = if permanent { danger } else { t.accent };
             let badge_bg = if permanent { rgba(0xd92d2022) } else { rgba(0x0a64f022) };
             let desc = if permanent {
-                "영구적으로 삭제합니다. 되돌릴 수 없습니다.".to_string()
+                tr("영구적으로 삭제합니다. 되돌릴 수 없습니다.").to_string()
             } else {
-                "휴지통으로 보냅니다. 휴지통에서 되돌릴 수 있습니다.".to_string()
+                tr("휴지통으로 보냅니다. 휴지통에서 되돌릴 수 있습니다.").to_string()
             };
             div()
                 .absolute()
@@ -3283,7 +3332,7 @@ impl Render for TopaView {
                                             div()
                                                 .text_size(px(16.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .child("삭제할까요?"),
+                                                .child(tr("삭제할까요?")),
                                         )
                                         .child(div().text_size(px(12.5)).text_color(if permanent { danger } else { t.text2 }).child(desc)),
                                 ),
@@ -3305,21 +3354,24 @@ impl Render for TopaView {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .justify_between()
+                                .justify_end()
                                 .gap(px(8.0))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(150.0))
                                         .text_size(px(11.0))
                                         .text_color(t.text2)
-                                        .child(if can_trash && !shift { "Shift 를 누르면 영구 삭제" } else { "" }),
+                                        .child(if can_trash && !shift { tr("Shift 를 누르면 영구 삭제") } else { "" }),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .gap(px(8.0))
                                         .child(
-                                            widgets::dialog_button("delete-cancel", "취소", "Esc", t.sel_inactive, t.text)
+                                            widgets::dialog_button("delete-cancel", tr("취소"), "Esc", t.sel_inactive, t.text)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.confirm_delete = None;
                                                     cx.notify();
@@ -3328,7 +3380,7 @@ impl Render for TopaView {
                                         .child(
                                             widgets::dialog_button(
                                                 "delete-ok",
-                                                if permanent { "영구 삭제" } else { "휴지통으로" },
+                                                if permanent { tr("영구 삭제") } else { tr("휴지통으로") },
                                                 if permanent && can_trash { "Shift+Enter" } else { "Enter" },
                                                 accent,
                                                 rgb(0xffffff),
@@ -3344,12 +3396,93 @@ impl Render for TopaView {
                         ),
                 )
         });
+        let settings_dialog = self.settings_open.then(|| {
+            let option = |id: &'static str, label: &'static str, value: &'static str| {
+                let on = self.language == value;
+                div()
+                    .id(id)
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if on { t.accent } else { t.line })
+                    .bg(if on { t.accent_soft } else { t.bg })
+                    .text_color(if on { t.accent } else { t.text })
+                    .hover(|d| d.bg(t.sel_inactive))
+                    .active(|d| d.bg(t.press))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_language(value, cx)))
+                    .child(label)
+            };
+            let on = self.check_updates;
+            div()
+                .id("settings-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000059))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("settings-card")
+                        .w(px(420.0))
+                        .max_w(gpui::relative(0.92))
+                        .p(px(20.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .rounded(px(12.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .shadow_lg()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(16.0)).child(tr("설정")))
+                        .child(div().text_color(t.text2).text_size(px(12.0)).child(tr("언어")))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(option("lang-system", tr("시스템 설정 따름"), "system"))
+                                .child(option("lang-ko", "한국어", "ko"))
+                                .child(option("lang-en", "English", "en")),
+                        )
+                        .child(
+                            div()
+                                .id("set-updates")
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_check_updates(cx)))
+                                .child(div().text_color(if on { t.accent } else { t.text2 }).child(if on { "☑" } else { "☐" }))
+                                .child(tr("시작할 때 새 버전 확인")),
+                        )
+                        .child(
+                            div().flex().justify_end().child(
+                                widgets::dialog_button("settings-close", tr("닫기"), "Esc", t.accent, rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+        });
         let overwrite_dialog = self.confirm_overwrite.as_ref().map(|p| {
             let shown: Vec<&str> = p.names.iter().take(3).map(String::as_str).collect();
             let more = p.names.len().saturating_sub(3);
             let mut list = shown.join(", ");
             if more > 0 {
-                list.push_str(&format!(" 외 {more}개"));
+                list.push_str(&crate::trf!(" 외 {n}개", n = more));
             }
             let button = widgets::dialog_button;
             div()
@@ -3376,11 +3509,11 @@ impl Render for TopaView {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("같은 이름이 {}개 있습니다", p.names.len())),
+                                .child(crate::trf!("같은 이름이 {n}개 있습니다", n = p.names.len())),
                         )
                         .child(div().text_color(t.text2).child(list))
                         .child(div().text_color(t.text2).child(
-                            "덮어쓰면 대상의 같은 이름 파일이 새 파일로 바뀝니다. 건너뛰면 그 항목만 그대로 둡니다.",
+                            tr("덮어쓰면 대상의 같은 이름 파일이 새 파일로 바뀝니다. 건너뛰면 그 항목만 그대로 둡니다."),
                         ))
                         .child(
                             div()
@@ -3389,7 +3522,7 @@ impl Render for TopaView {
                                 .justify_end()
                                 .gap(px(8.0))
                                 .child(
-                                    button("ow-cancel", "취소", "Esc", t.sel_inactive, t.text).on_click(
+                                    button("ow-cancel", tr("취소"), "Esc", t.sel_inactive, t.text).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.confirm_overwrite = None;
                                             cx.notify();
@@ -3397,11 +3530,11 @@ impl Render for TopaView {
                                     ),
                                 )
                                 .child(
-                                    button("ow-skip", "건너뛰기", "S", t.sel_inactive, t.text)
+                                    button("ow-skip", tr("건너뛰기"), "S", t.sel_inactive, t.text)
                                         .on_click(cx.listener(|this, _, _, cx| this.answer_overwrite(false, cx))),
                                 )
                                 .child(
-                                    button("ow-ok", "덮어쓰기", "Enter", t.accent, rgb(0xffffff))
+                                    button("ow-ok", tr("덮어쓰기"), "Enter", t.accent, rgb(0xffffff))
                                         .on_click(cx.listener(|this, _, _, cx| this.answer_overwrite(true, cx))),
                                 ),
                         ),
@@ -3416,34 +3549,34 @@ impl Render for TopaView {
             let mut rows: Vec<Option<MenuRow>> = Vec::new();
             if let MenuKind::Favorite(i) = m.kind {
                 let last = self.dirs.len().saturating_sub(1);
-                rows.push(Some(("위로 이동", "", i > 0, MenuAction::MoveFavorite(i, -1), None)));
-                rows.push(Some(("아래로 이동", "", i < last, MenuAction::MoveFavorite(i, 1), None)));
+                rows.push(Some((tr("위로 이동"), "", i > 0, MenuAction::MoveFavorite(i, -1), None)));
+                rows.push(Some((tr("아래로 이동"), "", i < last, MenuAction::MoveFavorite(i, 1), None)));
                 rows.push(None);
-                rows.push(Some(("즐겨찾기에서 제거", "", true, MenuAction::RemoveFavorite(i), None)));
+                rows.push(Some((tr("즐겨찾기에서 제거"), "", true, MenuAction::RemoveFavorite(i), None)));
             } else if m.kind == MenuKind::Columns {
                 let c = self.show_cols;
                 // 이름 열은 항상 보여야 하므로 눌러도 바뀌지 않는 체크 항목으로 둔다.
-                rows.push(Some(("이름", "", false, MenuAction::SelectAll, Some(true))));
-                rows.push(Some(("수정한 날짜", "", true, MenuAction::ToggleColumn(Column::Modified), Some(c.modified))));
-                rows.push(Some(("유형", "", true, MenuAction::ToggleColumn(Column::Kind), Some(c.kind))));
-                rows.push(Some(("크기", "", true, MenuAction::ToggleColumn(Column::Size), Some(c.size))));
+                rows.push(Some((tr("이름"), "", false, MenuAction::SelectAll, Some(true))));
+                rows.push(Some((tr("수정한 날짜"), "", true, MenuAction::ToggleColumn(Column::Modified), Some(c.modified))));
+                rows.push(Some((tr("유형"), "", true, MenuAction::ToggleColumn(Column::Kind), Some(c.kind))));
+                rows.push(Some((tr("크기"), "", true, MenuAction::ToggleColumn(Column::Size), Some(c.size))));
             } else {
                 rows.extend([
-                    Some(("열기", "Enter", open_ok, MenuAction::Open, None)),
-                    Some(("새 폴더", "F7", true, MenuAction::NewFolder, None)),
+                    Some((tr("열기"), "Enter", open_ok, MenuAction::Open, None)),
+                    Some((tr("새 폴더"), "F7", true, MenuAction::NewFolder, None)),
                     None,
-                    Some(("복사", "F5", any, MenuAction::Copy, None)),
-                    Some(("이동", "F6", any, MenuAction::Move, None)),
-                    Some(("이름 바꾸기", "F2", one, MenuAction::Rename, None)),
-                    Some(("삭제", "F8", any, MenuAction::Delete, None)),
+                    Some((tr("복사"), "F5", any, MenuAction::Copy, None)),
+                    Some((tr("이동"), "F6", any, MenuAction::Move, None)),
+                    Some((tr("이름 바꾸기"), "F2", one, MenuAction::Rename, None)),
+                    Some((tr("삭제"), "F8", any, MenuAction::Delete, None)),
                     None,
-                    Some(("모두 선택", all_key, true, MenuAction::SelectAll, None)),
+                    Some((tr("모두 선택"), all_key, true, MenuAction::SelectAll, None)),
                 ]);
                 if let Some(target) = self.favorite_target() {
                     let already = self.dirs.contains(&target);
                     rows.push(None);
                     rows.push(Some((
-                        if already { "즐겨찾기에서 제거" } else { "즐겨찾기에 추가" },
+                        if already { tr("즐겨찾기에서 제거") } else { tr("즐겨찾기에 추가") },
                         "",
                         true,
                         MenuAction::ToggleFavorite,
@@ -3480,7 +3613,7 @@ impl Render for TopaView {
                                     cx.notify();
                                 }))
                                 .child(widgets::icon(Icon::ArrowLeft, 12.0, t.text2))
-                                .child("뒤로")
+                                .child(tr("뒤로"))
                                 .into_any_element(),
                         );
                     }
@@ -3530,7 +3663,7 @@ impl Render for TopaView {
                         );
                     }
                 } else {
-                    shell_rows.push(note("탐색기 메뉴를 불러오는 중…".into()).into_any_element());
+                    shell_rows.push(note(tr("탐색기 메뉴를 불러오는 중…").into()).into_any_element());
                 }
             }
 
@@ -3641,9 +3774,9 @@ impl Render for TopaView {
                         .border_1()
                         .border_color(t.line)
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(if r.create {
-                            "새 폴더 만들기".to_string()
+                            tr("새 폴더 만들기").to_string()
                         } else {
-                            format!("'{}' 이름 바꾸기", r.old)
+                            crate::trf!("'{name}' 이름 바꾸기", name = r.old)
                         }))
                         .child(
                             div()
@@ -3683,7 +3816,7 @@ impl Render for TopaView {
                                         .child(r.ed.text[b..].to_string())
                                 }),
                         )
-                        .child(div().text_size(px(12.0)).text_color(t.text2).child("Enter 확인 · Esc 취소")),
+                        .child(div().text_size(px(12.0)).text_color(t.text2).child(tr("Enter 확인 · Esc 취소"))),
                 )
         });
         div()
@@ -3742,6 +3875,7 @@ impl Render for TopaView {
             .children(dialog)
             .children(confirm)
             .children(overwrite_dialog)
+            .children(settings_dialog)
             .children(rename)
             .children(menu)
     }

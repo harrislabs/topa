@@ -39,6 +39,7 @@ icons! {
     ChevronDown => "chevron-down",
     Check => "check",
     Trash => "trash",
+    Gear => "gear",
     Sidebar => "sidebar",
     WinMin => "win-min",
     WinMax => "win-max",

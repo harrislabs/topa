@@ -45,6 +45,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// 목록에서 감춘 열(`modified`, `kind`, `size`). 이름 열은 항상 보인다.
     pub hidden_columns: Vec<String>,
+    /// 화면 언어. `system`(OS 설정을 따름), `ko`, `en` 중 하나.
+    pub language: String,
 }
 
 impl Default for Settings {
@@ -56,6 +58,7 @@ impl Default for Settings {
             panes: Vec::new(),
             check_updates: true,
             hidden_columns: Vec::new(),
+            language: "system".into(),
         }
     }
 }
@@ -88,6 +91,7 @@ impl Settings {
                     s.hidden_columns =
                         value.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect();
                 }
+                "language" if matches!(value, "system" | "ko" | "en") => s.language = value.to_string(),
                 "preset" if !value.is_empty() => s.preset = value.to_string(),
                 // `pane=활성 번호<탭>경로<탭>경로…`. 줄 순서가 패널 순서다.
                 "pane" => {
@@ -107,6 +111,7 @@ impl Settings {
             "sidebar_collapsed={}\nsidebar_width={}\npreset={}\ncheck_updates={}\n",
             self.sidebar_collapsed, self.sidebar_width, self.preset, self.check_updates
         );
+        out.push_str(&format!("language={}\n", self.language));
         if !self.hidden_columns.is_empty() {
             out.push_str(&format!("hidden_columns={}\n", self.hidden_columns.join(",")));
         }
@@ -163,6 +168,7 @@ mod tests {
             ],
             check_updates: false,
             hidden_columns: vec!["kind".into(), "size".into()],
+            language: "en".into(),
         };
         assert_eq!(Settings::parse(&s.render()), s);
     }
