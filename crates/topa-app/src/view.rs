@@ -14,7 +14,7 @@ use gpui::{
     px, rgb, rgba, uniform_list, ScrollStrategy, UniformListScrollHandle,
 };
 use topa_core::{
-    Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, Tab, VfsRegistry,
+    Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, VfsRegistry,
     copy_into, delete_tree, move_into,
 };
 use topa_platform::{LocalVfs, PaneTabs, SavedConnection, Settings, saved, secrets};
@@ -233,6 +233,8 @@ pub struct TopaView {
     selected: HashMap<PaneId, Selection>,
     /// 패널별 목록 스크롤 핸들. 키보드로 선택을 옮길 때 보이는 곳으로 스크롤한다.
     scrolls: HashMap<PaneId, UniformListScrollHandle>,
+    /// 지금 보이지 않는 탭의 목록·선택·스크롤. 탭으로 돌아오면 그대로 되살린다.
+    tab_cache: HashMap<(PaneId, u32), TabCache>,
     registry: VfsRegistry,
     ftp: Arc<FtpVfs>,
     sftp: Arc<SftpVfs>,
@@ -343,6 +345,38 @@ struct PendingDelete {
 }
 
 /// 진행 중인 복사·이동·삭제.
+/// 보이지 않게 된 탭의 화면 상태.
+struct TabCache {
+    location: Location,
+    list: Arc<Vec<Entry>>,
+    selection: Selection,
+    /// 목록 맨 위에 보이던 행 번호.
+    top: usize,
+}
+
+/// 탭 막대에서 끌고 있는 탭.
+struct DraggedTab {
+    pane: PaneId,
+    index: usize,
+    label: String,
+}
+
+/// 탭을 끄는 동안 마우스를 따라다니는 그림.
+struct TabGhost(String);
+
+impl Render for TabGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(3.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x3b82f6))
+            .text_color(rgb(0xffffff))
+            .text_size(px(12.0))
+            .child(self.0.clone())
+    }
+}
+
 /// 대기열에 줄 세우는 복사·이동·삭제 한 건.
 struct Job {
     op: TransferOp,
@@ -428,6 +462,7 @@ impl TopaView {
             resizing: false,
             transfer: None,
             queue: VecDeque::new(),
+            tab_cache: HashMap::new(),
             queue_failures: Vec::new(),
             confirm_delete: None,
             renaming: None,
@@ -452,6 +487,7 @@ impl TopaView {
         self.layout = preset.build(Location::local("."));
         self.data.clear();
         self.selected.clear();
+        self.tab_cache.clear();
         for (i, id) in self.layout.pane_ids().into_iter().enumerate() {
             let dir = &self.dirs[i % self.dirs.len()];
             if let Some(pane) = self.layout.pane_mut(id) {
@@ -469,8 +505,7 @@ impl TopaView {
                 continue;
             }
             if let Some(pane) = self.layout.pane_mut(id) {
-                pane.tabs = paths.iter().map(|p| Tab { location: Location::local(p) }).collect();
-                pane.active = saved.active.min(pane.tabs.len() - 1);
+                pane.set_tabs(paths.iter().map(|p| Location::local(p)).collect(), saved.active);
             }
             self.load(id, cx);
         }
@@ -482,15 +517,24 @@ impl TopaView {
 
     /// 패널의 현재 위치 목록을 백그라운드에서 읽어 온다. 읽는 동안 화면은 멈추지 않는다.
     fn load(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        self.load_with(id, false, cx);
+    }
+
+    /// `keep` 이면 보이는 목록·선택·스크롤을 그대로 두고 조용히 새로 읽는다(탭으로 돌아왔을 때).
+    fn load_with(&mut self, id: PaneId, keep: bool, cx: &mut Context<Self>) {
         let Some(loc) = self.pane_location(id) else { return };
-        self.selected.remove(&id);
-        let handle = self.scrolls.entry(id).or_default().clone();
-        handle.scroll_to_item_strict(0, ScrollStrategy::Top);
+        if !keep {
+            self.selected.remove(&id);
+            let handle = self.scrolls.entry(id).or_default().clone();
+            handle.scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
         let Some(vfs) = self.registry.get(&loc) else {
             self.data.insert(id, PaneData::Failed("지원하지 않는 위치입니다".into()));
             return;
         };
-        self.data.insert(id, PaneData::Loading);
+        if !(keep && matches!(self.data.get(&id), Some(PaneData::Ready(_)))) {
+            self.data.insert(id, PaneData::Loading);
+        }
         cx.spawn(async move |this, cx| {
             let requested = loc.clone();
             // 목록 조회와 정렬은 백그라운드에서 끝내서, 항목이 많아도 화면 스레드는 막지 않는다.
@@ -509,7 +553,15 @@ impl TopaView {
                     return;
                 }
                 let state = match result {
-                    Ok(list) => PaneData::Ready(Arc::new(list)),
+                    Ok(list) => {
+                        // 선택해 둔 행이 목록 끝을 넘으면 걷어 낸다.
+                        if let Some(sel) = this.selected.get_mut(&id) {
+                            sel.items.retain(|&i| i < list.len());
+                            sel.cursor = sel.cursor.min(list.len().saturating_sub(1));
+                            sel.anchor = sel.anchor.min(list.len().saturating_sub(1));
+                        }
+                        PaneData::Ready(Arc::new(list))
+                    }
                     Err(err) => PaneData::Failed(err.to_string()),
                 };
                 this.data.insert(id, state);
@@ -523,6 +575,7 @@ impl TopaView {
     /// 활성 탭의 위치를 복제한 새 탭을 만들어 연다.
     fn new_tab(&mut self, id: PaneId, cx: &mut Context<Self>) {
         let Some(loc) = self.pane_location(id) else { return };
+        self.stash_tab(id);
         if let Some(pane) = self.layout.pane_mut(id) {
             pane.add_tab(loc);
         }
@@ -532,8 +585,12 @@ impl TopaView {
     fn close_tab(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
         let Some(pane) = self.layout.pane_mut(id) else { return };
         let was_active = pane.active;
+        let closed = pane.tabs.get(index).map(|t| t.id);
         if !pane.close_tab(index) {
             return;
+        }
+        if let Some(tab) = closed {
+            self.tab_cache.remove(&(id, tab));
         }
         // 활성 탭이 그대로면 목록을 다시 읽지 않는다.
         if index == was_active {
@@ -545,26 +602,79 @@ impl TopaView {
     }
 
     fn select_tab(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
-        let Some(pane) = self.layout.pane_mut(id) else { return };
-        let before = pane.active;
-        if pane.select_tab(index) && pane.active != before {
-            self.tab_changed(id, cx);
+        let Some(pane) = self.layout.pane(id) else { return };
+        if index >= pane.tabs.len() || index == pane.active {
+            return;
         }
+        self.stash_tab(id);
+        if let Some(pane) = self.layout.pane_mut(id) {
+            pane.select_tab(index);
+        }
+        self.tab_changed(id, cx);
     }
 
     fn cycle_tab(&mut self, id: PaneId, delta: isize, cx: &mut Context<Self>) {
-        let Some(pane) = self.layout.pane_mut(id) else { return };
+        let Some(pane) = self.layout.pane(id) else { return };
         if pane.tabs.len() > 1 {
-            pane.cycle_tab(delta);
+            self.stash_tab(id);
+            if let Some(pane) = self.layout.pane_mut(id) {
+                pane.cycle_tab(delta);
+            }
             self.tab_changed(id, cx);
         }
     }
 
-    /// 활성 탭이 바뀌었다. 그 탭의 위치 목록을 새로 읽는다.
+    /// 탭 막대에서 끌어다 놓은 탭을 `to` 자리로 옮긴다(같은 패널 안에서만).
+    fn move_tab(&mut self, id: PaneId, from: usize, to: usize, cx: &mut Context<Self>) {
+        if let Some(pane) = self.layout.pane_mut(id) {
+            pane.move_tab(from, to);
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 보고 있던 탭의 목록·선택·스크롤을 기억해 둔다. 활성 탭을 바꾸기 직전에 부른다.
+    fn stash_tab(&mut self, id: PaneId) {
+        let (Some(pane), Some(PaneData::Ready(list))) = (self.layout.pane(id), self.data.get(&id)) else {
+            return;
+        };
+        let tab = pane.active_tab();
+        let top = self.scrolls.get(&id).map_or(0, |h| {
+            let state = h.0.borrow();
+            match state.last_item_size {
+                Some(size) if size.item.height > px(0.0) => {
+                    ((-state.base_handle.offset().y) / size.item.height).round().max(0.0) as usize
+                }
+                _ => 0,
+            }
+        });
+        let cache = TabCache {
+            location: tab.location.clone(),
+            list: list.clone(),
+            selection: self.selected.get(&id).cloned().unwrap_or_default(),
+            top,
+        };
+        self.tab_cache.insert((id, tab.id), cache);
+    }
+
+    /// 활성 탭이 바뀌었다. 기억해 둔 화면이 있으면 되살리고 조용히 새로 읽고, 없으면 새로 읽는다.
     fn tab_changed(&mut self, id: PaneId, cx: &mut Context<Self>) {
         self.layout.set_focus(id);
         self.notice = None;
-        self.load(id, cx);
+        let cached = self.layout.pane(id).and_then(|p| {
+            let tab = p.active_tab();
+            self.tab_cache.remove(&(id, tab.id)).filter(|c| c.location == tab.location)
+        });
+        match cached {
+            Some(c) => {
+                self.data.insert(id, PaneData::Ready(c.list));
+                self.selected.insert(id, c.selection);
+                let handle = self.scrolls.entry(id).or_default().clone();
+                handle.scroll_to_item_strict(c.top, ScrollStrategy::Top);
+                self.load_with(id, true, cx);
+            }
+            None => self.load(id, cx),
+        }
         self.persist();
         cx.notify();
     }
@@ -1061,7 +1171,7 @@ impl TopaView {
                 .into_iter()
                 .filter_map(|id| self.layout.pane(id))
                 .map(|pane| {
-                    let local = |t: &&Tab| t.location.scheme() == "local";
+                    let local = |t: &&topa_core::Tab| t.location.scheme() == "local";
                     let active = pane.tabs[..pane.active].iter().filter(local).count();
                     PaneTabs {
                         active,
@@ -1831,6 +1941,7 @@ impl TopaView {
         }
 
         let many = pane.tabs.len() > 1;
+        let accent_soft = t.accent_soft;
         let mut tabs = div()
             .flex()
             .flex_none()
@@ -1868,6 +1979,16 @@ impl TopaView {
                         cx.stop_propagation();
                     }),
                 )
+                .on_drag(
+                    DraggedTab { pane: id, index: i, label: tab.location.display_name() },
+                    |d, _, _, cx| cx.new(|_| TabGhost(d.label.clone())),
+                )
+                .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(accent_soft))
+                .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| {
+                    if d.pane == id {
+                        this.move_tab(id, d.index, i, cx);
+                    }
+                }))
                 .child(div().overflow_hidden().whitespace_nowrap().child(tab.location.display_name()));
             if many {
                 item = item.child(

@@ -17,6 +17,8 @@ pub enum Axis {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
+    /// 패널 안에서 겹치지 않는 번호. 탭 순서가 바뀌어도 같은 탭을 알아보는 데 쓴다.
+    pub id: u32,
     pub location: Location,
 }
 
@@ -25,11 +27,38 @@ pub struct Pane {
     pub id: PaneId,
     pub tabs: Vec<Tab>,
     pub active: usize,
+    next_tab: u32,
 }
 
 impl Pane {
     fn new(id: PaneId, location: Location) -> Self {
-        Self { id, tabs: vec![Tab { location }], active: 0 }
+        Self { id, tabs: vec![Tab { id: 0, location }], active: 0, next_tab: 1 }
+    }
+
+    fn make_tab(&mut self, location: Location) -> Tab {
+        let tab = Tab { id: self.next_tab, location };
+        self.next_tab += 1;
+        tab
+    }
+
+    /// 탭 전체를 `locations` 로 바꾼다(앱을 다시 켤 때 되살리는 데 쓴다). 비어 있으면 무시한다.
+    pub fn set_tabs(&mut self, locations: Vec<Location>, active: usize) {
+        if locations.is_empty() {
+            return;
+        }
+        self.tabs = locations.into_iter().map(|l| self.make_tab(l)).collect();
+        self.active = active.min(self.tabs.len() - 1);
+    }
+
+    /// `from` 탭을 `to` 자리로 옮긴다. 활성이던 탭은 계속 활성이다.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let active_id = self.tabs[self.active].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
     }
 
     pub fn active_tab(&self) -> &Tab {
@@ -39,7 +68,8 @@ impl Pane {
     /// 활성 탭 바로 뒤에 새 탭을 만들어 활성화하고, 그 위치를 돌려준다.
     pub fn add_tab(&mut self, location: Location) -> usize {
         let at = self.active + 1;
-        self.tabs.insert(at, Tab { location });
+        let tab = self.make_tab(location);
+        self.tabs.insert(at, tab);
         self.active = at;
         at
     }
@@ -405,6 +435,33 @@ mod tests {
         assert!(!p.close_tab(0));
         assert!(!p.select_tab(5));
         assert_eq!(p.tabs.len(), 1);
+    }
+
+    #[test]
+    fn move_tab_keeps_active_tab_and_ids_stay_unique() {
+        let mut l = Layout::single(Location::local("/a"));
+        let p = l.pane_mut(0).unwrap();
+        p.add_tab(Location::local("/b"));
+        p.add_tab(Location::local("/c"));
+        p.select_tab(1); // /b
+        p.move_tab(0, 2); // /a 를 맨 뒤로
+        let order: Vec<_> = p.tabs.iter().map(|t| t.location.path()).collect();
+        assert_eq!(order, ["/b", "/c", "/a"]);
+        assert_eq!(p.active_tab().location.path(), "/b");
+        p.move_tab(1, 1);
+        p.move_tab(9, 0);
+        assert_eq!(p.tabs.len(), 3);
+        let mut ids: Vec<_> = p.tabs.iter().map(|t| t.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+        // 닫은 뒤 새로 만든 탭도 번호가 겹치지 않는다.
+        p.close_tab(0);
+        p.add_tab(Location::local("/d"));
+        let mut ids: Vec<_> = p.tabs.iter().map(|t| t.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
     }
 
     #[test]
