@@ -3626,15 +3626,16 @@ impl TopaView {
                 .hover(|d| d.bg(t.sel_inactive))
                 .active(|d| d.bg(t.press));
             if rail {
-                let base = base.justify_center().py(px(4.0)).tooltip({
+                // 펼친 목록과 같은 18px 아이콘. 칸만 넉넉히 두어 누르기 쉽게 한다.
+                let base = base.justify_center().py(px(8.0)).tooltip({
                     let name = name.clone();
                     move |_, cx| cx.new(|_| Tip(name.clone())).into()
                 });
                 match icon {
-                    Some(icon) => base.child(img(icon).w(px(30.0)).h(px(30.0))),
+                    Some(icon) => base.child(img(icon).w(px(18.0)).h(px(18.0))),
                     None => base.child(
-                        div().w(px(30.0)).h(px(30.0)).flex().items_center().justify_center().child(widgets::icon(
-                            fallback, 18.0, color,
+                        div().w(px(18.0)).h(px(18.0)).flex().items_center().justify_center().child(widgets::icon(
+                            fallback, 15.0, color,
                         )),
                     ),
                 }
