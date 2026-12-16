@@ -203,6 +203,7 @@ struct ContextMenu {
 #[derive(Clone, Copy)]
 enum MenuAction {
     Open,
+    NewFolder,
     Copy,
     Move,
     Rename,
@@ -212,6 +213,8 @@ enum MenuAction {
 
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
 struct Renaming {
+    /// 이름 바꾸기가 아니라 새 폴더 이름을 묻는 중이면 true.
+    create: bool,
     pane: PaneId,
     old: String,
     text: String,
@@ -413,17 +416,55 @@ impl TopaView {
     fn open_cursor(&mut self, cx: &mut Context<Self>) {
         let pane = self.layout.focus();
         let entries = self.selected_entries(pane);
-        if let ([entry], Some(loc)) = (entries.as_slice(), self.pane_location(pane))
-            && entry.kind == EntryKind::Dir
-        {
-            self.navigate(pane, loc.join(&entry.name), cx);
+        if let ([entry], Some(loc)) = (entries.as_slice(), self.pane_location(pane)) {
+            self.open_entry(pane, &loc, entry, cx);
         }
+    }
+
+    /// 폴더면 들어가고, 로컬 파일이면 OS 기본 앱으로 연다.
+    fn open_entry(&mut self, pane: PaneId, dir: &Location, entry: &Entry, cx: &mut Context<Self>) {
+        let target = dir.join(&entry.name);
+        if entry.kind == EntryKind::Dir {
+            self.navigate(pane, target, cx);
+        } else if target.scheme() == "local" {
+            let path = PathBuf::from(target.path());
+            self.notice = Some(match topa_platform::open_with_default(&path) {
+                Ok(()) => format!("열기: {}", entry.name),
+                Err(err) => format!("열기 실패: {err}"),
+            });
+            cx.notify();
+        } else {
+            self.notice = Some("원격 파일은 먼저 로컬로 복사한 뒤 열 수 있습니다".into());
+            cx.notify();
+        }
+    }
+
+    /// F7: 새 폴더 이름을 묻는다.
+    fn ask_new_folder(&mut self, cx: &mut Context<Self>) {
+        if self.transfer.is_some() {
+            return;
+        }
+        let pane = self.layout.focus();
+        self.renaming = Some(Renaming { create: true, pane, old: String::new(), text: "새 폴더".into() });
+        cx.notify();
+    }
+
+    /// 클릭한 자리에 우클릭 메뉴를 연다. 화면 가장자리에서 잘리지 않게 안쪽으로 당긴다.
+    fn open_menu(&mut self, ev: &MouseDownEvent, window: &Window) {
+        let size = window.viewport_size();
+        let x: f32 = ev.position.x.into();
+        let y: f32 = ev.position.y.into();
+        let (w, h): (f32, f32) = (size.width.into(), size.height.into());
+        self.menu = Some(ContextMenu {
+            pos: gpui::point(px(x.min(w - 236.0).max(0.0)), px(y.min(h - 250.0).max(0.0))),
+        });
     }
 
     fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
         self.menu = None;
         match action {
             MenuAction::Open => self.open_cursor(cx),
+            MenuAction::NewFolder => self.ask_new_folder(cx),
             MenuAction::Copy => self.start_transfer(TransferOp::Copy, None, cx),
             MenuAction::Move => self.start_transfer(TransferOp::Move, None, cx),
             MenuAction::Rename => self.ask_rename(cx),
@@ -453,7 +494,7 @@ impl TopaView {
         match entries.len() {
             1 => {
                 let entry = entries.remove(0);
-                self.renaming = Some(Renaming { pane, text: entry.name.clone(), old: entry.name });
+                self.renaming = Some(Renaming { create: false, pane, text: entry.name.clone(), old: entry.name });
             }
             0 => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
             _ => self.notice = Some("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다".into()),
@@ -464,7 +505,7 @@ impl TopaView {
     fn confirm_rename(&mut self, cx: &mut Context<Self>) {
         let Some(r) = self.renaming.take() else { return };
         let new_name = r.text.trim().to_string();
-        if new_name.is_empty() || new_name == r.old {
+        if new_name.is_empty() || (!r.create && new_name == r.old) {
             cx.notify();
             return;
         }
@@ -477,6 +518,28 @@ impl TopaView {
         let (from, to) = (dir.join(&r.old), dir.join(&new_name));
         let Some(vfs) = self.registry.get(&dir) else { return };
         let pane = r.pane;
+        if r.create {
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { vfs.make_dir(&to) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.notice = Some(match result {
+                        Ok(()) => format!("새 폴더: {new_name}"),
+                        Err(err) => format!("새 폴더 만들기 실패: {err}"),
+                    });
+                    if this.pane_location(pane).as_ref() == Some(&dir) {
+                        this.load(pane, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -756,6 +819,7 @@ impl TopaView {
             "f5" => self.start_transfer(TransferOp::Copy, None, cx),
             "f6" => self.start_transfer(TransferOp::Move, None, cx),
             "f2" => self.ask_rename(cx),
+            "f7" => self.ask_new_folder(cx),
             "f8" | "delete" => self.ask_delete(cx),
             "escape" => self.cancel_copy(cx),
             _ => {}
@@ -1219,7 +1283,6 @@ impl TopaView {
                     _ if i % 2 == 1 => (Some(t.bg_alt), t.text, t.text2),
                     _ => (None, t.text, t.text2),
                 };
-                let name = e.name.clone();
                 div()
                     .id(("row", i))
                     .w_full()
@@ -1233,19 +1296,13 @@ impl TopaView {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
                             this.layout.set_focus(id);
                             let sel = this.selected.entry(id).or_default();
                             if !sel.items.contains(&i) {
                                 *sel = Selection { anchor: i, cursor: i, items: BTreeSet::from([i]) };
                             }
-                            // 화면 가장자리에서 메뉴가 잘리지 않게 안쪽으로 당긴다.
-                            let size = window.viewport_size();
-                            let x: f32 = ev.position.x.into();
-                            let y: f32 = ev.position.y.into();
-                            let (w, h): (f32, f32) = (size.width.into(), size.height.into());
-                            this.menu = Some(ContextMenu {
-                                pos: gpui::point(px(x.min(w - 236.0).max(0.0)), px(y.min(h - 210.0).max(0.0))),
-                            });
+                            this.open_menu(ev, window);
                             cx.notify();
                         }),
                     )
@@ -1267,10 +1324,12 @@ impl TopaView {
                             sel.items = BTreeSet::from([i]);
                             sel.anchor = i;
                         }
-                        if ev.click_count() >= 2 && is_dir {
-                            if let Some(loc) = this.pane_location(id) {
-                                this.navigate(id, loc.join(&name), cx);
-                            }
+                        if ev.click_count() >= 2
+                            && let Some(loc) = this.pane_location(id)
+                            && let Some(PaneData::Ready(list)) = this.data.get(&id)
+                            && let Some(entry) = list.get(i).cloned()
+                        {
+                            this.open_entry(id, &loc, &entry, cx);
                         }
                         cx.notify();
                     }))
@@ -1423,6 +1482,16 @@ impl TopaView {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.layout.set_focus(id);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    // 행이 아닌 빈 곳: 선택을 비우고 메뉴를 연다.
+                    this.layout.set_focus(id);
+                    this.selected.insert(id, Selection::default());
+                    this.open_menu(ev, window);
                     cx.notify();
                 }),
             )
@@ -1714,10 +1783,11 @@ impl Render for TopaView {
             let entries = self.selected_entries(self.layout.focus());
             let one = entries.len() == 1;
             let any = !entries.is_empty();
-            let open_ok = one && entries[0].kind == EntryKind::Dir;
+            let open_ok = one;
             let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
-            let rows: [Option<(&'static str, &'static str, bool, MenuAction)>; 8] = [
+            let rows: [Option<(&'static str, &'static str, bool, MenuAction)>; 9] = [
                 Some(("열기", "Enter", open_ok, MenuAction::Open)),
+                Some(("새 폴더", "F7", true, MenuAction::NewFolder)),
                 None,
                 Some(("복사", "F5", any, MenuAction::Copy)),
                 Some(("이동", "F6", any, MenuAction::Move)),
@@ -1810,7 +1880,11 @@ impl Render for TopaView {
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.line)
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("'{}' 이름 바꾸기", r.old)))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(if r.create {
+                            "새 폴더 만들기".to_string()
+                        } else {
+                            format!("'{}' 이름 바꾸기", r.old)
+                        }))
                         .child(
                             div()
                                 .h(px(28.0))
