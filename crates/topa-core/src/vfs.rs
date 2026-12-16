@@ -47,6 +47,20 @@ impl Location {
         self.path().split_once('/').map_or(self.path(), |(auth, _)| auth)
     }
 
+    /// 서버 칩에 보일 `user@host[:port]`. 그 프로토콜의 기본 포트는 생략한다. 로컬이면 빈 문자열.
+    pub fn server_label(&self) -> String {
+        let auth = self.authority();
+        let default = match self.scheme() {
+            "ftp" => "21",
+            "sftp" => "22",
+            _ => return auth.to_string(),
+        };
+        match auth.rsplit_once(':') {
+            Some((head, port)) if port == default => head.to_string(),
+            _ => auth.to_string(),
+        }
+    }
+
     /// 원격 위치의 `/` 로 시작하는 경로 부분. 로컬이면 `path()` 와 같다.
     pub fn remote_path(&self) -> &str {
         if self.scheme() == "local" {
@@ -197,6 +211,15 @@ mod tests {
         let loc = Location::new("sftp://host/home/a");
         assert_eq!(loc.scheme(), "sftp");
         assert_eq!(loc.path(), "host/home/a");
+    }
+
+    #[test]
+    fn server_label_drops_default_port() {
+        assert_eq!(Location::new("ftp://demo@host:21/a").server_label(), "demo@host");
+        assert_eq!(Location::new("sftp://demo@host:22/").server_label(), "demo@host");
+        assert_eq!(Location::new("ftp://demo@host:2121/").server_label(), "demo@host:2121");
+        assert_eq!(Location::new("sftp://demo@host:21/").server_label(), "demo@host:21");
+        assert_eq!(Location::local("/tmp").server_label(), "");
     }
 
     #[test]

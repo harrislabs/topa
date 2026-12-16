@@ -4420,21 +4420,53 @@ impl TopaView {
                 chain.push(parent);
             }
             chain.reverse();
-            let hidden = chain.len().saturating_sub(4);
+            let remote = loc.scheme() != "local";
+            // 원격이면 루트(서버)는 칩 하나로 늘 맨 앞에 보이고, 나머지 조각만 접는다.
+            let first = usize::from(remote);
+            let start = chain.len().saturating_sub(4).max(first);
+            let last = chain.len() - 1;
             let mut crumbs = div().flex().flex_none().items_center().gap(px(2.0)).text_size(px(12.0));
-            if loc.scheme() != "local" {
+            if remote {
+                let root = chain[0].clone();
+                let (bg, fg) = if active_pane { (t.accent_soft, t.accent) } else { (t.sel_inactive, t.text2) };
+                let full = format!("{}://{}", loc.scheme(), loc.authority());
                 crumbs = crumbs.child(
                     div()
-                        .mr(px(4.0))
-                        .px(px(6.0))
-                        .rounded(px(8.0))
-                        .text_size(px(10.0))
-                        .bg(t.accent_soft)
-                        .text_color(t.accent)
-                        .child(loc.scheme().to_uppercase()),
+                        .id(("crumb-server", id as usize))
+                        .h(px(20.0))
+                        .px(px(7.0))
+                        .mr(px(2.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(bg)
+                        .text_color(fg)
+                        .hover(|d| d.opacity(0.8))
+                        .child(widgets::icon(Icon::Network, 11.0, fg))
+                        .child(div().text_size(px(10.0)).font_weight(FontWeight::BOLD).child(loc.scheme().to_uppercase()))
+                        .child(loc.server_label())
+                        .tooltip(move |_, cx| cx.new(|_| Tip(full.clone())).into())
+                        .on_click(cx.listener({
+                            let root = root.clone();
+                            move |this, ev: &ClickEvent, _, cx| {
+                                this.layout.set_focus(id);
+                                this.open_location(id, root.clone(), ev.modifiers(), cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, _, cx| {
+                                this.layout.set_focus(id);
+                                this.open_tab_at(id, root.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
                 );
             }
-            if hidden > 0 {
+            if start > first {
                 // 앞쪽 조각은 접는다. 눌러서 경로를 직접 고치면 전체가 보인다.
                 crumbs = crumbs.child(
                     div()
@@ -4453,9 +4485,8 @@ impl TopaView {
                         })),
                 );
             }
-            let last = chain.len() - 1;
-            for (i, place) in chain.into_iter().enumerate().skip(hidden) {
-                if i > hidden {
+            for (i, place) in chain.into_iter().enumerate().skip(start) {
+                if i > start || remote {
                     crumbs = crumbs.child(widgets::icon(Icon::ChevronRight, 10.0, t.text2));
                 }
                 let name = place.display_name();
