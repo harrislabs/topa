@@ -56,7 +56,7 @@ fn main() {
 #[cfg(windows)]
 fn set_window_icons(window: &gpui::Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if let Ok(handle) = window.window_handle()
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
         && let RawWindowHandle::Win32(h) = handle.as_raw()
     {
         topa_platform::windows::set_window_icons(h.hwnd.get());
