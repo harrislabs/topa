@@ -1177,7 +1177,8 @@ impl TopaView {
         let y: f32 = ev.position.y.into();
         let (w, h): (f32, f32) = (size.width.into(), size.height.into());
         self.menu = Some(ContextMenu {
-            pos: gpui::point(px(x.min(w - 236.0).max(0.0)), px(y.min(h - 340.0).max(0.0))),
+            // 메뉴 폭은 250. 세로는 메뉴 내용 높이를 아는 그리는 쪽에서 맞춘다.
+            pos: gpui::point(px(x.min(w - 258.0).max(0.0)), px(y.min(h - 8.0).max(0.0))),
             kind,
         });
     }
@@ -3811,13 +3812,15 @@ impl Render for TopaView {
             }
 
             // 메뉴 상자. 길어지면 화면 안에서 스크롤한다.
-            let top = f32::from(m.pos.y).min((vh - 520.0).max(8.0));
+            // 짧은 메뉴는 커서 자리에 그대로 두고, 탐색기 항목이 이어 붙는 긴 메뉴만 위로 끌어올린다.
+            let est_h = if m.kind == MenuKind::Items { 520.0 } else { rows.len() as f32 * 28.0 + 16.0 };
+            let top = f32::from(m.pos.y).min((vh - est_h).max(8.0));
             let mut card = div()
                 .id("context-menu")
                 .absolute()
                 .left(m.pos.x)
                 .top(px(top))
-                .w(px(250.0))
+                .w(px(if m.kind == MenuKind::Items { 250.0 } else { 200.0 }))
                 .max_h(px((vh - top - 8.0).max(120.0)))
                 .overflow_y_scroll()
                 .py(px(6.0))
