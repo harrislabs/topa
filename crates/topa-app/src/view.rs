@@ -315,6 +315,8 @@ pub struct TopaView {
     /// 패널 분할선을 끄는 중.
     split_drag: Option<SplitDrag>,
     palette: Option<Palette>,
+    /// 상태 표시줄 위에 전송 작업 목록을 펼쳐 둔 상태.
+    transfer_panel: bool,
     /// 열 너비(수정한 날짜·유형·크기)와 열 경계를 끄는 중인 상태 `(열, 시작 x, 시작 너비)`.
     col_widths: [f32; 3],
     col_drag: Option<(usize, f32, f32)>,
@@ -513,6 +515,7 @@ enum MenuAction {
     EditPath,
     Palette,
     Help,
+    ToggleTransfers,
 }
 
 /// 명령 팔레트·단축키 도움말에 나오는 명령. 이름은 문구 표의 키이고 단축키는 OS 에 맞춰 둘 중 하나를 쓴다.
@@ -559,6 +562,7 @@ fn commands() -> Vec<Command> {
         c("삭제", "⌘⌫", "Delete", Delete),
         c("경로 복사", "⇧⌘C", "Ctrl+Shift+C", CopyPath),
         c("사이드바 접기/펼치기", "⌘B", "Ctrl+B", ToggleSidebar),
+        c("전송 작업 보기/숨기기", "", "", ToggleTransfers),
         c("명령 팔레트", "⇧⌘P", "Ctrl+Shift+P", Palette),
         c("단축키 도움말", "⌘/", "Ctrl+/", Help),
     ]
@@ -763,6 +767,7 @@ impl TopaView {
             resizing: false,
             split_drag: None,
             palette: None,
+            transfer_panel: false,
             col_widths: saved.column_widths.map(|w| w.clamp(COL_MIN, COL_MAX)),
             col_drag: None,
             split_sizes: Default::default(),
@@ -1974,6 +1979,10 @@ impl TopaView {
             MenuAction::MirrorPane => self.mirror_to_other_pane(cx),
             MenuAction::ToggleSidebar => self.toggle_sidebar(cx),
             MenuAction::EditPath => self.start_path_edit(self.layout.focus(), cx),
+            MenuAction::ToggleTransfers => {
+                self.transfer_panel = !self.transfer_panel;
+                cx.notify();
+            }
             MenuAction::Palette => self.open_palette(false, cx),
             MenuAction::Help => self.open_palette(true, cx),
             MenuAction::Open => self.open_cursor(cx),
@@ -2397,10 +2406,9 @@ impl TopaView {
             op,
             progress: progress.clone(),
             label,
-            total: match entries.as_slice() {
-                [e] if e.kind == EntryKind::File && op != TransferOp::Delete => Some(e.size),
-                _ => None,
-            },
+            // 파일만 있으면 전체 크기를 안다. 폴더가 섞이면 훑어 보기 전에는 모른다.
+            total: (op != TransferOp::Delete && entries.iter().all(|e| e.kind == EntryKind::File))
+                .then(|| entries.iter().map(|e| e.size).sum()),
         });
 
         // 작업은 백그라운드 스레드에서 하고, 화면은 0.1초마다 진행 상황을 읽어 그린다.
@@ -4389,6 +4397,25 @@ impl ShowCols {
     }
 }
 
+/// 가로 진행 막대. `fraction` 이 0 이면 크기를 모르는 작업이라 빈 막대만 보인다.
+fn progress_bar(t: Theme, fraction: f32, width: f32) -> gpui::Div {
+    div()
+        .w(px(width))
+        .h(px(4.0))
+        .flex_none()
+        .rounded(px(2.0))
+        .bg(t.line)
+        .child(div().h_full().w(px(width * fraction)).rounded(px(2.0)).bg(t.accent))
+}
+
+/// 대기 중인 작업의 이름표.
+fn job_label(j: &Job) -> String {
+    match j.entries.as_slice() {
+        [e] => e.name.clone(),
+        many => crate::trf!("{n}개 항목", n = many.len()),
+    }
+}
+
 /// 이름이 `width`(px) 안에 안 들어갈 것 같으면 가운데를 `…` 로 줄이고 끝(확장자)을 남긴다.
 /// 글자 폭은 어림값(영문 7px, 한글 등 13px)이라 실제보다 조금 일찍 줄일 수 있다.
 fn middle_ellipsis(name: &str, width: f32) -> String {
@@ -4586,6 +4613,19 @@ impl Render for TopaView {
             Some(PaneData::Failed(_)) => tr("오류").to_string(),
             _ => tr("불러오는 중").to_string(),
         };
+        let busy = self.transfer.is_some();
+        if !busy {
+            self.transfer_panel = false;
+        }
+        let bar = self.transfer.as_ref().map(|tr_| {
+            let fraction = match tr_.total {
+                Some(total) if total > 0 => {
+                    (tr_.progress.bytes.load(Ordering::Relaxed) as f32 / total as f32).clamp(0.0, 1.0)
+                }
+                _ => 0.0,
+            };
+            progress_bar(t, fraction, 90.0)
+        });
         let status = if let Some(t) = &self.transfer {
             let bytes = t.progress.bytes.load(Ordering::Relaxed);
             let files = t.progress.files.load(Ordering::Relaxed);
@@ -4954,6 +4994,78 @@ impl Render for TopaView {
                                 ),
                         ),
                 )
+        });
+        let transfer_panel = (self.transfer_panel && self.transfer.is_some()).then(|| {
+            let mut card = div()
+                .id("transfer-panel")
+                .absolute()
+                .right(px(12.0))
+                .bottom(px(32.0))
+                .w(px(360.0))
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .rounded(px(10.0))
+                .bg(t.bg)
+                .border_1()
+                .border_color(t.line)
+                .shadow_lg()
+                .text_size(px(12.0))
+                .text_color(t.text)
+                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+            if let Some(a) = self.transfer.as_ref() {
+                let bytes = a.progress.bytes.load(Ordering::Relaxed);
+                let (fraction, amount) = match a.total {
+                    Some(total) if total > 0 => {
+                        ((bytes as f32 / total as f32).clamp(0.0, 1.0), format!("{} / {}", human_size(bytes), human_size(total)))
+                    }
+                    _ => (0.0, crate::trf!("{size} · 파일 {files}개 끝", size = human_size(bytes), files = a.progress.files.load(Ordering::Relaxed))),
+                };
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(crate::trf!("{verb} 중: {label}", verb = a.op.verb_ing(), label = a.label)))
+                        .child(progress_bar(t, fraction, 336.0))
+                        .child(div().text_color(t.text2).child(amount)),
+                );
+            }
+            for (i, j) in self.queue.iter().enumerate() {
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w(px(0.0)).truncate().text_color(t.text2).child(crate::trf!("대기: {verb} · {label}", verb = j.op.verb(), label = job_label(j))))
+                        .child(
+                            widgets::tool_button(("queue-remove", i), t, true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if i < this.queue.len() {
+                                        this.queue.remove(i);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(widgets::icon(Icon::Close, 12.0, t.text2)),
+                        ),
+                );
+            }
+            card.child(
+                div().flex().justify_end().child(
+                    div()
+                        .id("transfer-cancel-all")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(t.sel_inactive)
+                        .hover(|d| d.bg(t.press))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_copy(cx)))
+                        .child(tr("모두 취소")),
+                ),
+            )
         });
         let palette = self.palette.as_ref().map(|p| {
             let (focus, entity) = (self.main_focus.clone(), cx.entity());
@@ -5439,7 +5551,25 @@ impl Render for TopaView {
                     .border_color(t.line)
                     .text_size(px(12.0))
                     .text_color(t.text2)
-                    .child(status)
+                    .child(
+                        div()
+                            .id("status")
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .when(busy, |d| {
+                                d.cursor_pointer()
+                                    .hover(|d| d.text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transfer_panel = !this.transfer_panel;
+                                        cx.notify();
+                                    }))
+                            })
+                            .children(bar)
+                            .child(div().truncate().child(status)),
+                    )
                     .children(update_chip),
             )
             .children(dialog)
@@ -5448,6 +5578,7 @@ impl Render for TopaView {
             .children(settings_dialog)
             .children(rename)
             .children(menu)
+            .children(transfer_panel)
             .children(palette)
     }
 }
