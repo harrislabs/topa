@@ -5,11 +5,13 @@
 
 pub mod icons;
 pub mod local;
+pub mod saved;
 pub mod settings;
 #[cfg(windows)]
 pub mod windows;
 
 pub use local::LocalVfs;
+pub use saved::SavedConnection;
 pub use settings::Settings;
 
 /// 파일이나 폴더를 OS 기본 앱으로 연다. 앱이 끝나길 기다리지 않는다.

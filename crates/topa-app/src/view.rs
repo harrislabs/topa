@@ -17,7 +17,7 @@ use topa_core::{
     Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, VfsRegistry,
     copy_into, delete_tree, move_into,
 };
-use topa_platform::{LocalVfs, Settings};
+use topa_platform::{LocalVfs, SavedConnection, Settings, saved};
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 
 use crate::preset::Preset;
@@ -100,6 +100,17 @@ impl ConnectForm {
         self.proto = proto;
     }
 
+    /// 저장된 접속 정보로 채운 입력 창. 비밀번호 칸에 커서를 둔다.
+    fn from_saved(c: &SavedConnection) -> Self {
+        let mut form = Self::new();
+        form.proto = if c.proto == "sftp" { Proto::Sftp } else { Proto::Ftp };
+        form.fields[0].value = c.host.clone();
+        form.fields[1].value = c.port.to_string();
+        form.fields[2].value = c.user.clone();
+        form.active = 3;
+        form
+    }
+
     fn target(&self) -> Result<Target, String> {
         let host = self.fields[0].value.trim().to_string();
         if host.is_empty() {
@@ -141,6 +152,8 @@ pub struct TopaView {
     sftp: Arc<SftpVfs>,
     home: PathBuf,
     form: Option<ConnectForm>,
+    /// 저장해 둔 접속 정보(비밀번호 제외). 사이드바에 보여 준다.
+    saved: Vec<SavedConnection>,
     form_focus: FocusHandle,
     /// 화면 전체 단축키를 받는 포커스.
     main_focus: FocusHandle,
@@ -314,6 +327,7 @@ impl TopaView {
             transfer: None,
             confirm_delete: None,
             renaming: None,
+            saved: saved::load(),
             confirm_overwrite: None,
             overwrite_choice: None,
             menu: None,
@@ -939,6 +953,12 @@ impl TopaView {
         cx.notify();
     }
 
+    fn open_saved(&mut self, c: &SavedConnection, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = Some(ConnectForm::from_saved(c));
+        self.form_focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn submit_form(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.form.as_mut() else { return };
         if form.busy {
@@ -953,6 +973,13 @@ impl TopaView {
         };
         form.busy = true;
         form.error = None;
+        let remember = {
+            let (host, port, user) = match &target {
+                Target::Ftp(p) => (p.host.clone(), p.port, p.user.clone()),
+                Target::Sftp(p) => (p.host.clone(), p.port, p.user.clone()),
+            };
+            SavedConnection { proto: form.proto.label().to_lowercase(), host, port, user }
+        };
         let ftp = self.ftp.clone();
         let sftp = self.sftp.clone();
         cx.spawn(async move |this, cx| {
@@ -969,6 +996,10 @@ impl TopaView {
                 match result {
                     Ok(root) => {
                         this.form = None;
+                        saved::remember(&mut this.saved, remember);
+                        if let Err(err) = saved::save(&this.saved) {
+                            eprintln!("접속 정보를 저장하지 못했습니다: {err}");
+                        }
                         let focus = this.layout.focus();
                         this.navigate(focus, root, cx);
                     }
@@ -1272,6 +1303,35 @@ impl TopaView {
                     this.navigate(focus, root.clone(), cx);
                 }),
             ));
+        }
+        let live: Vec<String> = self
+            .ftp
+            .connections()
+            .into_iter()
+            .map(|(a, _)| format!("ftp {a}"))
+            .chain(self.sftp.connections().into_iter().map(|(a, _)| format!("sftp {a}")))
+            .collect();
+        for (i, c) in self.saved.iter().enumerate() {
+            // 지금 연결되어 있는 서버는 위에 이미 있으므로 건너뛴다.
+            if live.iter().any(|l| *l == format!("{} {}@{}:{}", c.proto, c.user, c.host, c.port)) {
+                continue;
+            }
+            let label = format!("{}@{} · {}", c.user, c.host, c.proto.to_uppercase());
+            let (open, remove) = (c.clone(), c.clone());
+            network = network.child(
+                item(format!("saved-{i}"), label, "☆".into(), rgb(0x8a8f98), self.icons.get(NETWORK_ICON).cloned())
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_saved(&open, window, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            this.saved.retain(|s| *s != remove);
+                            if let Err(err) = saved::save(&this.saved) {
+                                eprintln!("접속 정보를 저장하지 못했습니다: {err}");
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            );
         }
         network = network.child(
             item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), "+".into(), rgb(0xe08a00), None)
