@@ -1,7 +1,8 @@
 name: release
 
-# Pushing a tag like v0.2.0 builds the macOS and Windows packages and
-# publishes them as a GitHub release. Run it by hand (Actions tab ->
+# Pushing a tag like v0.2.0 builds the Windows package and publishes it as a
+# GitHub release. The macOS dmg is built locally and added by hand (see the
+# release skill). Run it by hand (Actions tab ->
 # release -> Run workflow) to build and download the packages without
 # publishing anything.
 on:
@@ -16,28 +17,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  macos:
-    # Apple silicon only. GitHub sometimes has no free arm64 macOS runner;
-    # the release is then published without the dmg and the dmg is added
-    # by hand (see the release skill).
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - name: Test
-        run: cargo test --workspace
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Package
-        run: scripts/package-macos.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-arm64
-          path: |
-            dist/*.dmg
-            dist/*.sha256
-          if-no-files-found: error
-
   windows:
     runs-on: windows-latest
     steps:
@@ -129,8 +108,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: ${{ always() && needs.windows.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
-    needs: [macos, windows]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

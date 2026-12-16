@@ -1,13 +1,14 @@
 # topa
 
-A split-pane file manager written in Rust. Browse several folders at once,
-copy and move between them with one key, and treat SFTP and FTP servers like
-local folders.
+> **톺아보기** (*topabogi*): to look through something closely, going over
+> every part of it so that nothing is missed.
 
-The name comes from **톺아보기** (*topabogi*), a Korean word meaning "to look
-through something thoroughly, leaving nothing unseen". "Topa" is how its first
-part, 톺아, is pronounced. That is the idea of the app: see all your folders in
-one window.
+The project is named after that word; "topa" is how its first part, 톺아, is
+pronounced.
+
+topa is a split-pane file manager written in Rust. Browse several folders at
+once, copy and move between them with one key, and treat SFTP and FTP servers
+like local folders.
 
 > **Status: early.** It is developed and used on macOS. The OS-specific
 > Windows code compiles, but the app has not been built or run on Windows yet
