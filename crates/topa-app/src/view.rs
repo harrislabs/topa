@@ -316,6 +316,7 @@ pub struct TopaView {
     split_drag: Option<SplitDrag>,
     palette: Option<Palette>,
     undo: Vec<UndoOp>,
+    preview: Option<Preview>,
     /// 상태 표시줄 위에 전송 작업 목록을 펼쳐 둔 상태.
     transfer_panel: bool,
     /// 열 너비(수정한 날짜·유형·크기)와 열 경계를 끄는 중인 상태 `(열, 시작 x, 시작 너비)`.
@@ -518,6 +519,39 @@ enum MenuAction {
     Help,
     ToggleTransfers,
     Undo,
+    QuickLook,
+}
+
+/// 빠른 보기(Space)에 보이는 내용.
+struct Preview {
+    name: String,
+    body: PreviewBody,
+}
+
+enum PreviewBody {
+    Image(Arc<Image>),
+    /// 파일 앞부분 글자와, 잘렸는지.
+    Text(String, bool),
+    /// 미리 볼 수 없는 항목의 설명.
+    Info(String),
+}
+
+/// 빠른 보기에서 읽는 글자 파일의 최대 크기.
+const PREVIEW_TEXT_BYTES: usize = 64 * 1024;
+/// 빠른 보기에서 그리는 최대 줄 수.
+const PREVIEW_TEXT_LINES: usize = 200;
+/// 빠른 보기에서 읽는 그림 파일의 최대 크기.
+const PREVIEW_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
+
+fn image_format(ext: &str) -> Option<ImageFormat> {
+    Some(match ext {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        "webp" => ImageFormat::Webp,
+        "bmp" => ImageFormat::Bmp,
+        _ => return None,
+    })
 }
 
 /// 되돌릴 수 있는 작업. 되돌릴 방법이 없는 것(휴지통 삭제, 영구 삭제, 덮어쓴 항목)은 담지 않는다.
@@ -577,6 +611,7 @@ fn commands() -> Vec<Command> {
         c("삭제", "⌘⌫", "Delete", Delete),
         c("경로 복사", "⇧⌘C", "Ctrl+Shift+C", CopyPath),
         c("사이드바 접기/펼치기", "⌘B", "Ctrl+B", ToggleSidebar),
+        c("빠른 보기", "Space", "Space", QuickLook),
         c("실행 취소", "⌘Z", "Ctrl+Z", Undo),
         c("전송 작업 보기/숨기기", "", "", ToggleTransfers),
         c("명령 팔레트", "⇧⌘P", "Ctrl+Shift+P", Palette),
@@ -784,6 +819,7 @@ impl TopaView {
             split_drag: None,
             palette: None,
             undo: Vec::new(),
+            preview: None,
             transfer_panel: false,
             col_widths: saved.column_widths.map(|w| w.clamp(COL_MIN, COL_MAX)),
             col_drag: None,
@@ -1997,6 +2033,7 @@ impl TopaView {
             MenuAction::ToggleSidebar => self.toggle_sidebar(cx),
             MenuAction::EditPath => self.start_path_edit(self.layout.focus(), cx),
             MenuAction::Undo => self.undo(cx),
+            MenuAction::QuickLook => self.toggle_preview(cx),
             MenuAction::ToggleTransfers => {
                 self.transfer_panel = !self.transfer_panel;
                 cx.notify();
@@ -2547,6 +2584,58 @@ impl TopaView {
         cx.notify();
     }
 
+    /// Space: 커서 항목의 빠른 보기를 켜거나 끈다. 로컬 항목만 본다.
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.refresh_preview(cx);
+    }
+
+    /// 지금 커서 항목으로 빠른 보기 내용을 만든다.
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let (Some(dir), Some(entry)) = (self.pane_location(pane), self.selected_entries(pane).into_iter().next()) else {
+            return;
+        };
+        if dir.scheme() != "local" {
+            self.notice = Some(tr("원격 항목은 빠른 보기를 지원하지 않습니다").into());
+            cx.notify();
+            return;
+        }
+        let path = PathBuf::from(dir.join(&entry.name).path());
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let body = if entry.kind == EntryKind::Dir {
+            PreviewBody::Info(tr("폴더").to_string())
+        } else if let Some(format) = image_format(&ext) {
+            if entry.size > PREVIEW_IMAGE_BYTES {
+                PreviewBody::Info(crate::trf!("미리 볼 수 없는 형식 · {size}", size = human_size(entry.size)))
+            } else {
+                match std::fs::read(&path) {
+                    Ok(bytes) => PreviewBody::Image(Arc::new(Image::from_bytes(format, bytes))),
+                    Err(err) => PreviewBody::Info(crate::trf!("열 수 없습니다: {err}", err = err)),
+                }
+            }
+        } else {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let read = std::fs::File::open(&path).and_then(|f| f.take(PREVIEW_TEXT_BYTES as u64 + 1).read_to_end(&mut buf));
+            match read {
+                Ok(_) if !buf.contains(&0) => {
+                    let cut = buf.len() > PREVIEW_TEXT_BYTES || entry.size as usize > PREVIEW_TEXT_BYTES;
+                    buf.truncate(PREVIEW_TEXT_BYTES);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    PreviewBody::Text(text, cut)
+                }
+                Ok(_) => PreviewBody::Info(crate::trf!("미리 볼 수 없는 형식 · {size}", size = human_size(entry.size))),
+                Err(err) => PreviewBody::Info(crate::trf!("열 수 없습니다: {err}", err = err)),
+            }
+        };
+        self.preview = Some(Preview { name: entry.name, body });
+        cx.notify();
+    }
+
     fn push_undo(&mut self, op: UndoOp) {
         self.undo.push(op);
         if self.undo.len() > UNDO_KEPT {
@@ -2740,6 +2829,22 @@ impl TopaView {
             self.on_palette_key(event, cx);
             return;
         }
+        if self.preview.is_some() {
+            match event.keystroke.key.as_str() {
+                "escape" | "space" => self.preview = None,
+                "up" => {
+                    self.move_cursor(|c, last| c.map_or(last, |c| c.saturating_sub(1)), false, cx);
+                    self.refresh_preview(cx);
+                }
+                "down" => {
+                    self.move_cursor(|c, _| c.map_or(0, |c| c + 1), false, cx);
+                    self.refresh_preview(cx);
+                }
+                _ => return,
+            }
+            cx.notify();
+            return;
+        }
         if self.menu.is_some() {
             if event.keystroke.key == "escape" {
                 self.close_menu();
@@ -2793,6 +2898,9 @@ impl TopaView {
             "right" | "down" if command && mods.alt => self.focus_pane(Ok(1), cx),
             key @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") if command && mods.alt => {
                 self.focus_pane(Err(key.parse::<usize>().unwrap_or(1) - 1), cx)
+            }
+            "space" if !command && !mods.alt && !mods.shift && self.type_select.as_ref().is_none_or(|t| t.at.elapsed() >= TYPE_SELECT_RESET) => {
+                self.toggle_preview(cx)
             }
             "u" if command => self.swap_panes(cx),
             "z" if command => self.undo(cx),
@@ -5117,6 +5225,83 @@ impl Render for TopaView {
                         ),
                 )
         });
+        let preview = self.preview.as_ref().map(|p| {
+            let mono = if cfg!(target_os = "macos") { "Menlo" } else if cfg!(windows) { "Consolas" } else { "DejaVu Sans Mono" };
+            let body = match &p.body {
+                PreviewBody::Image(image) => div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(10.0))
+                    .child(img(image.clone()).w(px(640.0)).h(px(430.0)).object_fit(gpui::ObjectFit::Contain))
+                    .into_any_element(),
+                PreviewBody::Text(text, cut) => {
+                    let lines: Vec<&str> = text.lines().take(PREVIEW_TEXT_LINES).collect();
+                    let more = *cut || text.lines().count() > PREVIEW_TEXT_LINES;
+                    div()
+                        .id("preview-text")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .p(px(12.0))
+                        .overflow_y_scroll()
+                        .font_family(mono)
+                        .text_size(px(12.0))
+                        .children(lines.into_iter().map(|l| div().whitespace_nowrap().child(if l.is_empty() { " ".to_string() } else { l.replace('\t', "    ") })))
+                        .when(more, |d| d.child(div().pt(px(8.0)).text_color(t.text2).child("…")))
+                        .into_any_element()
+                }
+                PreviewBody::Info(msg) => div().flex_1().flex().items_center().justify_center().text_color(t.text2).child(msg.clone()).into_any_element(),
+            };
+            div()
+                .id("preview-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000059))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.preview = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("preview-card")
+                        .w(px(680.0))
+                        .h(px(500.0))
+                        .max_w_full()
+                        .max_h_full()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(12.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .shadow_lg()
+                        .text_size(px(13.0))
+                        .text_color(t.text)
+                        .overflow_hidden()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .h(px(38.0))
+                                .flex_none()
+                                .px(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(t.line)
+                                .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(p.name.clone()))
+                                .child(div().text_size(px(11.0)).text_color(t.text2).child(tr("Space·Esc 로 닫기 · ↑↓ 다른 항목"))),
+                        )
+                        .child(body),
+                )
+        });
         let transfer_panel = (self.transfer_panel && self.transfer.is_some()).then(|| {
             let mut card = div()
                 .id("transfer-panel")
@@ -5701,6 +5886,7 @@ impl Render for TopaView {
             .children(rename)
             .children(menu)
             .children(transfer_panel)
+            .children(preview)
             .children(palette)
     }
 }

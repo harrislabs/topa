@@ -81,6 +81,9 @@ to reset); column widths are remembered.
 `Ctrl/Cmd+Z` undoes the last rename, new folder, copy or move (items that
 already existed at the destination and anything deleted are never touched).
 
+`Space` previews the selected local item (images, text files) in a floating card;
+`↑`/`↓` switch to the neighbouring item, `Space` or `Esc` closes it.
+
 Clicking a sidebar favorite or a path segment with `Ctrl/Cmd` (or the middle
 button) opens it in a new tab; with `Alt` it opens in the other pane. Right-click
 a tab for duplicate, send to the other pane, and close-others/close-right.
