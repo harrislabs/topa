@@ -17,7 +17,7 @@ use topa_core::{
     Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, VfsRegistry,
     copy_into, delete_tree, move_into,
 };
-use topa_platform::{LocalVfs, SavedConnection, Settings, saved};
+use topa_platform::{LocalVfs, SavedConnection, Settings, saved, secrets};
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 
 use crate::preset::Preset;
@@ -142,6 +142,8 @@ struct ConnectForm {
     active: usize,
     error: Option<String>,
     busy: bool,
+    /// 성공하면 비밀번호를 OS 보안 저장소에 넣는다.
+    remember_password: bool,
 }
 
 impl ConnectForm {
@@ -158,6 +160,7 @@ impl ConnectForm {
             active: 0,
             error: None,
             busy: false,
+            remember_password: false,
         }
     }
 
@@ -177,6 +180,10 @@ impl ConnectForm {
         form.fields[1].edit = Edit::new(&c.port.to_string(), false);
         form.fields[2].edit = Edit::new(&c.user, false);
         form.active = 3;
+        if let Some(pw) = secrets::load(&secrets::account_key(&c.proto, &c.user, &c.host, c.port)) {
+            form.fields[3].edit = Edit::new(&pw, false);
+            form.remember_password = true;
+        }
         form
     }
 
@@ -1037,6 +1044,7 @@ impl TopaView {
             };
             SavedConnection { proto: form.proto.label().to_lowercase(), host, port, user }
         };
+        let password = form.remember_password.then(|| form.fields[3].edit.text.clone());
         let ftp = self.ftp.clone();
         let sftp = self.sftp.clone();
         cx.spawn(async move |this, cx| {
@@ -1053,6 +1061,15 @@ impl TopaView {
                 match result {
                     Ok(root) => {
                         this.form = None;
+                        let key = secrets::account_key(&remember.proto, &remember.user, &remember.host, remember.port);
+                        match password {
+                            Some(pw) => {
+                                if let Err(err) = secrets::save(&key, &pw) {
+                                    this.notice = Some(format!("비밀번호를 저장하지 못했습니다: {err}"));
+                                }
+                            }
+                            None => secrets::delete(&key),
+                        }
                         saved::remember(&mut this.saved, remember);
                         if let Err(err) = saved::save(&this.saved) {
                             eprintln!("접속 정보를 저장하지 못했습니다: {err}");
@@ -1379,6 +1396,7 @@ impl TopaView {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, _, _, cx| {
+                            secrets::delete(&secrets::account_key(&remove.proto, &remove.user, &remove.host, remove.port));
                             this.saved.retain(|s| *s != remove);
                             if let Err(err) = saved::save(&this.saved) {
                                 eprintln!("접속 정보를 저장하지 못했습니다: {err}");
@@ -1835,6 +1853,27 @@ impl TopaView {
                     ),
             );
         }
+
+        let on = form.remember_password;
+        card = card.child(
+            div()
+                .id("form-remember")
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(12.0))
+                .text_color(t.text2)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(form) = this.form.as_mut() {
+                        form.remember_password = !form.remember_password;
+                    }
+                    this.form_focus.focus(window, cx);
+                    cx.notify();
+                }))
+                .child(div().text_color(if on { t.accent } else { t.text2 }).child(if on { "☑" } else { "☐" }))
+                .child("비밀번호를 이 컴퓨터의 보안 저장소에 저장"),
+        );
 
         if let Some(err) = &form.error {
             card = card.child(div().text_size(px(12.0)).text_color(rgb(ERROR_COLOR)).child(err.clone()));

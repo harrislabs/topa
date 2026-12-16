@@ -6,6 +6,7 @@
 pub mod icons;
 pub mod local;
 pub mod saved;
+pub mod secrets;
 pub mod settings;
 #[cfg(windows)]
 pub mod windows;
