@@ -3,11 +3,13 @@
 //!   cargo run -p topa-app --features snapshot   (TOPA_SNAPSHOT=/경로/화면.png)
 //!
 //! `TOPA_SNAPSHOT_KEYS` 에 쉼표로 키 이름을 적으면 찍기 전에 그 키들을 차례로 누른다
-//! (`cmd-l` 처럼 `-` 로 수식키를 붙인다).
+//! (`cmd-l` 처럼 `-` 로 수식키를 붙인다). `TOPA_SNAPSHOT_CLICKS="r:x:y,l:x:y"` 는 그 자리를 우클릭(r)·클릭(l)한다.
 
 use std::time::Duration;
 
-use gpui::{App, Keystroke, Task, WindowHandle, prelude::*};
+use gpui::{
+    App, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Task, WindowHandle, point, prelude::*, px,
+};
 
 use crate::view::TopaView;
 
@@ -30,6 +32,42 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
             if let Ok(stroke) = Keystroke::parse_with_os(&key, gpui::OperatingSystem::Mac) {
                 cx.update_window(handle.into(), |_, window, cx| window.dispatch_keystroke(stroke, cx)).ok();
             }
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+        }
+        let clicks: Vec<String> = std::env::var("TOPA_SNAPSHOT_CLICKS")
+            .map(|k| k.split(',').filter(|k| !k.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        for click in clicks {
+            let mut it = click.split(':');
+            let button = match it.next() {
+                Some("r") => MouseButton::Right,
+                _ => MouseButton::Left,
+            };
+            let x: f32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let y: f32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let position = point(px(x), px(y));
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button,
+                        position,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers: Modifiers::default(), click_count: 1 }),
+                    cx,
+                );
+            })
+            .ok();
             cx.background_executor().timer(Duration::from_millis(400)).await;
         }
         cx.update_window(handle.into(), |_, window, cx| {

@@ -43,6 +43,8 @@ pub struct Settings {
     pub panes: Vec<PaneTabs>,
     /// 실행할 때 새 버전이 있는지 확인할지.
     pub check_updates: bool,
+    /// 목록에서 감춘 열(`modified`, `kind`, `size`). 이름 열은 항상 보인다.
+    pub hidden_columns: Vec<String>,
 }
 
 impl Default for Settings {
@@ -53,6 +55,7 @@ impl Default for Settings {
             preset: "grid".into(),
             panes: Vec::new(),
             check_updates: true,
+            hidden_columns: Vec::new(),
         }
     }
 }
@@ -81,6 +84,10 @@ impl Settings {
                         s.check_updates = v;
                     }
                 }
+                "hidden_columns" => {
+                    s.hidden_columns =
+                        value.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect();
+                }
                 "preset" if !value.is_empty() => s.preset = value.to_string(),
                 // `pane=활성 번호<탭>경로<탭>경로…`. 줄 순서가 패널 순서다.
                 "pane" => {
@@ -100,6 +107,9 @@ impl Settings {
             "sidebar_collapsed={}\nsidebar_width={}\npreset={}\ncheck_updates={}\n",
             self.sidebar_collapsed, self.sidebar_width, self.preset, self.check_updates
         );
+        if !self.hidden_columns.is_empty() {
+            out.push_str(&format!("hidden_columns={}\n", self.hidden_columns.join(",")));
+        }
         for pane in &self.panes {
             out.push_str(&format!("pane={}", pane.active));
             for path in &pane.paths {
@@ -152,6 +162,7 @@ mod tests {
                 PaneTabs::default(),
             ],
             check_updates: false,
+            hidden_columns: vec!["kind".into(), "size".into()],
         };
         assert_eq!(Settings::parse(&s.render()), s);
     }

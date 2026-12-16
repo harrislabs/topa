@@ -37,6 +37,7 @@ icons! {
     ChevronRight => "chevron-right",
     ChevronUp => "chevron-up",
     ChevronDown => "chevron-down",
+    Check => "check",
     Sidebar => "sidebar",
     WinMin => "win-min",
     WinMax => "win-max",

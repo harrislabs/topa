@@ -285,6 +285,8 @@ pub struct TopaView {
     renaming: Option<Renaming>,
     /// 우클릭 메뉴.
     menu: Option<ContextMenu>,
+    /// 사용자가 켜 둔 열(이름은 항상 보임). 좁은 패널에서는 이와 별개로 더 숨긴다.
+    show_cols: ShowCols,
     /// 상태 표시줄에 남기는 마지막 작업 결과.
     notice: Option<String>,
     path_edit: Option<PathEdit>,
@@ -334,6 +336,19 @@ struct Selection {
 /// 우클릭 메뉴가 열린 위치.
 struct ContextMenu {
     pos: Point<Pixels>,
+    kind: MenuKind,
+}
+
+/// 메뉴 한 줄: 이름, 단축키, 쓸 수 있는지, 동작, 체크 상태(없으면 체크 칸 없음).
+type MenuRow = (&'static str, &'static str, bool, MenuAction, Option<bool>);
+
+/// 우클릭한 자리에 따라 다른 메뉴가 뜬다.
+#[derive(Clone, Copy, PartialEq)]
+enum MenuKind {
+    /// 항목 행이나 빈 곳.
+    Items,
+    /// 열 머리: 열 표시를 켜고 끈다.
+    Columns,
 }
 
 #[derive(Clone, Copy)]
@@ -345,6 +360,7 @@ enum MenuAction {
     Rename,
     Delete,
     SelectAll,
+    ToggleColumn(Column),
 }
 
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
@@ -497,6 +513,7 @@ impl TopaView {
             confirm_overwrite: None,
             overwrite_choice: None,
             menu: None,
+            show_cols: ShowCols::from_hidden(&saved.hidden_columns),
             notice: None,
             path_edit: None,
             sort: HashMap::new(),
@@ -1005,13 +1022,34 @@ impl TopaView {
 
     /// 클릭한 자리에 우클릭 메뉴를 연다. 화면 가장자리에서 잘리지 않게 안쪽으로 당긴다.
     fn open_menu(&mut self, ev: &MouseDownEvent, window: &Window) {
+        self.open_menu_kind(ev, window, MenuKind::Items);
+    }
+
+    fn open_menu_kind(&mut self, ev: &MouseDownEvent, window: &Window, kind: MenuKind) {
         let size = window.viewport_size();
         let x: f32 = ev.position.x.into();
         let y: f32 = ev.position.y.into();
         let (w, h): (f32, f32) = (size.width.into(), size.height.into());
         self.menu = Some(ContextMenu {
             pos: gpui::point(px(x.min(w - 236.0).max(0.0)), px(y.min(h - 250.0).max(0.0))),
+            kind,
         });
+    }
+
+    fn hidden_columns(&self) -> Vec<String> {
+        let c = self.show_cols;
+        [("modified", c.modified), ("kind", c.kind), ("size", c.size)]
+            .into_iter()
+            .filter(|(_, on)| !on)
+            .map(|(k, _)| k.to_string())
+            .collect()
+    }
+
+    fn toggle_column(&mut self, col: Column, cx: &mut Context<Self>) {
+        self.show_cols.toggle(col);
+        self.menu = None;
+        self.persist();
+        cx.notify();
     }
 
     fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
@@ -1024,6 +1062,7 @@ impl TopaView {
             MenuAction::Rename => self.ask_rename(cx),
             MenuAction::Delete => self.ask_delete(false, cx),
             MenuAction::SelectAll => self.select_all(cx),
+            MenuAction::ToggleColumn(col) => self.toggle_column(col, cx),
         }
         cx.notify();
     }
@@ -1403,6 +1442,7 @@ impl TopaView {
                 })
                 .collect(),
             check_updates: self.check_updates,
+            hidden_columns: self.hidden_columns(),
         };
         if let Err(err) = settings.save() {
             eprintln!("설정을 저장하지 못했습니다: {err}");
@@ -2001,7 +2041,8 @@ impl TopaView {
         let t = self.theme;
         let focused = self.layout.focus() == id;
         let selected = self.selected.get(&id).cloned().unwrap_or_default();
-        let (show_modified, show_kind) = visible_columns(self.pane_widths.get(&id).copied().unwrap_or(600.0));
+        let (show_modified, show_kind, show_size) =
+            visible_columns(self.pane_widths.get(&id).copied().unwrap_or(600.0), self.show_cols);
         range
             .map(|i| {
                 let e = &entries[i];
@@ -2111,16 +2152,18 @@ impl TopaView {
                                 .child(listing::type_label(e)),
                         )
                     })
-                    .child(
-                        div()
-                            .w(px(COL_SIZE))
-                            .flex_none()
-                            .px(px(8.0))
-                            .flex()
-                            .justify_end()
-                            .text_color(meta_fg)
-                            .child(if is_dir { "".to_string() } else { human_size(e.size) }),
-                    )
+                    .when(show_size, |d| {
+                        d.child(
+                            div()
+                                .w(px(COL_SIZE))
+                                .flex_none()
+                                .px(px(8.0))
+                                .flex()
+                                .justify_end()
+                                .text_color(meta_fg)
+                                .child(if is_dir { "".to_string() } else { human_size(e.size) }),
+                        )
+                    })
                     .into_any_element()
             })
             .collect()
@@ -2134,7 +2177,7 @@ impl TopaView {
         let tab = pane.active_tab();
         let loc = tab.location.clone();
         let width = self.pane_widths.get(&id).copied().unwrap_or(600.0);
-        let (show_modified, show_kind) = visible_columns(width);
+        let (show_modified, show_kind, show_size) = visible_columns(width, self.show_cols);
 
         // ---- 탭 줄 ----
         let many = pane.tabs.len() > 1;
@@ -2427,7 +2470,16 @@ impl TopaView {
             .child(head_cell(SortKey::Name, "이름", None, false, false))
             .when(show_modified, |d| d.child(head_cell(SortKey::Modified, "수정한 날짜", Some(COL_MODIFIED), false, true)))
             .when(show_kind, |d| d.child(head_cell(SortKey::Kind, "유형", Some(COL_KIND), false, true)))
-            .child(head_cell(SortKey::Size, "크기", Some(COL_SIZE), true, true));
+            .when(show_size, |d| d.child(head_cell(SortKey::Size, "크기", Some(COL_SIZE), true, true)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.layout.set_focus(id);
+                    this.open_menu_kind(ev, window, MenuKind::Columns);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
 
         let mut list = div().flex().flex_col().flex_1().overflow_hidden().child(header);
         let notice = |text: String, color: Rgba| {
@@ -2727,8 +2779,38 @@ fn estimate_widths(node: &LayoutNode, width: f32, out: &mut HashMap<PaneId, f32>
     }
 }
 
-fn visible_columns(width: f32) -> (bool, bool) {
-    (width >= 380.0, width >= 520.0)
+fn visible_columns(width: f32, cols: ShowCols) -> (bool, bool, bool) {
+    (cols.modified && width >= 380.0, cols.kind && width >= 520.0, cols.size)
+}
+
+/// 사용자가 켜 둔 열.
+#[derive(Clone, Copy)]
+struct ShowCols {
+    modified: bool,
+    kind: bool,
+    size: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Column {
+    Modified,
+    Kind,
+    Size,
+}
+
+impl ShowCols {
+    fn from_hidden(hidden: &[String]) -> Self {
+        let on = |k: &str| !hidden.iter().any(|h| h == k);
+        Self { modified: on("modified"), kind: on("kind"), size: on("size") }
+    }
+
+    fn toggle(&mut self, col: Column) {
+        match col {
+            Column::Modified => self.modified = !self.modified,
+            Column::Kind => self.kind = !self.kind,
+            Column::Size => self.size = !self.size,
+        }
+    }
 }
 
 fn human_size(bytes: u64) -> String {
@@ -3060,17 +3142,27 @@ impl Render for TopaView {
             let any = !entries.is_empty();
             let open_ok = one;
             let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
-            let rows: [Option<(&'static str, &'static str, bool, MenuAction)>; 9] = [
-                Some(("열기", "Enter", open_ok, MenuAction::Open)),
-                Some(("새 폴더", "F7", true, MenuAction::NewFolder)),
-                None,
-                Some(("복사", "F5", any, MenuAction::Copy)),
-                Some(("이동", "F6", any, MenuAction::Move)),
-                Some(("이름 바꾸기", "F2", one, MenuAction::Rename)),
-                Some(("삭제", "F8", any, MenuAction::Delete)),
-                None,
-                Some(("모두 선택", all_key, true, MenuAction::SelectAll)),
-            ];
+            let mut rows: Vec<Option<MenuRow>> = Vec::new();
+            if m.kind == MenuKind::Columns {
+                let c = self.show_cols;
+                // 이름 열은 항상 보여야 하므로 눌러도 바뀌지 않는 체크 항목으로 둔다.
+                rows.push(Some(("이름", "", false, MenuAction::SelectAll, Some(true))));
+                rows.push(Some(("수정한 날짜", "", true, MenuAction::ToggleColumn(Column::Modified), Some(c.modified))));
+                rows.push(Some(("유형", "", true, MenuAction::ToggleColumn(Column::Kind), Some(c.kind))));
+                rows.push(Some(("크기", "", true, MenuAction::ToggleColumn(Column::Size), Some(c.size))));
+            } else {
+                rows.extend([
+                    Some(("열기", "Enter", open_ok, MenuAction::Open, None)),
+                    Some(("새 폴더", "F7", true, MenuAction::NewFolder, None)),
+                    None,
+                    Some(("복사", "F5", any, MenuAction::Copy, None)),
+                    Some(("이동", "F6", any, MenuAction::Move, None)),
+                    Some(("이름 바꾸기", "F2", one, MenuAction::Rename, None)),
+                    Some(("삭제", "F8", any, MenuAction::Delete, None)),
+                    None,
+                    Some(("모두 선택", all_key, true, MenuAction::SelectAll, None)),
+                ]);
+            }
             let mut card = div()
                 .absolute()
                 .left(m.pos.x)
@@ -3091,7 +3183,7 @@ impl Render for TopaView {
             for (n, row) in rows.into_iter().enumerate() {
                 card = match row {
                     None => card.child(div().h(px(1.0)).my(px(4.0)).bg(t.line)),
-                    Some((label, key, enabled, action)) => card.child(
+                    Some((label, key, enabled, action, check)) => card.child(
                         div()
                             .id(("menu-item", n))
                             .mx(px(4.0))
@@ -3108,7 +3200,18 @@ impl Render for TopaView {
                                         this.run_menu_action(action, cx)
                                     }))
                             })
-                            .child(label)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when_some(check, |d, on| {
+                                        d.child(div().w(px(14.0)).h(px(14.0)).flex_none().when(on, |d| {
+                                            d.child(widgets::icon(Icon::Check, 14.0, if enabled { t.text } else { t.text2 }))
+                                        }))
+                                    })
+                                    .child(label),
+                            )
                             .child(div().text_size(px(12.0)).opacity(0.7).child(key)),
                     ),
                 };
