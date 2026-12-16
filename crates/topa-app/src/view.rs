@@ -353,6 +353,8 @@ enum MenuKind {
     Columns,
     /// "추가 옵션 보기": OS 셸이 주는 메뉴.
     Shell,
+    /// 사이드바의 즐겨찾기 항목(번호).
+    Favorite(usize),
 }
 
 /// 읽어 온(또는 읽는 중인) 셸 메뉴와 지금 들어가 있는 하위 메뉴 경로.
@@ -386,6 +388,9 @@ enum MenuAction {
     SelectAll,
     ToggleColumn(Column),
     MoreOptions,
+    ToggleFavorite,
+    RemoveFavorite(usize),
+    MoveFavorite(usize, i8),
 }
 
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
@@ -478,14 +483,14 @@ impl TopaView {
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let mut dirs: Vec<PathBuf> = ["", "Documents", "Downloads", "Desktop", "Pictures"]
-            .iter()
-            .map(|d| home.join(d))
-            .filter(|p| p.is_dir())
-            .collect();
-        if dirs.is_empty() {
-            dirs.push(PathBuf::from("."));
-        }
+        // 즐겨찾기는 topa 안에서 관리한다. 처음 실행할 때만 흔한 폴더로 채운다.
+        let dirs: Vec<PathBuf> = topa_platform::favorites::load().unwrap_or_else(|| {
+            ["", "Documents", "Downloads", "Desktop", "Pictures"]
+                .iter()
+                .map(|d| home.join(d))
+                .filter(|p| p.is_dir())
+                .collect()
+        });
         let saved = Settings::load();
         let preset = Preset::from_key(&saved.preset).unwrap_or(Preset::Grid);
         let ftp = Arc::new(FtpVfs::new());
@@ -619,7 +624,7 @@ impl TopaView {
         self.selected.clear();
         self.tab_cache.clear();
         for (i, id) in self.layout.pane_ids().into_iter().enumerate() {
-            let dir = &self.dirs[i % self.dirs.len()];
+            let dir = if self.dirs.is_empty() { &self.home } else { &self.dirs[i % self.dirs.len()] };
             if let Some(pane) = self.layout.pane_mut(id) {
                 pane.tabs[0].location = Location::local(&dir.to_string_lossy());
             }
@@ -1057,7 +1062,7 @@ impl TopaView {
         let y: f32 = ev.position.y.into();
         let (w, h): (f32, f32) = (size.width.into(), size.height.into());
         self.menu = Some(ContextMenu {
-            pos: gpui::point(px(x.min(w - 236.0).max(0.0)), px(y.min(h - 250.0).max(0.0))),
+            pos: gpui::point(px(x.min(w - 236.0).max(0.0)), px(y.min(h - 340.0).max(0.0))),
             kind,
         });
     }
@@ -1120,6 +1125,57 @@ impl TopaView {
         cx.notify();
     }
 
+    /// 즐겨찾기에 넣거나 뺄 폴더: 폴더 하나를 선택했으면 그 폴더, 선택이 없으면 보고 있는 폴더.
+    fn favorite_target(&self) -> Option<PathBuf> {
+        let pane = self.layout.focus();
+        let dir = self.pane_location(pane)?;
+        if dir.scheme() != "local" {
+            return None;
+        }
+        match self.selected_entries(pane).as_slice() {
+            [] => Some(PathBuf::from(dir.path())),
+            [e] if e.kind == EntryKind::Dir => Some(PathBuf::from(dir.join(&e.name).path())),
+            _ => None,
+        }
+    }
+
+    fn save_favorites(&self) {
+        if let Err(err) = topa_platform::favorites::save(&self.dirs) {
+            eprintln!("즐겨찾기를 저장하지 못했습니다: {err}");
+        }
+    }
+
+    fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.favorite_target() else { return };
+        if let Some(i) = self.dirs.iter().position(|d| *d == path) {
+            self.remove_favorite(i, cx);
+            return;
+        }
+        if let Some(png) = topa_platform::icons::file_icon_png(&path) {
+            self.icons.insert(path.to_string_lossy().into_owned(), Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+        }
+        self.dirs.push(path);
+        self.save_favorites();
+        cx.notify();
+    }
+
+    fn remove_favorite(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.dirs.len() {
+            self.dirs.remove(i);
+            self.save_favorites();
+            cx.notify();
+        }
+    }
+
+    fn move_favorite(&mut self, i: usize, by: i8, cx: &mut Context<Self>) {
+        let j = i as isize + by as isize;
+        if i < self.dirs.len() && j >= 0 && (j as usize) < self.dirs.len() {
+            self.dirs.swap(i, j as usize);
+            self.save_favorites();
+            cx.notify();
+        }
+    }
+
     fn hidden_columns(&self) -> Vec<String> {
         let c = self.show_cols;
         [("modified", c.modified), ("kind", c.kind), ("size", c.size)]
@@ -1152,6 +1208,9 @@ impl TopaView {
             MenuAction::SelectAll => self.select_all(cx),
             MenuAction::ToggleColumn(col) => self.toggle_column(col, cx),
             MenuAction::MoreOptions => {}
+            MenuAction::ToggleFavorite => self.toggle_favorite(cx),
+            MenuAction::RemoveFavorite(i) => self.remove_favorite(i, cx),
+            MenuAction::MoveFavorite(i, by) => self.move_favorite(i, by, cx),
         }
         cx.notify();
     }
@@ -1960,21 +2019,36 @@ impl TopaView {
             let name = if *d == self.home {
                 "홈".to_string()
             } else {
-                d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string())
             };
             let loc = Location::local(&d.to_string_lossy());
-            favorites = favorites.child(item(
-                format!("fav-{i}"),
-                name.clone(),
-                Icon::Folder,
-                t.accent,
-                self.icons.get(d.to_string_lossy().as_ref()).cloned(),
-            ).on_click(
-                cx.listener(move |this, _, _, cx| {
+            favorites = favorites.child(
+                item(
+                    format!("fav-{i}"),
+                    name.clone(),
+                    Icon::Folder,
+                    t.accent,
+                    self.icons.get(d.to_string_lossy().as_ref()).cloned(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, loc.clone(), cx);
-                }),
-            ));
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.open_menu_kind(ev, window, MenuKind::Favorite(i));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        if self.dirs.is_empty() && !rail {
+            favorites = favorites.child(
+                div().px(px(8.0)).py(px(4.0)).text_size(px(12.0)).text_color(t.text2).child("폴더를 우클릭해 추가하세요"),
+            );
         }
 
         let mut network = div().flex().flex_col();
@@ -3233,7 +3307,13 @@ impl Render for TopaView {
             let open_ok = one;
             let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
             let mut rows: Vec<Option<MenuRow>> = Vec::new();
-            if m.kind == MenuKind::Columns {
+            if let MenuKind::Favorite(i) = m.kind {
+                let last = self.dirs.len().saturating_sub(1);
+                rows.push(Some(("위로 이동", "", i > 0, MenuAction::MoveFavorite(i, -1), None)));
+                rows.push(Some(("아래로 이동", "", i < last, MenuAction::MoveFavorite(i, 1), None)));
+                rows.push(None);
+                rows.push(Some(("즐겨찾기에서 제거", "", true, MenuAction::RemoveFavorite(i), None)));
+            } else if m.kind == MenuKind::Columns {
                 let c = self.show_cols;
                 // 이름 열은 항상 보여야 하므로 눌러도 바뀌지 않는 체크 항목으로 둔다.
                 rows.push(Some(("이름", "", false, MenuAction::SelectAll, Some(true))));
@@ -3252,6 +3332,17 @@ impl Render for TopaView {
                     None,
                     Some(("모두 선택", all_key, true, MenuAction::SelectAll, None)),
                 ]);
+                if let Some(target) = self.favorite_target() {
+                    let already = self.dirs.contains(&target);
+                    rows.push(None);
+                    rows.push(Some((
+                        if already { "즐겨찾기에서 제거" } else { "즐겨찾기에 추가" },
+                        "",
+                        true,
+                        MenuAction::ToggleFavorite,
+                        None,
+                    )));
+                }
                 if topa_platform::shell_menu::supported() {
                     let local = self.pane_location(self.layout.focus()).is_some_and(|l| l.scheme() == "local");
                     rows.push(None);
