@@ -175,6 +175,11 @@ pub trait Vfs: Send + Sync {
         unsupported()
     }
 
+    /// 같은 저장소 안에서 이름(또는 위치)을 바꾼다. 대상이 이미 있으면 실패해야 한다.
+    fn rename(&self, _from: &Location, _to: &Location) -> Result<(), VfsError> {
+        unsupported()
+    }
+
     /// 비어 있는 폴더를 지운다.
     fn remove_dir(&self, _location: &Location) -> Result<(), VfsError> {
         unsupported()

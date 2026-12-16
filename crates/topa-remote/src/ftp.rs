@@ -190,6 +190,14 @@ impl Vfs for FtpVfs {
         session.lock().expect("세션 잠금").with_stream(|s| s.rm(location.remote_path()))
     }
 
+    fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        let session = self.session_for(from)?;
+        session
+            .lock()
+            .expect("세션 잠금")
+            .with_stream(|s| s.rename(from.remote_path(), to.remote_path()))
+    }
+
     fn remove_dir(&self, location: &Location) -> Result<(), VfsError> {
         let session = self.session_for(location)?;
         session.lock().expect("세션 잠금").with_stream(|s| s.rmdir(location.remote_path()))

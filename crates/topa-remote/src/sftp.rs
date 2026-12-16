@@ -336,6 +336,16 @@ impl Vfs for SftpVfs {
         })
     }
 
+    fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        let session = self.session_for(from)?;
+        self.runtime.block_on(async {
+            let sftp = session.sftp().await?;
+            sftp.rename(from.remote_path(), to.remote_path())
+                .await
+                .map_err(|e| VfsError::new(format!("이름을 바꾸지 못했습니다: {e}")))
+        })
+    }
+
     fn remove_dir(&self, location: &Location) -> Result<(), VfsError> {
         let session = self.session_for(location)?;
         self.runtime.block_on(async {

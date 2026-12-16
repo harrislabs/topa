@@ -172,3 +172,32 @@ fn move_local_folder_to_sftp_then_delete_on_ftp() {
     assert!(!names(&env.registry, &pub_dir).contains(&"proj".to_string()));
     fs::remove_dir_all(&env.tmp).unwrap();
 }
+
+#[test]
+fn rename_works_on_local_ftp_and_sftp_and_refuses_existing_names() {
+    let env = setup("rename");
+    let reg = &env.registry;
+
+    for (label, base) in [("ftp", env.ftp_root.join("pub")), ("sftp", env.sftp_home.clone())] {
+        let dir = base.join(&format!("r-{label}"));
+        reg.get(&base).unwrap().make_dir(&dir).unwrap();
+        let vfs = reg.get(&dir).unwrap();
+        let w = vfs.create_write(&dir.join("old.txt")).unwrap();
+        w.finish().unwrap();
+        vfs.make_dir(&dir.join("folder")).unwrap();
+
+        vfs.rename(&dir.join("old.txt"), &dir.join("새이름.txt")).unwrap();
+        vfs.rename(&dir.join("folder"), &dir.join("renamed")).unwrap();
+        assert_eq!(names(reg, &dir), ["renamed", "새이름.txt"], "{label}");
+        assert!(vfs.rename(&dir.join("renamed"), &dir.join("새이름.txt")).is_err(), "{label}");
+    }
+
+    let f = env.tmp.join("a.txt");
+    fs::write(&f, "a").unwrap();
+    fs::write(env.tmp.join("b.txt"), "b").unwrap();
+    let vfs = reg.get(&local(&f)).unwrap();
+    vfs.rename(&local(&f), &local(&env.tmp.join("c.txt"))).unwrap();
+    assert!(vfs.rename(&local(&env.tmp.join("c.txt")), &local(&env.tmp.join("b.txt"))).is_err());
+    assert_eq!(fs::read_to_string(env.tmp.join("b.txt")).unwrap(), "b");
+    fs::remove_dir_all(&env.tmp).unwrap();
+}

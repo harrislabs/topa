@@ -151,6 +151,8 @@ pub struct TopaView {
     transfer: Option<ActiveTransfer>,
     /// 삭제 확인 창에 떠 있는 항목.
     confirm_delete: Option<PendingDelete>,
+    /// 이름 바꾸기 입력 창.
+    renaming: Option<Renaming>,
     /// 상태 표시줄에 남기는 마지막 작업 결과.
     notice: Option<String>,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
@@ -178,6 +180,13 @@ impl TransferOp {
             Self::Delete => "삭제",
         }
     }
+}
+
+/// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
+struct Renaming {
+    pane: PaneId,
+    old: String,
+    text: String,
 }
 
 /// 확인을 기다리는 삭제.
@@ -255,6 +264,7 @@ impl TopaView {
             resizing: false,
             transfer: None,
             confirm_delete: None,
+            renaming: None,
             notice: None,
             icons,
             type_icons: HashMap::new(),
@@ -338,6 +348,85 @@ impl TopaView {
             (Some(PaneData::Ready(list)), Some(&i)) => list.get(i).cloned(),
             _ => None,
         }
+    }
+
+    /// F2: 선택한 항목의 새 이름을 묻는다.
+    fn ask_rename(&mut self, cx: &mut Context<Self>) {
+        if self.transfer.is_some() {
+            return;
+        }
+        let pane = self.layout.focus();
+        match self.selected_entry(pane) {
+            Some(entry) => {
+                self.renaming = Some(Renaming { pane, text: entry.name.clone(), old: entry.name })
+            }
+            None => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
+        }
+        cx.notify();
+    }
+
+    fn confirm_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.renaming.take() else { return };
+        let new_name = r.text.trim().to_string();
+        if new_name.is_empty() || new_name == r.old {
+            cx.notify();
+            return;
+        }
+        if new_name.contains(['/', '\\']) {
+            self.notice = Some("이름에는 / 와 \\ 를 쓸 수 없습니다".into());
+            cx.notify();
+            return;
+        }
+        let Some(dir) = self.pane_location(r.pane) else { return };
+        let (from, to) = (dir.join(&r.old), dir.join(&new_name));
+        let Some(vfs) = self.registry.get(&dir) else { return };
+        let pane = r.pane;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { vfs.rename(&from, &to) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.notice = Some(match result {
+                    Ok(()) => format!("이름 바꿈: {} → {new_name}", r.old),
+                    Err(err) => format!("이름 바꾸기 실패: {err}"),
+                });
+                if this.pane_location(pane).as_ref() == Some(&dir) {
+                    this.load(pane, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        match event.keystroke.key.as_str() {
+            "enter" => return self.confirm_rename(cx),
+            "escape" => self.renaming = None,
+            "backspace" => {
+                if let Some(r) = self.renaming.as_mut() {
+                    r.text.pop();
+                }
+            }
+            "v" if mods.platform || mods.control => {
+                if let (Some(r), Some(text)) =
+                    (self.renaming.as_mut(), cx.read_from_clipboard().and_then(|c| c.text()))
+                {
+                    r.text.push_str(&text.replace(['\r', '\n'], ""));
+                }
+            }
+            _ if mods.platform || mods.control => {}
+            _ => {
+                if let (Some(r), Some(ch)) = (self.renaming.as_mut(), &event.keystroke.key_char) {
+                    r.text.push_str(ch);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
@@ -514,6 +603,10 @@ impl TopaView {
         if self.form.is_some() {
             return;
         }
+        if self.renaming.is_some() {
+            self.on_rename_key(event, cx);
+            return;
+        }
         if self.confirm_delete.is_some() {
             match event.keystroke.key.as_str() {
                 "enter" => self.confirm_delete_now(cx),
@@ -529,6 +622,7 @@ impl TopaView {
             "b" if command => self.toggle_sidebar(cx),
             "f5" => self.start_transfer(TransferOp::Copy, None, cx),
             "f6" => self.start_transfer(TransferOp::Move, None, cx),
+            "f2" => self.ask_rename(cx),
             "f8" | "delete" => self.ask_delete(cx),
             "escape" => self.cancel_copy(cx),
             _ => {}
@@ -778,6 +872,18 @@ impl TopaView {
                     .hover(|d| d.bg(t.sel_inactive))
                     .on_click(cx.listener(|this, _, _, cx| this.start_transfer(TransferOp::Move, None, cx)))
                     .child("이동 ▶ F6"),
+            )
+            .child(
+                div()
+                    .id("rename")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .hover(|d| d.bg(t.sel_inactive))
+                    .on_click(cx.listener(|this, _, _, cx| this.ask_rename(cx)))
+                    .child("이름 F2"),
             )
             .child(
                 div()
@@ -1478,6 +1584,45 @@ impl Render for TopaView {
                         ),
                 )
         });
+        let rename = self.renaming.as_ref().map(|r| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000059))
+                .child(
+                    div()
+                        .w(px(380.0))
+                        .p(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("'{}' 이름 바꾸기", r.old)))
+                        .child(
+                            div()
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.0))
+                                .bg(t.bg_alt)
+                                .border_1()
+                                .border_color(t.accent)
+                                .overflow_hidden()
+                                .child(r.text.clone())
+                                .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent)),
+                        )
+                        .child(div().text_size(px(12.0)).text_color(t.text2).child("Enter 확인 · Esc 취소")),
+                )
+        });
         div()
             .id("main")
             .track_focus(&self.main_focus)
@@ -1525,5 +1670,6 @@ impl Render for TopaView {
             )
             .children(dialog)
             .children(confirm)
+            .children(rename)
     }
 }

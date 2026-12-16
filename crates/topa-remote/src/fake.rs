@@ -109,6 +109,7 @@ fn handle(stream: TcpStream, store: Shared) {
     let mut cwd = "/".to_string();
     let mut user = String::new();
     let mut pasv: Option<TcpListener> = None;
+    let mut rename_from: Option<String> = None;
     reply(&mut w, "220 topa fake ftp");
 
     let mut line = String::new();
@@ -227,6 +228,41 @@ fn handle(stream: TcpStream, store: Shared) {
                     reply(&mut w, "250 deleted");
                 } else {
                     reply(&mut w, "550 no such file");
+                }
+            }
+            "RNFR" => {
+                rename_from = Some(resolve(&cwd, arg));
+                reply(&mut w, "350 ready for RNTO");
+            }
+            "RNTO" => {
+                let to = resolve(&cwd, arg);
+                let mut st = store.lock().expect("저장소 잠금");
+                match rename_from.take() {
+                    Some(from) if listing(&to, &st).is_none() && !st.files.contains_key(&to) => {
+                        if let Some(body) = st.files.remove(&from) {
+                            st.files.insert(to, body);
+                            reply(&mut w, "250 renamed");
+                        } else if st.dirs.remove(&from) {
+                            let prefix = format!("{from}/");
+                            let moved: Vec<String> =
+                                st.files.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+                            for k in moved {
+                                let body = st.files.remove(&k).expect("파일");
+                                st.files.insert(format!("{to}/{}", &k[prefix.len()..]), body);
+                            }
+                            let sub: Vec<String> =
+                                st.dirs.iter().filter(|k| k.starts_with(&prefix)).cloned().collect();
+                            for k in sub {
+                                st.dirs.remove(&k);
+                                st.dirs.insert(format!("{to}/{}", &k[prefix.len()..]));
+                            }
+                            st.dirs.insert(to);
+                            reply(&mut w, "250 renamed");
+                        } else {
+                            reply(&mut w, "550 no such file");
+                        }
+                    }
+                    _ => reply(&mut w, "550 cannot rename"),
                 }
             }
             "RMD" => {

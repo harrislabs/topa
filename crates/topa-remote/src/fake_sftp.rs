@@ -262,6 +262,27 @@ impl russh_sftp::server::Handler for Files {
         }
     }
 
+    async fn rename(
+        &mut self,
+        id: u32,
+        old: SftpString,
+        new: SftpString,
+    ) -> Result<Status, StatusCode> {
+        let mut store = self.store.lock().expect("저장소 잠금");
+        if store.contains_key(&new as &str) {
+            return Err(StatusCode::Failure);
+        }
+        let Some(node) = store.remove(&old as &str) else { return Err(StatusCode::NoSuchFile) };
+        let prefix = format!("{old}/");
+        let moved: Vec<String> = store.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        for k in moved {
+            let v = store.remove(&k).expect("항목");
+            store.insert(format!("{new}/{}", &k[prefix.len()..]), v);
+        }
+        store.insert(new.to_string(), node);
+        Ok(ok(id))
+    }
+
     async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
         let mut store = self.store.lock().expect("저장소 잠금");
         if !children(&path, &store).is_empty() {

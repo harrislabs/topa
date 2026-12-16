@@ -64,6 +64,13 @@ impl Vfs for LocalVfs {
         fs::remove_file(location.path()).map_err(to_vfs_error)
     }
 
+    fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        if std::path::Path::new(to.path()).exists() {
+            return Err(VfsError::new("같은 이름이 이미 있습니다"));
+        }
+        fs::rename(from.path(), to.path()).map_err(to_vfs_error)
+    }
+
     fn remove_dir(&self, location: &Location) -> Result<(), VfsError> {
         fs::remove_dir(location.path()).map_err(to_vfs_error)
     }
