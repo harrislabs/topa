@@ -9,12 +9,13 @@ use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{IBindCtx, COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_NORMAL, GCS_VERBW, SEE_MASK_UNICODE, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
-    ILCreateFromPathW, IShellFolder, SHBindToObject, SHBindToParent, SHParseDisplayName,
+    ILCreateFromPathW, IShellFolder, IShellItem, SHBindToObject, SHBindToParent, SHCreateItemFromParsingName,
+    SHGetDesktopFolder, SHGetIDListFromObject, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, DispatchMessageW, EnumWindows, GetMenuItemCount, GetMenuItemInfoW,
@@ -175,13 +176,37 @@ unsafe fn parse(path: &str) -> Result<Pidl, String> {
     // 일부 환경에서 E_INVALIDARG 가 나므로 항상 넘긴다.
     let first = unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, Some(&mut attrs)) };
     let Err(first) = first else { return Ok(Pidl(pidl)) };
-    // 마지막 수단: 경로 문자열에서 바로 PIDL 을 만든다.
+    // 다른 경로로 한 번씩 더 시도한다. 마지막에 실패 사유를 모두 모아 알려 준다.
+    let mut why = vec![format!("SHParseDisplayName {first}")];
+    // SAFETY: `w` 는 널 종료 문자열이다.
+    match unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None::<&IBindCtx>) }
+        .and_then(|item| unsafe { SHGetIDListFromObject(&item) })
+    {
+        Ok(p) => return Ok(Pidl(p)),
+        Err(e) => why.push(format!("SHCreateItemFromParsingName {e}")),
+    }
+    // 바탕 화면 폴더에게 직접 해석을 맡긴다.
+    let mut pidl2: *mut ITEMIDLIST = std::ptr::null_mut();
+    let mut attrs2: u32 = 0;
+    match unsafe { SHGetDesktopFolder() }.and_then(|desktop| unsafe {
+        desktop.ParseDisplayName(HWND::default(), None::<&IBindCtx>, PCWSTR(w.as_ptr()), None, &mut pidl2, &mut attrs2)
+    }) {
+        Ok(()) if !pidl2.is_null() => return Ok(Pidl(pidl2)),
+        Ok(()) => why.push("IShellFolder::ParseDisplayName 결과 없음".into()),
+        Err(e) => why.push(format!("IShellFolder::ParseDisplayName {e}")),
+    }
     // SAFETY: `w` 는 널 종료 문자열이다.
     let alt = unsafe { ILCreateFromPathW(PCWSTR(w.as_ptr())) };
     if !alt.is_null() {
         return Ok(Pidl(alt));
     }
-    Err(format!("경로를 셸 항목으로 바꾸지 못했습니다(경로 {norm:?}, 원본 {path:?}): {first}"))
+    why.push("ILCreateFromPathW null".into());
+    let units: Vec<String> = norm.encode_utf16().map(|u| format!("{u:04x}")).collect();
+    Err(format!(
+        "경로를 셸 항목으로 바꾸지 못했습니다(경로 {norm:?}, 원본 {path:?}, UTF-16 {}): {}",
+        units.join(" "),
+        why.join("; ")
+    ))
 }
 
 /// 선택한 항목들(또는 폴더의 빈 곳)의 `IContextMenu` 를 얻어 메뉴를 채운다.
