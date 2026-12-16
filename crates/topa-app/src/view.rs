@@ -2147,7 +2147,7 @@ impl TopaView {
             .h(px(34.0))
             .px(px(8.0))
             .pt(px(6.0))
-            .bg(t.toolbar)
+            .bg(t.bg)
             .overflow_hidden();
         for (i, tab) in pane.tabs.iter().enumerate() {
             let active = i == pane.active;
@@ -2165,9 +2165,9 @@ impl TopaView {
                 .pr(px(4.0))
                 .rounded_t(px(8.0))
                 .cursor_pointer()
-                .when(active, |d| d.bg(t.bg).text_color(t.text))
+                .when(active, |d| d.bg(t.sel_inactive).text_color(t.text))
                 .when(!active, |d| {
-                    d.text_color(t.text2).hover(|d| d.bg(t.sel_inactive)).active(|d| d.bg(t.press))
+                    d.text_color(t.text2).hover(|d| d.bg(t.bg_alt)).active(|d| d.bg(t.press))
                 })
                 .on_mouse_down(
                     MouseButton::Left,
