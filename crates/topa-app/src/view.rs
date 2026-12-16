@@ -3615,7 +3615,7 @@ impl TopaView {
             }
         };
         // 구역 사이 구분선.
-        let divider = || div().h(px(1.0)).mx(px(if rail { 6.0 } else { 8.0 })).mt(px(8.0)).bg(t.line);
+        let divider = || div().h(px(1.0)).mx(px(if rail { 6.0 } else { 8.0 })).mt(px(8.0)).bg(t.divider);
         // 펼치면 "아이콘 + 이름", 접으면 글자가 든 아이콘만 보인다.
         let item = |id: String, name: String, fallback: Icon, color: Rgba, icon: Option<Arc<Image>>| {
             let base = div()

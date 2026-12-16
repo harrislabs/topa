@@ -25,6 +25,8 @@ pub struct Theme {
     pub toolbar_dim: Rgba,
     /// 포커스가 없는 패널의 선택 행. 줄무늬와 구분되도록 푸른 기가 도는 회색.
     pub sel_dim: Rgba,
+    /// 사이드바 구역 사이 구분선.
+    pub divider: Rgba,
 }
 
 impl Theme {
@@ -48,6 +50,7 @@ impl Theme {
             bg_alt_dim: rgb(0xeaeaed),
             toolbar_dim: rgb(0xe9e9ec),
             sel_dim: rgb(0xc9d3e6),
+            divider: rgb(0xcdcdd3),
         }
     }
 
@@ -71,6 +74,7 @@ impl Theme {
             bg_alt_dim: rgb(0x242427),
             toolbar_dim: rgb(0x28282b),
             sel_dim: rgb(0x38465e),
+            divider: rgb(0x45454b),
         }
     }
 
