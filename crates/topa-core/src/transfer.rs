@@ -105,6 +105,53 @@ fn copy_item(
     }
 }
 
+/// `src` 를 `dst_dir` 로 옮긴다: 복사한 뒤 원본을 지운다.
+///
+/// 건너뛴 항목이 하나라도 있으면 원본은 지우지 않고 오류로 알린다(데이터를 잃지 않기 위해).
+pub fn move_into(
+    registry: &VfsRegistry,
+    src: &Location,
+    kind: EntryKind,
+    dst_dir: &Location,
+    progress: &Progress,
+) -> Result<(), VfsError> {
+    copy_into(registry, src, kind, dst_dir, progress)?;
+    let skipped = progress.skipped.load(Ordering::Relaxed);
+    if skipped > 0 {
+        return Err(VfsError::new(format!(
+            "이미 있는 항목 {skipped}개를 건너뛰어 원본은 지우지 않았습니다"
+        )));
+    }
+    delete_tree(registry, src, kind, progress)
+}
+
+/// 파일 또는 폴더(안쪽까지)를 지운다. 되돌릴 수 없다.
+pub fn delete_tree(
+    registry: &VfsRegistry,
+    loc: &Location,
+    kind: EntryKind,
+    progress: &Progress,
+) -> Result<(), VfsError> {
+    if progress.cancelled() {
+        return Err(VfsError::new("취소되었습니다"));
+    }
+    let vfs = registry.get(loc).ok_or_else(|| VfsError::new("지원하지 않는 위치입니다"))?;
+    match kind {
+        EntryKind::File => {
+            *progress.current.lock().expect("진행 이름 잠금") = loc.display_name();
+            vfs.remove_file(loc)?;
+            progress.files.fetch_add(1, Ordering::Relaxed);
+        }
+        EntryKind::Dir => {
+            for entry in vfs.list(loc)? {
+                delete_tree(registry, &loc.join(&entry.name), entry.kind, progress)?;
+            }
+            vfs.remove_dir(loc)?;
+        }
+    }
+    Ok(())
+}
+
 fn pump(
     reader: &mut dyn std::io::Read,
     writer: &mut dyn std::io::Write,
@@ -225,6 +272,10 @@ mod tests {
             self.fs.nodes.lock().unwrap().remove(loc.remote_path());
             Ok(())
         }
+        fn remove_dir(&self, loc: &Location) -> Result<(), VfsError> {
+            self.fs.nodes.lock().unwrap().remove(loc.remote_path());
+            Ok(())
+        }
     }
 
     fn setup(fail_after: Option<usize>) -> (Arc<Mem>, Arc<Mem>, VfsRegistry) {
@@ -255,6 +306,9 @@ mod tests {
             }
             fn remove_file(&self, l: &Location) -> Result<(), VfsError> {
                 self.pick(l).remove_file(l)
+            }
+            fn remove_dir(&self, l: &Location) -> Result<(), VfsError> {
+                self.pick(l).remove_dir(l)
             }
         }
         let mut reg = VfsRegistry::new();
@@ -318,5 +372,42 @@ mod tests {
         let err = copy_into(&reg, &loc("a", "/f"), EntryKind::File, &loc("b", "/d"), &p).unwrap_err();
         assert!(err.to_string().contains("쓰기 실패"), "{err}");
         assert!(!b.has("/d/f"));
+    }
+
+    #[test]
+    fn move_copies_then_deletes_the_source_tree() {
+        let (a, b, reg) = setup(None);
+        a.put("/t", None);
+        a.put("/t/x.txt", Some(b"x"));
+        a.put("/t/sub", None);
+        a.put("/t/sub/y.txt", Some(b"y"));
+        b.put("/d", None);
+        let p = Progress::default();
+        move_into(&reg, &loc("a", "/t"), EntryKind::Dir, &loc("b", "/d"), &p).unwrap();
+        assert_eq!(b.get("/d/t/sub/y.txt").unwrap(), b"y");
+        assert!(!a.has("/t") && !a.has("/t/x.txt") && !a.has("/t/sub/y.txt"));
+    }
+
+    #[test]
+    fn move_keeps_the_source_when_something_was_skipped() {
+        let (a, b, reg) = setup(None);
+        a.put("/f", Some(b"new"));
+        b.put("/d", None);
+        b.put("/d/f", Some(b"old"));
+        let p = Progress::default();
+        let err = move_into(&reg, &loc("a", "/f"), EntryKind::File, &loc("b", "/d"), &p).unwrap_err();
+        assert!(err.to_string().contains("지우지 않았습니다"), "{err}");
+        assert_eq!(a.get("/f").unwrap(), b"new");
+    }
+
+    #[test]
+    fn delete_removes_files_and_folders() {
+        let (a, _b, reg) = setup(None);
+        a.put("/t", None);
+        a.put("/t/x.txt", Some(b"x"));
+        let p = Progress::default();
+        delete_tree(&reg, &loc("a", "/t"), EntryKind::Dir, &p).unwrap();
+        assert!(!a.has("/t") && !a.has("/t/x.txt"));
+        assert_eq!(p.files.load(Ordering::Relaxed), 1);
     }
 }

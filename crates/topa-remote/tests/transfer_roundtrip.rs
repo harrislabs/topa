@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use topa_core::{EntryKind, Location, Progress, VfsRegistry, copy_into};
+use topa_core::{EntryKind, Location, Progress, VfsRegistry, copy_into, delete_tree, move_into};
 use topa_platform::LocalVfs;
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs, fake, fake_sftp};
 
@@ -138,5 +138,37 @@ fn folder_tree_goes_local_to_sftp_and_then_sftp_to_ftp() {
     let p3 = Progress::default();
     copy_into(&env.registry, &local(&tree), EntryKind::Dir, &env.sftp_home, &p3).unwrap();
     assert_eq!((p3.files.load(Ordering::Relaxed), p3.skipped.load(Ordering::Relaxed)), (0, 3));
+    fs::remove_dir_all(&env.tmp).unwrap();
+}
+
+#[test]
+fn move_local_folder_to_sftp_then_delete_on_ftp() {
+    let env = setup("move");
+    let tree = env.tmp.join("proj");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(tree.join("a.txt"), "a").unwrap();
+    fs::write(tree.join("sub/b.txt"), "bb").unwrap();
+
+    // 이동: 로컬 폴더가 SFTP 로 가고 원본은 사라진다.
+    move_into(&env.registry, &local(&tree), EntryKind::Dir, &env.sftp_home, &Progress::default())
+        .unwrap();
+    assert!(!tree.exists());
+    assert_eq!(names(&env.registry, &env.sftp_home.join("proj")), ["a.txt", "sub"]);
+
+    // 서버에서 서버로 이동한 뒤 FTP 쪽 폴더를 통째로 지운다.
+    let pub_dir = env.ftp_root.join("pub");
+    move_into(
+        &env.registry,
+        &env.sftp_home.join("proj"),
+        EntryKind::Dir,
+        &pub_dir,
+        &Progress::default(),
+    )
+    .unwrap();
+    assert!(!names(&env.registry, &env.sftp_home).contains(&"proj".to_string()));
+    let moved = pub_dir.join("proj");
+    assert_eq!(names(&env.registry, &moved), ["a.txt", "sub"]);
+    delete_tree(&env.registry, &moved, EntryKind::Dir, &Progress::default()).unwrap();
+    assert!(!names(&env.registry, &pub_dir).contains(&"proj".to_string()));
     fs::remove_dir_all(&env.tmp).unwrap();
 }

@@ -189,6 +189,11 @@ impl Vfs for FtpVfs {
         let session = self.session_for(location)?;
         session.lock().expect("세션 잠금").with_stream(|s| s.rm(location.remote_path()))
     }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), VfsError> {
+        let session = self.session_for(location)?;
+        session.lock().expect("세션 잠금").with_stream(|s| s.rmdir(location.remote_path()))
+    }
 }
 
 /// 전송 하나가 쓰는 전용 연결. 목록 조회용 연결을 막지 않도록 따로 연다.

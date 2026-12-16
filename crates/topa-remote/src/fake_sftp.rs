@@ -262,6 +262,17 @@ impl russh_sftp::server::Handler for Files {
         }
     }
 
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+        let mut store = self.store.lock().expect("저장소 잠금");
+        if !children(&path, &store).is_empty() {
+            return Err(StatusCode::Failure);
+        }
+        match store.remove(&path) {
+            Some(None) => Ok(ok(id)),
+            _ => Err(StatusCode::NoSuchFile),
+        }
+    }
+
     async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
         Ok(ok(id))
     }

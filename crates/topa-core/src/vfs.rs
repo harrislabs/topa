@@ -1,6 +1,6 @@
 //! 로컬·원격 저장소를 같은 방식으로 다루기 위한 추상화.
 //!
-//! 동기 방식으로 목록 조회, 읽기·쓰기 스트림, 폴더 만들기, 파일 삭제를 정의한다.
+//! 동기 방식으로 목록 조회, 읽기·쓰기 스트림, 폴더 만들기, 파일·빈 폴더 삭제를 정의한다.
 //! 비동기 전환과 전송 큐는
 //! 원격(SFTP/FTP) 설계를 정한 뒤 확장한다.
 
@@ -172,6 +172,11 @@ pub trait Vfs: Send + Sync {
     }
 
     fn remove_file(&self, _location: &Location) -> Result<(), VfsError> {
+        unsupported()
+    }
+
+    /// 비어 있는 폴더를 지운다.
+    fn remove_dir(&self, _location: &Location) -> Result<(), VfsError> {
         unsupported()
     }
 }

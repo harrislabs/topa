@@ -15,7 +15,7 @@ use gpui::{
 };
 use topa_core::{
     Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, VfsRegistry,
-    copy_into,
+    copy_into, delete_tree, move_into,
 };
 use topa_platform::{LocalVfs, Settings};
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
@@ -149,6 +149,8 @@ pub struct TopaView {
     /// 사이드바 가장자리를 끌고 있는 중.
     resizing: bool,
     transfer: Option<ActiveTransfer>,
+    /// 삭제 확인 창에 떠 있는 항목.
+    confirm_delete: Option<PendingDelete>,
     /// 상태 표시줄에 남기는 마지막 작업 결과.
     notice: Option<String>,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
@@ -161,8 +163,32 @@ pub struct TopaView {
 
 const NETWORK_ICON: &str = "<network>";
 
-/// 진행 중인 복사.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferOp {
+    Copy,
+    Move,
+    Delete,
+}
+
+impl TransferOp {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Copy => "복사",
+            Self::Move => "이동",
+            Self::Delete => "삭제",
+        }
+    }
+}
+
+/// 확인을 기다리는 삭제.
+struct PendingDelete {
+    pane: PaneId,
+    entry: Entry,
+}
+
+/// 진행 중인 복사·이동·삭제.
 struct ActiveTransfer {
+    op: TransferOp,
     progress: Arc<Progress>,
     /// 복사하는 항목 이름.
     label: String,
@@ -228,6 +254,7 @@ impl TopaView {
             sidebar_width: saved.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resizing: false,
             transfer: None,
+            confirm_delete: None,
             notice: None,
             icons,
             type_icons: HashMap::new(),
@@ -305,30 +332,64 @@ impl TopaView {
         cx.notify();
     }
 
-    /// 포커스된 패널에서 선택한 항목을 "복사 대상" 패널의 폴더로 복사한다.
-    fn start_copy(&mut self, cx: &mut Context<Self>) {
+    /// 패널에서 선택한 항목.
+    fn selected_entry(&self, pane: PaneId) -> Option<Entry> {
+        match (self.data.get(&pane), self.selected.get(&pane)) {
+            (Some(PaneData::Ready(list)), Some(&i)) => list.get(i).cloned(),
+            _ => None,
+        }
+    }
+
+    /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
+    fn ask_delete(&mut self, cx: &mut Context<Self>) {
         if self.transfer.is_some() {
             return;
         }
-        let from = self.layout.focus();
-        let Some(to) = self.layout.copy_target() else {
-            self.notice = Some("복사할 대상 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요".into());
+        let pane = self.layout.focus();
+        match self.selected_entry(pane) {
+            Some(entry) => self.confirm_delete = Some(PendingDelete { pane, entry }),
+            None => self.notice = Some("삭제할 항목을 먼저 선택하세요".into()),
+        }
+        cx.notify();
+    }
+
+    fn confirm_delete_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.confirm_delete.take() {
+            self.start_transfer(TransferOp::Delete, Some(p), cx);
+        }
+    }
+
+    /// 포커스된 패널에서 선택한 항목을 "복사 대상" 패널의 폴더로 복사·이동하거나 지운다.
+    fn start_transfer(&mut self, op: TransferOp, pending: Option<PendingDelete>, cx: &mut Context<Self>) {
+        if self.transfer.is_some() {
+            return;
+        }
+        let verb = op.verb();
+        let from = pending.as_ref().map_or_else(|| self.layout.focus(), |p| p.pane);
+        let to = if op == TransferOp::Delete {
+            None
+        } else {
+            let Some(to) = self.layout.copy_target() else {
+                self.notice = Some(format!("{verb}할 대상 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요"));
+                cx.notify();
+                return;
+            };
+            Some(to)
+        };
+        let entry = pending.map(|p| p.entry).or_else(|| self.selected_entry(from));
+        let (Some(entry), Some(src_dir)) = (entry, self.pane_location(from)) else {
+            self.notice = Some(format!("{verb}할 항목을 먼저 선택하세요"));
             cx.notify();
             return;
         };
-        let entry = match (self.data.get(&from), self.selected.get(&from)) {
-            (Some(PaneData::Ready(list)), Some(&i)) => list.get(i).cloned(),
-            _ => None,
-        };
-        let (Some(entry), Some(src_dir), Some(dst_dir)) =
-            (entry, self.pane_location(from), self.pane_location(to))
-        else {
-            self.notice = Some("복사할 항목을 먼저 선택하세요".into());
+        let dst_dir = to.and_then(|to| self.pane_location(to));
+        if op != TransferOp::Delete && dst_dir.is_none() {
+            self.notice = Some(format!("{verb}할 항목을 먼저 선택하세요"));
             cx.notify();
             return;
-        };
-        if src_dir == dst_dir {
-            self.notice = Some("같은 폴더로는 복사할 수 없습니다".into());
+        }
+        if dst_dir.as_ref() == Some(&src_dir) {
+            self.notice = Some(format!("같은 폴더로는 {verb}할 수 없습니다"));
             cx.notify();
             return;
         }
@@ -336,12 +397,13 @@ impl TopaView {
         let progress = Arc::new(Progress::default());
         self.notice = None;
         self.transfer = Some(ActiveTransfer {
+            op,
             progress: progress.clone(),
             label: entry.name.clone(),
-            total: (entry.kind == EntryKind::File).then_some(entry.size),
+            total: (entry.kind == EntryKind::File && op != TransferOp::Delete).then_some(entry.size),
         });
 
-        // 복사는 백그라운드 스레드에서 하고, 화면은 0.1초마다 진행 상황을 읽어 그린다.
+        // 작업은 백그라운드 스레드에서 하고, 화면은 0.1초마다 진행 상황을 읽어 그린다.
         let registry = self.registry.clone();
         let done = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(Mutex::new(None));
@@ -351,7 +413,11 @@ impl TopaView {
             let dst_dir = dst_dir.clone();
             cx.background_executor()
                 .spawn(async move {
-                    let result = copy_into(&registry, &src, kind, &dst_dir, &progress);
+                    let result = match (op, &dst_dir) {
+                        (TransferOp::Copy, Some(dst)) => copy_into(&registry, &src, kind, dst, &progress),
+                        (TransferOp::Move, Some(dst)) => move_into(&registry, &src, kind, dst, &progress),
+                        _ => delete_tree(&registry, &src, kind, &progress),
+                    };
                     *outcome.lock().expect("결과 잠금") = Some(result);
                     done.store(true, Ordering::Release);
                 })
@@ -372,15 +438,20 @@ impl TopaView {
                         (p.files.load(Ordering::Relaxed), p.skipped.load(Ordering::Relaxed));
                     this.notice = Some(match result {
                         Ok(()) if skipped > 0 => format!(
-                            "복사 완료: {label} · {files}개 복사, 이미 있어서 {skipped}개 건너뜀"
+                            "{verb} 완료: {label} · {files}개 {verb}, 이미 있어서 {skipped}개 건너뜀"
                         ),
-                        Ok(()) => format!("복사 완료: {label} · {files}개 파일"),
-                        Err(err) => format!("복사 실패: {label} · {err}"),
+                        Ok(()) => format!("{verb} 완료: {label} · {files}개 파일"),
+                        Err(err) => format!("{verb} 실패: {label} · {err}"),
                     });
                 }
-                // 복사한 곳의 목록을 새로 읽어 결과를 보여 준다.
-                if this.pane_location(to).as_ref() == Some(&dst_dir) {
-                    this.load(to, cx);
+                // 바뀐 폴더의 목록을 새로 읽어 결과를 보여 준다.
+                for (pane, dir) in [(Some(from), Some(src_dir)), (to, dst_dir)] {
+                    if let (Some(pane), Some(dir)) = (pane, dir)
+                        && this.pane_location(pane).as_ref() == Some(&dir)
+                        && (pane == from && op != TransferOp::Copy || pane != from)
+                    {
+                        this.load(pane, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -443,9 +514,22 @@ impl TopaView {
         if self.form.is_some() {
             return;
         }
+        if self.confirm_delete.is_some() {
+            match event.keystroke.key.as_str() {
+                "enter" => self.confirm_delete_now(cx),
+                "escape" => {
+                    self.confirm_delete = None;
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
         match event.keystroke.key.as_str() {
             "b" if command => self.toggle_sidebar(cx),
-            "f5" => self.start_copy(cx),
+            "f5" => self.start_transfer(TransferOp::Copy, None, cx),
+            "f6" => self.start_transfer(TransferOp::Move, None, cx),
+            "f8" | "delete" => self.ask_delete(cx),
             "escape" => self.cancel_copy(cx),
             _ => {}
         }
@@ -680,8 +764,32 @@ impl TopaView {
                     .items_center()
                     .rounded(px(6.0))
                     .hover(|d| d.bg(t.sel_inactive))
-                    .on_click(cx.listener(|this, _, _, cx| this.start_copy(cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_transfer(TransferOp::Copy, None, cx)))
                     .child("복사 ▶ F5"),
+            )
+            .child(
+                div()
+                    .id("move")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .hover(|d| d.bg(t.sel_inactive))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_transfer(TransferOp::Move, None, cx)))
+                    .child("이동 ▶ F6"),
+            )
+            .child(
+                div()
+                    .id("delete")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .hover(|d| d.bg(t.sel_inactive))
+                    .on_click(cx.listener(|this, _, _, cx| this.ask_delete(cx)))
+                    .child("삭제 F8"),
             )
             .child(
                 div()
@@ -1295,7 +1403,7 @@ impl Render for TopaView {
                 _ => format!("{} · 파일 {files}개 끝", human_size(bytes)),
             };
             let cancelling = if t.progress.cancelled() { " · 취소하는 중…" } else { " · Esc 로 취소" };
-            format!("복사 중: {} · {amount}{cancelling}", t.label)
+            format!("{} 중: {} · {amount}{cancelling}", t.op.verb(), t.label)
         } else if let Some(notice) = &self.notice {
             notice.clone()
         } else {
@@ -1313,6 +1421,62 @@ impl Render for TopaView {
                 .justify_center()
                 .bg(rgba(0x00000059))
                 .child(self.connect_dialog(form, cx))
+        });
+        let confirm = self.confirm_delete.as_ref().map(|p| {
+            let what = if p.entry.kind == EntryKind::Dir { "폴더와 안의 모든 항목을" } else { "파일을" };
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000059))
+                .child(
+                    div()
+                        .w(px(380.0))
+                        .p(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("'{}' 삭제", p.entry.name)))
+                        .child(div().text_color(t.text2).child(format!("{what} 지웁니다. 되돌릴 수 없습니다.")))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("delete-cancel")
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.sel_inactive)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_delete = None;
+                                            cx.notify();
+                                        }))
+                                        .child("취소 (Esc)"),
+                                )
+                                .child(
+                                    div()
+                                        .id("delete-ok")
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(ERROR_COLOR))
+                                        .text_color(rgb(0xffffff))
+                                        .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_now(cx)))
+                                        .child("삭제 (Enter)"),
+                                ),
+                        ),
+                )
         });
         div()
             .id("main")
@@ -1360,5 +1524,6 @@ impl Render for TopaView {
                     .child(status),
             )
             .children(dialog)
+            .children(confirm)
     }
 }

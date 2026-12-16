@@ -229,6 +229,16 @@ fn handle(stream: TcpStream, store: Shared) {
                     reply(&mut w, "550 no such file");
                 }
             }
+            "RMD" => {
+                let target = resolve(&cwd, arg);
+                let mut st = store.lock().expect("저장소 잠금");
+                let empty = listing(&target, &st).is_some_and(|l| l.is_empty());
+                if empty && st.dirs.remove(&target) {
+                    reply(&mut w, "250 removed");
+                } else {
+                    reply(&mut w, "550 cannot remove directory");
+                }
+            }
             "QUIT" => {
                 reply(&mut w, "221 bye");
                 return;

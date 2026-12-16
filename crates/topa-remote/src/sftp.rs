@@ -335,6 +335,16 @@ impl Vfs for SftpVfs {
                 .map_err(|e| VfsError::new(format!("삭제하지 못했습니다: {e}")))
         })
     }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), VfsError> {
+        let session = self.session_for(location)?;
+        self.runtime.block_on(async {
+            let sftp = session.sftp().await?;
+            sftp.remove_dir(location.remote_path())
+                .await
+                .map_err(|e| VfsError::new(format!("폴더를 지우지 못했습니다: {e}")))
+        })
+    }
 }
 
 /// 비동기 파일을 동기 `Read`/`Write` 로 보이게 하는 어댑터. 호출 스레드는 런타임 밖이어야 한다.

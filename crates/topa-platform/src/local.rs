@@ -63,6 +63,10 @@ impl Vfs for LocalVfs {
     fn remove_file(&self, location: &Location) -> Result<(), VfsError> {
         fs::remove_file(location.path()).map_err(to_vfs_error)
     }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), VfsError> {
+        fs::remove_dir(location.path()).map_err(to_vfs_error)
+    }
 }
 
 #[cfg(test)]

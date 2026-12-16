@@ -16,7 +16,7 @@ Windows 에서 쓰는 것을 우선으로 만들고, 크로스 플랫폼을 염�
 |---|---|
 | `topa-core` | 레이아웃 모델, `Vfs` trait. 외부 의존성 없는 순수 로직 |
 | `topa-platform` | OS 종속 코드, 로컬 `Vfs` 구현 |
-| `topa-remote` | 원격 저장소(FTP) |
+| `topa-remote` | 원격 저장소(FTP·SFTP) |
 | `topa-app` | 실행 파일(`topa`) |
 
 ## 빌드 (Windows)
