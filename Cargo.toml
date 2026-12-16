@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/topa-core", "crates/topa-platform", "crates/topa-remote", "crates/topa-app"]
+members = ["crates/topa-core", "crates/topa-platform", "crates/topa-remote", "crates/topa-update", "crates/topa-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ license = "MIT OR Apache-2.0"
 topa-core = { path = "crates/topa-core" }
 topa-platform = { path = "crates/topa-platform" }
 topa-remote = { path = "crates/topa-remote" }
+topa-update = { path = "crates/topa-update" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

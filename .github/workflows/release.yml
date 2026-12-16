@@ -45,6 +45,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --workspace
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
       - name: Package
         shell: pwsh
         run: scripts/package-windows.ps1
@@ -52,7 +59,7 @@ jobs:
         with:
           name: windows
           path: |
-            dist/*.zip
+            dist/*.exe
             dist/*.sha256
           if-no-files-found: error
 

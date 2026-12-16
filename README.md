@@ -66,12 +66,31 @@ Prebuilt packages are attached to the [GitHub releases](../../releases):
   xattr -dr com.apple.quarantine /Applications/Topa.app
   ```
 
-- **Windows (x64):** `topa-<version>-windows-x64.zip`. Unzip it and run
-  `topa.exe`. The executable is not code-signed, so SmartScreen may warn on
+- **Windows (x64):** `topa-<version>-windows-x64-setup.exe`. It installs for
+  the current user only (no administrator rights needed) and adds a Start
+  menu entry. The installer is not code-signed, so SmartScreen may warn on
   first launch: choose *More info* → *Run anyway*.
 
 Each file has a matching `.sha256`. Packages are built by GitHub Actions
 from the tagged commit. For other platforms, build from source.
+
+### Updates
+
+On launch topa checks GitHub for a newer release. If there is one, a
+*New version … · Update* button appears at the right of the status bar.
+Clicking it downloads the package for your platform, verifies its signature
+against the public key built into the app, replaces the installed copy and
+restarts. A file whose signature does not match is never installed.
+
+The check is a single request to `api.github.com`; it sends no identifiers
+beyond a generic user agent. To turn it off, add `check_updates=false` to
+`settings.txt` in the settings folder: `~/Library/Application Support/topa/`
+on macOS, `%APPDATA%\topa\` on Windows.
+
+On macOS the app has to be a regular `.app` in a folder you can write to
+(for example `/Applications` as an administrator). If it cannot replace
+itself, the status bar says why and you can update by hand from the releases
+page.
 
 ## Build from source
 
@@ -96,13 +115,15 @@ cargo run -p topa-remote --example fake_ftp 2121
 cargo run -p topa-remote --example fake_sftp 2222
 ```
 
-To build the macOS disk image yourself: `scripts/package-macos.sh`.
+To build the macOS disk image yourself: `scripts/package-macos.sh`. The Windows
+installer is built with `scripts/package-windows.ps1` (needs Inno Setup 6).
 
 ## Project layout
 
 | Crate | Role |
 |---|---|
 | `topa-core` | Layout tree, the `Vfs` trait, the copy/move/delete engine. Standard library only |
+| `topa-update` | Update check, download, signature verification and in-place replacement |
 | `topa-platform` | OS-specific code: local `Vfs`, settings, saved connections, keychain, trash, icons |
 | `topa-remote` | FTP and SFTP `Vfs` implementations and the fake servers |
 | `topa-app` | The `topa` binary (GPUI user interface) |

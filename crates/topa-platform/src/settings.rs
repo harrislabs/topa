@@ -41,11 +41,19 @@ pub struct Settings {
     pub preset: String,
     /// 패널 순서대로 저장한 탭.
     pub panes: Vec<PaneTabs>,
+    /// 실행할 때 새 버전이 있는지 확인할지.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { sidebar_collapsed: false, sidebar_width: 208.0, preset: "grid".into(), panes: Vec::new() }
+        Self {
+            sidebar_collapsed: false,
+            sidebar_width: 208.0,
+            preset: "grid".into(),
+            panes: Vec::new(),
+            check_updates: true,
+        }
     }
 }
 
@@ -68,6 +76,11 @@ impl Settings {
                         }
                     }
                 }
+                "check_updates" => {
+                    if let Ok(v) = value.parse() {
+                        s.check_updates = v;
+                    }
+                }
                 "preset" if !value.is_empty() => s.preset = value.to_string(),
                 // `pane=활성 번호<탭>경로<탭>경로…`. 줄 순서가 패널 순서다.
                 "pane" => {
@@ -84,8 +97,8 @@ impl Settings {
 
     pub fn render(&self) -> String {
         let mut out = format!(
-            "sidebar_collapsed={}\nsidebar_width={}\npreset={}\n",
-            self.sidebar_collapsed, self.sidebar_width, self.preset
+            "sidebar_collapsed={}\nsidebar_width={}\npreset={}\ncheck_updates={}\n",
+            self.sidebar_collapsed, self.sidebar_width, self.preset, self.check_updates
         );
         for pane in &self.panes {
             out.push_str(&format!("pane={}", pane.active));
@@ -138,6 +151,7 @@ mod tests {
                 PaneTabs { active: 1, paths: vec!["/a b".into(), "/c".into()] },
                 PaneTabs::default(),
             ],
+            check_updates: false,
         };
         assert_eq!(Settings::parse(&s.render()), s);
     }
@@ -154,7 +168,7 @@ mod tests {
     #[test]
     fn save_and_load_through_a_directory() {
         let dir = std::env::temp_dir().join(format!("topa-settings-{}", std::process::id()));
-        let s = Settings { sidebar_collapsed: true, sidebar_width: 250.0, preset: "rows2".into(), panes: Vec::new() };
+        let s = Settings { sidebar_collapsed: true, sidebar_width: 250.0, preset: "rows2".into(), ..Settings::default() };
         s.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), s);
         assert_eq!(Settings::load_from(&dir.join("nope")), Settings::default());

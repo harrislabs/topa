@@ -16,6 +16,7 @@ gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 topa-core.workspace = true
 topa-platform.workspace = true
 topa-remote.workspace = true
+topa-update.workspace = true
 
 [lints]
 workspace = true

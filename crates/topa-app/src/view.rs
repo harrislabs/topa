@@ -19,6 +19,7 @@ use topa_core::{
 };
 use topa_platform::{LocalVfs, PaneTabs, SavedConnection, Settings, saved, secrets};
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
+use topa_update::Update;
 
 use crate::preset::Preset;
 use crate::theme::Theme;
@@ -224,6 +225,15 @@ impl ConnectForm {
     }
 }
 
+/// 업데이트 안내의 상태. 상태 줄 오른쪽에 보여 준다.
+#[derive(Clone)]
+enum UpdateState {
+    /// 새 버전이 있고, 누르면 받아서 교체한다.
+    Available(Update),
+    /// 받아서 교체하는 중.
+    Working(Update),
+}
+
 pub struct TopaView {
     theme: Theme,
     preset: Preset,
@@ -268,6 +278,9 @@ pub struct TopaView {
     menu: Option<ContextMenu>,
     /// 상태 표시줄에 남기는 마지막 작업 결과.
     notice: Option<String>,
+    /// 실행할 때 새 버전을 확인할지(설정 파일에서 끈다).
+    check_updates: bool,
+    update: Option<UpdateState>,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
     icons: HashMap<String, Arc<Image>>,
     /// 파일 형식별 아이콘. `None` 은 가져오지 못했다는 뜻(대체 그림을 쓴다).
@@ -471,13 +484,70 @@ impl TopaView {
             overwrite_choice: None,
             menu: None,
             notice: None,
+            check_updates: saved.check_updates,
+            update: None,
             icons,
             type_icons: HashMap::new(),
             type_icons_loading: HashSet::new(),
         };
         view.apply_preset(preset, cx);
         view.restore_tabs(&saved.panes, cx);
+        if view.check_updates {
+            view.check_for_update(cx);
+        }
         view
+    }
+
+    // ---- 업데이트 ----
+
+    /// 백그라운드에서 새 버전이 있는지 본다. 실패해도 조용히 넘어간다.
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async { topa_update::check(env!("CARGO_PKG_VERSION")) })
+                .await;
+            this.update(cx, |this, cx| match found {
+                Ok(Some(update)) => {
+                    this.update = Some(UpdateState::Available(update));
+                    cx.notify();
+                }
+                Ok(None) => {}
+                Err(err) => eprintln!("{err}"),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 새 버전을 받아 서명을 확인하고 교체한 뒤 다시 켠다.
+    fn start_update(&mut self, cx: &mut Context<Self>) {
+        let Some(UpdateState::Available(update)) = self.update.clone() else { return };
+        self.update = Some(UpdateState::Working(update.clone()));
+        self.notice = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job = update.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let dir = std::env::temp_dir().join(format!("topa-update-{}", std::process::id()));
+                    let file = topa_update::download(&job, &dir, &mut |_, _| {})?;
+                    topa_update::install(&file)?;
+                    topa_update::relaunch()
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => cx.quit(),
+                Err(err) => {
+                    this.update = Some(UpdateState::Available(update));
+                    this.notice = Some(format!("업데이트하지 못했습니다: {err}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // ---- 상태 변경 ----
@@ -1179,6 +1249,7 @@ impl TopaView {
                     }
                 })
                 .collect(),
+            check_updates: self.check_updates,
         };
         if let Err(err) = settings.save() {
             eprintln!("설정을 저장하지 못했습니다: {err}");
@@ -2453,6 +2524,20 @@ impl Render for TopaView {
         } else {
             format!("패널 {}개 · 포커스 {} · {}", self.layout.pane_count(), focus + 1, count)
         };
+        let update_chip = self.update.as_ref().map(|state| match state {
+            UpdateState::Available(u) => div()
+                .id("update-chip")
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(t.accent_soft)
+                .text_color(t.accent)
+                .cursor_pointer()
+                .child(format!("새 버전 {} · 업데이트", u.version))
+                .on_click(cx.listener(|this, _, _, cx| this.start_update(cx)))
+                .into_any_element(),
+            UpdateState::Working(u) => div().child(format!("{} 내려받는 중…", u.version)).into_any_element(),
+        });
         let root = self.node(self.layout.root(), cx);
         let dialog = self.form.as_ref().map(|form| {
             div()
@@ -2799,13 +2884,15 @@ impl Render for TopaView {
                     .flex_none()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .px(px(12.0))
                     .bg(t.toolbar)
                     .border_t_1()
                     .border_color(t.line)
                     .text_size(px(12.0))
                     .text_color(t.text2)
-                    .child(status),
+                    .child(status)
+                    .children(update_chip),
             )
             .children(dialog)
             .children(confirm)
