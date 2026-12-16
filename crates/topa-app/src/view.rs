@@ -1169,6 +1169,8 @@ impl TopaView {
                     form.fields[form.active].edit.insert(&text.replace(['\r', '\n'], ""), None);
                 }
             }
+            // 비밀번호 저장 체크박스를 키보드로 켜고 끈다.
+            "s" if mods.platform || mods.control => form.remember_password = !form.remember_password,
             // 글자 입력은 OS 입력기를 거쳐 `EntityInputHandler` 로 들어온다(한글 조합 포함).
             _ => return,
         }
@@ -1939,7 +1941,10 @@ impl TopaView {
                     cx.notify();
                 }))
                 .child(div().text_color(if on { t.accent } else { t.text2 }).child(if on { "☑" } else { "☐" }))
-                .child("비밀번호를 이 컴퓨터의 보안 저장소에 저장"),
+                .child(format!(
+                    "비밀번호를 이 컴퓨터의 보안 저장소에 저장 ({}+S)",
+                    if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }
+                )),
         );
 
         if let Some(err) = &form.error {
