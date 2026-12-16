@@ -20,6 +20,53 @@ pub struct Tab {
     /// 패널 안에서 겹치지 않는 번호. 탭 순서가 바뀌어도 같은 탭을 알아보는 데 쓴다.
     pub id: u32,
     pub location: Location,
+    /// 뒤로 갈 곳(가장 가까운 곳이 끝). 새 위치로 옮기면 쌓이고, 앞으로 가기 목록은 비워진다.
+    back: Vec<Location>,
+    forward: Vec<Location>,
+}
+
+/// 방문 기록은 이만큼만 남긴다.
+const HISTORY_LIMIT: usize = 100;
+
+impl Tab {
+    fn new(id: u32, location: Location) -> Self {
+        Self { id, location, back: Vec::new(), forward: Vec::new() }
+    }
+
+    /// `location` 으로 이동하고 지금 위치를 뒤로 가기 목록에 쌓는다. 같은 위치면 아무것도 안 한다.
+    pub fn go(&mut self, location: Location) {
+        if self.location == location {
+            return;
+        }
+        let from = std::mem::replace(&mut self.location, location);
+        self.back.push(from);
+        if self.back.len() > HISTORY_LIMIT {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    /// 한 단계 뒤로. 옮겼으면 `true`.
+    pub fn go_back(&mut self) -> bool {
+        let Some(to) = self.back.pop() else { return false };
+        self.forward.push(std::mem::replace(&mut self.location, to));
+        true
+    }
+
+    /// 한 단계 앞으로. 옮겼으면 `true`.
+    pub fn go_forward(&mut self) -> bool {
+        let Some(to) = self.forward.pop() else { return false };
+        self.back.push(std::mem::replace(&mut self.location, to));
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,11 +79,11 @@ pub struct Pane {
 
 impl Pane {
     fn new(id: PaneId, location: Location) -> Self {
-        Self { id, tabs: vec![Tab { id: 0, location }], active: 0, next_tab: 1 }
+        Self { id, tabs: vec![Tab::new(0, location)], active: 0, next_tab: 1 }
     }
 
     fn make_tab(&mut self, location: Location) -> Tab {
-        let tab = Tab { id: self.next_tab, location };
+        let tab = Tab::new(self.next_tab, location);
         self.next_tab += 1;
         tab
     }
@@ -482,5 +529,40 @@ mod tests {
         l.set_focus(1);
         assert!(l.close(1));
         assert_eq!(l.focus(), 0);
+    }
+
+    #[test]
+    fn history_goes_back_and_forward_and_drops_forward_on_new_visit() {
+        let l = |p: &str| Location::local(p);
+        let mut tab = Tab::new(0, l("/a"));
+        assert!(!tab.can_go_back() && !tab.can_go_forward());
+        tab.go(l("/a")); // 같은 위치는 기록하지 않는다
+        assert!(!tab.can_go_back());
+        tab.go(l("/b"));
+        tab.go(l("/c"));
+        assert!(tab.go_back());
+        assert_eq!(tab.location, l("/b"));
+        assert!(tab.go_back());
+        assert_eq!(tab.location, l("/a"));
+        assert!(!tab.go_back());
+        assert!(tab.go_forward());
+        assert_eq!(tab.location, l("/b"));
+        tab.go(l("/d")); // 새로 가면 앞으로 가기는 사라진다
+        assert!(!tab.can_go_forward());
+        assert!(tab.go_back());
+        assert_eq!(tab.location, l("/b"));
+    }
+
+    #[test]
+    fn history_is_capped() {
+        let mut tab = Tab::new(0, Location::local("/0"));
+        for i in 1..=(HISTORY_LIMIT + 20) {
+            tab.go(Location::local(&format!("/{i}")));
+        }
+        let mut steps = 0;
+        while tab.go_back() {
+            steps += 1;
+        }
+        assert_eq!(steps, HISTORY_LIMIT);
     }
 }

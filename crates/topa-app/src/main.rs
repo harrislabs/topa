@@ -3,17 +3,22 @@
 // 릴리즈 빌드는 Windows 에서 콘솔 창을 띄우지 않는다.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod assets;
+mod listing;
 mod preset;
+#[cfg(feature = "snapshot")]
+mod snapshot;
 mod theme;
 mod view;
+mod widgets;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size};
 use gpui_platform::application;
 
 fn main() {
-    application().run(|cx: &mut App| {
+    application().with_assets(assets::Assets).run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.0), px(700.0)), cx);
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // 시스템 타이틀바를 숨기고 직접 그린다.
@@ -25,8 +30,11 @@ fn main() {
                 ..Default::default()
             },
             |_, cx| cx.new(|cx| view::TopaView::new(theme::Theme::from_env(), cx)),
-        )
-        .detach_and_log_err(cx);
+        );
+        #[cfg(feature = "snapshot")]
+        snapshot::schedule(window, cx);
+        #[cfg(not(feature = "snapshot"))]
+        window.detach_and_log_err(cx);
         cx.activate(true);
     });
 }

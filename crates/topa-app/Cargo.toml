@@ -17,6 +17,12 @@ topa-core.workspace = true
 topa-platform.workspace = true
 topa-remote.workspace = true
 topa-update.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[features]
+# 화면을 파일로 찍는 개발용 기능(TOPA_SNAPSHOT=경로.png). 화면이 잠겨 있어도 그릴 수 있다.
+snapshot = ["gpui_platform/test-support", "dep:image"]
 
 [lints]
 workspace = true

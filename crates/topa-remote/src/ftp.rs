@@ -159,6 +159,7 @@ impl Vfs for FtpVfs {
                 name: name.to_string(),
                 kind: if file.is_directory() { EntryKind::Dir } else { EntryKind::File },
                 size: file.size() as u64,
+                modified: Some(file.modified()),
             });
         }
         Ok(out)

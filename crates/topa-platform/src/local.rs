@@ -42,6 +42,7 @@ impl Vfs for LocalVfs {
                 name: item.file_name().to_string_lossy().into_owned(),
                 kind: if meta.is_dir() { EntryKind::Dir } else { EntryKind::File },
                 size: meta.len(),
+                modified: meta.modified().ok(),
             });
         }
         out.sort_by_key(|e| e.name.to_lowercase());

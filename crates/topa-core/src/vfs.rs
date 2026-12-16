@@ -101,6 +101,8 @@ pub struct Entry {
     pub name: String,
     pub kind: EntryKind,
     pub size: u64,
+    /// 마지막으로 고친 시각. 알 수 없으면 `None`.
+    pub modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

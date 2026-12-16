@@ -1,0 +1,53 @@
+//! 개발용: 창이 그린 화면을 PNG 로 저장하고 끝낸다. 화면이 잠겨 있어도 동작한다.
+//!
+//!   cargo run -p topa-app --features snapshot   (TOPA_SNAPSHOT=/경로/화면.png)
+//!
+//! `TOPA_SNAPSHOT_KEYS` 에 쉼표로 키 이름을 적으면 찍기 전에 그 키들을 차례로 누른다
+//! (`cmd-l` 처럼 `-` 로 수식키를 붙인다).
+
+use std::time::Duration;
+
+use gpui::{App, Keystroke, Task, WindowHandle, prelude::*};
+
+use crate::view::TopaView;
+
+mod anyhow_result {
+    pub use gpui::private::anyhow::Result;
+}
+
+pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx: &mut App) {
+    let Some(path) = std::env::var_os("TOPA_SNAPSHOT") else {
+        window.detach_and_log_err(cx);
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let Ok(handle) = window.await else { return };
+        cx.background_executor().timer(Duration::from_millis(std::env::var("TOPA_SNAPSHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500))).await;
+        let keys: Vec<String> = std::env::var("TOPA_SNAPSHOT_KEYS")
+            .map(|k| k.split(',').filter(|k| !k.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        for key in keys {
+            if let Ok(stroke) = Keystroke::parse_with_os(&key, gpui::OperatingSystem::Mac) {
+                cx.update_window(handle.into(), |_, window, cx| window.dispatch_keystroke(stroke, cx)).ok();
+            }
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+        }
+        cx.update_window(handle.into(), |_, window, cx| {
+            {
+                // 창이 가려져 있으면 첫 프레임 뒤로 다시 그려지지 않으니, 찍기 직전에 한 번 더 그린다.
+                window.draw(cx).clear(cx);
+                match window.render_to_image() {
+                Ok(img) => {
+                    if let Err(e) = img.save(&path) {
+                        eprintln!("화면 저장 실패: {e}");
+                    }
+                }
+                Err(e) => eprintln!("화면을 그리지 못함: {e}"),
+                }
+            }
+        })
+        .ok();
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}

@@ -265,6 +265,7 @@ async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>, ListErro
             name,
             kind: if is_dir { EntryKind::Dir } else { EntryKind::File },
             size,
+            modified: meta.modified().ok(),
         });
     }
     Ok(out)

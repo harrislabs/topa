@@ -21,8 +21,11 @@ use topa_platform::{LocalVfs, PaneTabs, SavedConnection, Settings, saved, secret
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 use topa_update::Update;
 
+use crate::assets::Icon;
+use crate::listing::{self, SortKey};
 use crate::preset::Preset;
 use crate::theme::Theme;
+use crate::widgets;
 
 const ERROR_COLOR: u32 = 0xd92d20;
 
@@ -234,6 +237,12 @@ enum UpdateState {
     Working(Update),
 }
 
+/// 경로 칸을 직접 고치는 중인 상태.
+struct PathEdit {
+    pane: PaneId,
+    ed: Edit,
+}
+
 pub struct TopaView {
     theme: Theme,
     preset: Preset,
@@ -278,6 +287,11 @@ pub struct TopaView {
     menu: Option<ContextMenu>,
     /// 상태 표시줄에 남기는 마지막 작업 결과.
     notice: Option<String>,
+    path_edit: Option<PathEdit>,
+    /// 패널별 정렬 기준과 방향(true 가 오름차순). 없으면 이름 오름차순.
+    sort: HashMap<PaneId, (SortKey, bool)>,
+    /// 패널 너비 추정치(화면 폭을 균등 분할). 좁으면 열을 숨기는 데 쓴다.
+    pane_widths: HashMap<PaneId, f32>,
     /// 실행할 때 새 버전을 확인할지(설정 파일에서 끈다).
     check_updates: bool,
     update: Option<UpdateState>,
@@ -484,6 +498,9 @@ impl TopaView {
             overwrite_choice: None,
             menu: None,
             notice: None,
+            path_edit: None,
+            sort: HashMap::new(),
+            pane_widths: HashMap::new(),
             check_updates: saved.check_updates,
             update: None,
             icons,
@@ -605,6 +622,7 @@ impl TopaView {
         if !(keep && matches!(self.data.get(&id), Some(PaneData::Ready(_)))) {
             self.data.insert(id, PaneData::Loading);
         }
+        let (sort_key, ascending) = self.sort.get(&id).copied().unwrap_or((SortKey::Name, true));
         cx.spawn(async move |this, cx| {
             let requested = loc.clone();
             // 목록 조회와 정렬은 백그라운드에서 끝내서, 항목이 많아도 화면 스레드는 막지 않는다.
@@ -613,7 +631,7 @@ impl TopaView {
                 .spawn(async move {
                     let mut list = vfs.list(&requested)?;
                     list.retain(|e| !e.name.starts_with('.'));
-                    list.sort_by_cached_key(|e| (e.kind != EntryKind::Dir, e.name.to_lowercase()));
+                    listing::sort_entries(&mut list, sort_key, ascending);
                     Ok::<_, topa_core::VfsError>(list)
                 })
                 .await;
@@ -752,11 +770,143 @@ impl TopaView {
     fn navigate(&mut self, id: PaneId, location: Location, cx: &mut Context<Self>) {
         if let Some(pane) = self.layout.pane_mut(id) {
             let active = pane.active;
-            pane.tabs[active].location = location;
+            pane.tabs[active].go(location);
         }
+        self.after_location_change(id, cx);
+    }
+
+    fn after_location_change(&mut self, id: PaneId, cx: &mut Context<Self>) {
         self.notice = None;
+        self.path_edit = None;
         self.load(id, cx);
         self.persist();
+        cx.notify();
+    }
+
+    fn go_back(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        let moved = self.layout.pane_mut(id).is_some_and(|p| {
+            let active = p.active;
+            p.tabs[active].go_back()
+        });
+        if moved {
+            self.after_location_change(id, cx);
+        }
+    }
+
+    fn go_forward(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        let moved = self.layout.pane_mut(id).is_some_and(|p| {
+            let active = p.active;
+            p.tabs[active].go_forward()
+        });
+        if moved {
+            self.after_location_change(id, cx);
+        }
+    }
+
+    /// 같은 위치를 다시 읽는다. 선택과 스크롤은 그대로 둔다.
+    fn refresh(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.load_with(id, true, cx);
+        cx.notify();
+    }
+
+    /// 열 머리를 눌렀을 때: 같은 열이면 방향을 뒤집고, 다른 열이면 오름차순으로 시작한다.
+    /// 다시 읽지 않고 가진 목록만 다시 정렬하며, 선택한 항목은 이름으로 따라간다.
+    fn set_sort(&mut self, id: PaneId, key: SortKey, cx: &mut Context<Self>) {
+        let ascending = match self.sort.get(&id) {
+            Some(&(k, asc)) if k == key => !asc,
+            _ => true,
+        };
+        self.sort.insert(id, (key, ascending));
+        if let Some(PaneData::Ready(list)) = self.data.get(&id) {
+            let chosen: Vec<String> = self
+                .selected
+                .get(&id)
+                .map(|s| s.items.iter().filter_map(|&i| list.get(i).map(|e| e.name.clone())).collect())
+                .unwrap_or_default();
+            let cursor_name = self.selected.get(&id).and_then(|s| list.get(s.cursor)).map(|e| e.name.clone());
+            let mut sorted = (**list).clone();
+            listing::sort_entries(&mut sorted, key, ascending);
+            let index_of = |name: &str| sorted.iter().position(|e| e.name == name);
+            if let Some(sel) = self.selected.get_mut(&id) {
+                sel.items = chosen.iter().filter_map(|n| index_of(n)).collect();
+                if let Some(c) = cursor_name.as_deref().and_then(index_of) {
+                    sel.cursor = c;
+                    sel.anchor = c;
+                }
+            }
+            self.data.insert(id, PaneData::Ready(Arc::new(sorted)));
+        }
+        cx.notify();
+    }
+
+    /// 경로 칸을 직접 고칠 수 있게 연다. 내용은 통째로 선택된 상태로 시작한다.
+    fn start_path_edit(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        let Some(loc) = self.pane_location(id) else { return };
+        let text = if loc.scheme() == "local" { loc.path().to_string() } else { loc.remote_path().to_string() };
+        self.layout.set_focus(id);
+        self.path_edit = Some(PathEdit { pane: id, ed: Edit::new(&text, true) });
+        cx.notify();
+    }
+
+    /// 입력한 경로로 이동한다. 로컬은 폴더가 있어야 하고, 원격은 같은 서버의 경로로 본다.
+    fn commit_path_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.path_edit.take() else { return };
+        let text = edit.ed.text.trim().to_string();
+        let Some(current) = self.pane_location(edit.pane) else { return };
+        if text.is_empty() {
+            cx.notify();
+            return;
+        }
+        let target = if current.scheme() == "local" {
+            let expanded = match text.strip_prefix('~') {
+                Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                    format!("{}{rest}", self.home.display())
+                }
+                _ => text.clone(),
+            };
+            if !Path::new(&expanded).is_dir() {
+                self.path_edit = Some(PathEdit { pane: edit.pane, ed: Edit::new(&text, false) });
+                self.notice = Some(format!("'{text}' 폴더를 찾을 수 없습니다"));
+                cx.notify();
+                return;
+            }
+            Location::local(&expanded)
+        } else {
+            let path = if text.starts_with('/') { text } else { format!("/{text}") };
+            Location::new(format!("{}://{}{}", current.scheme(), current.authority(), path))
+        };
+        self.navigate(edit.pane, target, cx);
+    }
+
+    fn on_path_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                cx.stop_propagation();
+                return self.commit_path_edit(cx);
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.path_edit = None;
+            }
+            "backspace" | "delete" | "left" | "right" | "home" | "end" => {
+                let Some(p) = self.path_edit.as_mut() else { return };
+                if !p.ed.edit_key(event.keystroke.key.as_str()) {
+                    return;
+                }
+                cx.stop_propagation();
+            }
+            "v" if mods.platform || mods.control => {
+                cx.stop_propagation();
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && let Some(p) = self.path_edit.as_mut()
+                {
+                    p.ed.insert(&text.replace(['\r', '\n'], ""), None);
+                }
+            }
+            _ => return,
+        }
         cx.notify();
     }
 
@@ -1001,6 +1151,9 @@ impl TopaView {
 
     /// 지금 글자를 받는 입력 칸. 이름 바꾸기 창이 있으면 그것, 아니면 접속 창의 선택된 칸.
     fn editor(&mut self) -> Option<&mut Edit> {
+        if let Some(p) = self.path_edit.as_mut() {
+            return Some(&mut p.ed);
+        }
         if let Some(r) = self.renaming.as_mut() {
             return Some(&mut r.ed);
         }
@@ -1289,6 +1442,10 @@ impl TopaView {
             self.on_rename_key(event, cx);
             return;
         }
+        if self.path_edit.is_some() {
+            self.on_path_key(event, cx);
+            return;
+        }
         if self.confirm_overwrite.is_some() {
             match event.keystroke.key.as_str() {
                 "enter" => self.answer_overwrite(true, cx),
@@ -1327,6 +1484,10 @@ impl TopaView {
                     self.close_tab(id, active, cx);
                 }
             }
+            "l" if command => self.start_path_edit(self.layout.focus(), cx),
+            "left" if mods.alt => self.go_back(self.layout.focus(), cx),
+            "right" if mods.alt => self.go_forward(self.layout.focus(), cx),
+            "r" if command => self.refresh(self.layout.focus(), cx),
             "pageup" if mods.control => self.cycle_tab(self.layout.focus(), -1, cx),
             "pagedown" if mods.control => self.cycle_tab(self.layout.focus(), 1, cx),
             key @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") if command => {
@@ -1476,46 +1637,58 @@ impl TopaView {
 
     /// 직접 그리는 타이틀바. macOS 는 신호등 버튼이 왼쪽에 남고,
     /// 그 밖의 OS 는 오른쪽에 최소화/최대화/닫기 버튼을 그린다.
-    fn titlebar(&self) -> impl IntoElement {
+    fn titlebar(&self, window: &Window) -> impl IntoElement {
         let t = self.theme;
         let left_pad = if cfg!(target_os = "macos") { 92.0 } else { 12.0 };
+        // 끌기 영역과 캡션 버튼은 반드시 형제여야 한다. Windows 는 그려진 순서대로 처음 맞는
+        // 영역을 쓰기 때문에, 끌기 영역이 버튼을 감싸면 버튼 클릭이 전부 끌기로 처리된다.
         let bar = div()
-            .window_control_area(WindowControlArea::Drag)
             .h(px(36.0))
             .flex_none()
             .flex()
             .items_center()
-            .pl(px(left_pad))
             .bg(t.toolbar)
             .border_b_1()
             .border_color(t.line)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("topa"))
-            .child(div().flex_1());
+            .child(
+                div()
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .pl(px(left_pad))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("topa")),
+            );
         #[cfg(not(target_os = "macos"))]
         let bar = {
-            let button = |id: &'static str, glyph: &'static str, area: WindowControlArea| {
+            let maximized = window.is_maximized();
+            let button = |id: &'static str, glyph: Icon, area: WindowControlArea| {
+                let close = area == WindowControlArea::Close;
                 div()
                     .id(id)
                     .window_control_area(area)
                     .w(px(46.0))
-                    .h(px(36.0))
+                    .h_full()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .justify_center()
-                    .text_color(t.text2)
-                    .hover(|d| {
-                        if area == WindowControlArea::Close {
-                            d.bg(rgb(0xe81123)).text_color(rgb(0xffffff))
-                        } else {
-                            d.bg(t.sel_inactive)
-                        }
-                    })
-                    .child(glyph)
+                    .text_color(t.text)
+                    .hover(|d| if close { d.bg(rgb(0xe81123)).text_color(rgb(0xffffff)) } else { d.bg(t.sel_inactive) })
+                    .active(|d| if close { d.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff)) } else { d.bg(t.press) })
+                    .child(widgets::icon(glyph, 10.0, t.text))
             };
-            bar.child(button("win-min", "—", WindowControlArea::Min))
-                .child(button("win-max", "▢", WindowControlArea::Max))
-                .child(button("win-close", "✕", WindowControlArea::Close))
+            bar.child(button("win-min", Icon::WinMin, WindowControlArea::Min))
+                .child(button(
+                    "win-max",
+                    if maximized { Icon::WinRestore } else { Icon::WinMax },
+                    WindowControlArea::Max,
+                ))
+                .child(button("win-close", Icon::WinClose, WindowControlArea::Close))
         };
+        #[cfg(target_os = "macos")]
+        let _ = window;
         bar
     }
 
@@ -1548,8 +1721,10 @@ impl TopaView {
             .items_center()
             .justify_center()
             .rounded(px(6.0))
+            .cursor_pointer()
             .when(on, |d| d.bg(t.accent_soft))
             .hover(|d| d.bg(t.sel_inactive))
+            .active(|d| d.bg(t.press))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.apply_preset(preset, cx);
                 this.persist();
@@ -1564,25 +1739,6 @@ impl TopaView {
         for p in Preset::ALL {
             icons = icons.child(self.layout_icon(p, cx));
         }
-        let can_up = self
-            .pane_location(self.layout.focus())
-            .is_some_and(|l| l.parent().is_some());
-        let up = div()
-            .id("go-up")
-            .w(px(28.0))
-            .h(px(28.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .text_color(if can_up { t.text } else { t.text2 })
-            .when(can_up, |d| {
-                d.hover(|d| d.bg(t.sel_inactive)).on_click(cx.listener(|this, _, _, cx| {
-                    let focus = this.layout.focus();
-                    this.go_up(focus, cx);
-                }))
-            })
-            .child("↑");
         div()
             .h(px(42.0))
             .flex_none()
@@ -1594,37 +1750,10 @@ impl TopaView {
             .border_b_1()
             .border_color(t.line)
             .child(
-                div()
-                    .id("toggle-sidebar")
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
+                widgets::tool_button("toggle-sidebar", t, true)
                     .when(!self.sidebar_collapsed, |d| d.bg(t.sel_inactive))
-                    .hover(|d| d.bg(t.sel_inactive))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-                    .child("▥"),
-            )
-            .child(up)
-            .child(
-                div()
-                    .flex()
-                    .p(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(t.sel_inactive)
-                    .text_color(t.text2)
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(t.bg)
-                            .text_color(t.text)
-                            .child("목록"),
-                    )
-                    .child(div().px(px(10.0)).py(px(3.0)).child("아이콘")),
+                    .child(widgets::icon(Icon::Sidebar, 16.0, t.text)),
             )
             .child(div().flex_1())
             .child(icons)
@@ -1635,24 +1764,40 @@ impl TopaView {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let rail = self.sidebar_collapsed;
-        let heading = |s: &str| {
+        let heading = |s: &str, glyph: Icon| {
             if rail {
-                // 접힌 상태에서는 제목 대신 가는 구분선만 둔다.
-                div().mt(px(8.0)).mb(px(6.0)).mx(px(8.0)).h(px(1.0)).bg(t.line)
+                // 접힌 상태에서는 제목 대신 아이콘 하나만 가운데에 둔다.
+                div()
+                    .mt(px(10.0))
+                    .mb(px(4.0))
+                    .flex()
+                    .justify_center()
+                    .child(widgets::icon(glyph, 14.0, t.text2))
             } else {
                 div()
                     .mt(px(12.0))
                     .mb(px(4.0))
                     .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text2)
+                    .child(widgets::icon(glyph, 12.0, t.text2))
                     .child(s.to_string())
             }
         };
         // 펼치면 "아이콘 + 이름", 접으면 글자가 든 아이콘만 보인다.
-        let item = |id: String, name: String, glyph: String, color: Rgba, icon: Option<Arc<Image>>| {
-            let base = div().id(id).flex().items_center().rounded(px(6.0)).hover(|d| d.bg(t.sel_inactive));
+        let item = |id: String, name: String, fallback: Icon, color: Rgba, icon: Option<Arc<Image>>| {
+            let base = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .hover(|d| d.bg(t.sel_inactive))
+                .active(|d| d.bg(t.press));
             if rail {
                 let base = base.justify_center().py(px(4.0)).tooltip({
                     let name = name.clone();
@@ -1661,26 +1806,20 @@ impl TopaView {
                 match icon {
                     Some(icon) => base.child(img(icon).w(px(30.0)).h(px(30.0))),
                     None => base.child(
-                        div()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.0))
-                            .bg(color)
-                            .text_color(rgb(0xffffff))
-                            .text_size(px(if glyph.chars().count() > 1 { 10.0 } else { 13.0 }))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(glyph),
+                        div().w(px(30.0)).h(px(30.0)).flex().items_center().justify_center().child(widgets::icon(
+                            fallback, 18.0, color,
+                        )),
                     ),
                 }
             } else {
                 let base = base.gap(px(8.0)).px(px(8.0)).py(px(4.0));
                 let base = match icon {
                     Some(icon) => base.child(img(icon).w(px(18.0)).h(px(18.0)).flex_none()),
-                    None => base
-                        .child(div().w(px(12.0)).h(px(12.0)).flex_none().rounded(px(3.0)).bg(color)),
+                    None => base.child(
+                        div().w(px(18.0)).h(px(18.0)).flex_none().flex().items_center().justify_center().child(
+                            widgets::icon(fallback, 15.0, color),
+                        ),
+                    ),
                 };
                 base
                     .child(div().flex_1().truncate().child(name))
@@ -1698,7 +1837,7 @@ impl TopaView {
             favorites = favorites.child(item(
                 format!("fav-{i}"),
                 name.clone(),
-                glyph_of(&name),
+                Icon::Folder,
                 t.accent,
                 self.icons.get(d.to_string_lossy().as_ref()).cloned(),
             ).on_click(
@@ -1712,7 +1851,7 @@ impl TopaView {
         let mut network = div().flex().flex_col();
         for (i, (authority, root)) in self.ftp.connections().into_iter().enumerate() {
             let label = format!("{} · FTP", authority.rsplit('@').next().unwrap_or(&authority));
-            network = network.child(item(format!("ftp-{i}"), label, "F".into(), rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).on_click(
+            network = network.child(item(format!("ftp-{i}"), label, Icon::Network, rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, root.clone(), cx);
@@ -1721,7 +1860,7 @@ impl TopaView {
         }
         for (i, (authority, root)) in self.sftp.connections().into_iter().enumerate() {
             let label = format!("{} · SFTP", authority.rsplit('@').next().unwrap_or(&authority));
-            network = network.child(item(format!("sftp-{i}"), label, "S".into(), rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).on_click(
+            network = network.child(item(format!("sftp-{i}"), label, Icon::Network, rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, root.clone(), cx);
@@ -1743,7 +1882,7 @@ impl TopaView {
             let label = format!("{}@{} · {}", c.user, c.host, c.proto.to_uppercase());
             let (open, remove) = (c.clone(), c.clone());
             network = network.child(
-                item(format!("saved-{i}"), label, "☆".into(), rgb(0x8a8f98), self.icons.get(NETWORK_ICON).cloned())
+                item(format!("saved-{i}"), label, Icon::Star, rgb(0x8a8f98), self.icons.get(NETWORK_ICON).cloned())
                     .on_click(cx.listener(move |this, _, window, cx| this.open_saved(&open, window, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -1759,7 +1898,7 @@ impl TopaView {
             );
         }
         network = network.child(
-            item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), "+".into(), rgb(0xe08a00), None)
+            item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), Icon::Plus, rgb(0xe08a00), None)
                 .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
         );
 
@@ -1774,9 +1913,9 @@ impl TopaView {
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.line)
-            .child(heading("즐겨찾기"))
+            .child(heading("즐겨찾기", Icon::Star))
             .child(favorites)
-            .child(heading("네트워크"))
+            .child(heading("네트워크", Icon::Network))
             .child(network)
             // 오른쪽 가장자리의 끌기 손잡이.
             .child(
@@ -1805,7 +1944,7 @@ impl TopaView {
             LayoutNode::Pane(p) => self.pane(p, cx).into_any_element(),
             LayoutNode::Split { axis, children } => {
                 let t = self.theme;
-                let mut d = div().flex().size_full().gap(px(2.0)).bg(t.gap);
+                let mut d = div().flex().size_full().gap(px(6.0)).bg(t.gap);
                 d = match axis {
                     Axis::Horizontal => d.flex_row(),
                     Axis::Vertical => d.flex_col(),
@@ -1816,7 +1955,6 @@ impl TopaView {
                             .flex_1()
                             .min_w(px(0.0))
                             .min_h(px(0.0))
-                            .overflow_hidden()
                             .child(self.node(&c.node, cx)),
                     );
                 }
@@ -1863,6 +2001,7 @@ impl TopaView {
         let t = self.theme;
         let focused = self.layout.focus() == id;
         let selected = self.selected.get(&id).cloned().unwrap_or_default();
+        let (show_modified, show_kind) = visible_columns(self.pane_widths.get(&id).copied().unwrap_or(600.0));
         range
             .map(|i| {
                 let e = &entries[i];
@@ -1949,15 +2088,38 @@ impl TopaView {
                             .bg(if is_dir { t.folder } else { t.file })
                             .into_any_element(),
                     })
-                    .child(div().flex_1().truncate().child(e.name.clone()))
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(e.name.clone()))
+                    .when(show_modified, |d| {
+                        d.child(
+                            div()
+                                .w(px(COL_MODIFIED))
+                                .flex_none()
+                                .px(px(8.0))
+                                .truncate()
+                                .text_color(meta_fg)
+                                .child(listing::format_modified(e.modified)),
+                        )
+                    })
+                    .when(show_kind, |d| {
+                        d.child(
+                            div()
+                                .w(px(COL_KIND))
+                                .flex_none()
+                                .px(px(8.0))
+                                .truncate()
+                                .text_color(meta_fg)
+                                .child(listing::type_label(e)),
+                        )
+                    })
                     .child(
                         div()
-                            .w(px(80.0))
+                            .w(px(COL_SIZE))
                             .flex_none()
+                            .px(px(8.0))
                             .flex()
                             .justify_end()
                             .text_color(meta_fg)
-                            .child(if is_dir { "—".to_string() } else { human_size(e.size) }),
+                            .child(if is_dir { "".to_string() } else { human_size(e.size) }),
                     )
                     .into_any_element()
             })
@@ -1969,48 +2131,12 @@ impl TopaView {
         let id = pane.id;
         let focused = self.layout.focus() == id;
         let target = !focused && self.layout.copy_target() == Some(id);
-        let loc = pane.active_tab().location.clone();
-        let is_remote = loc.scheme() != "local";
-        let path = if is_remote { loc.remote_path() } else { loc.path() };
-        let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+        let tab = pane.active_tab();
+        let loc = tab.location.clone();
+        let width = self.pane_widths.get(&id).copied().unwrap_or(600.0);
+        let (show_modified, show_kind) = visible_columns(width);
 
-        let mut crumb = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(5.0))
-            .text_size(px(12.0))
-            .text_color(t.text2)
-            .border_b_1()
-            .border_color(t.line)
-            .overflow_hidden();
-        if is_remote {
-            let host = loc.authority().rsplit('@').next().unwrap_or("").to_string();
-            crumb = crumb
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .rounded(px(8.0))
-                        .text_size(px(10.0))
-                        .bg(t.accent_soft)
-                        .text_color(t.accent)
-                        .child(loc.scheme().to_uppercase()),
-                )
-                .child(div().when(parts.is_empty(), |d| d.text_color(t.text)).child(host));
-            if !parts.is_empty() {
-                crumb = crumb.child("›");
-            }
-        }
-        let n = parts.len();
-        for (i, part) in parts.iter().enumerate().skip(n.saturating_sub(4)) {
-            if i + 1 == n {
-                crumb = crumb.child(div().text_color(t.text).child(part.to_string()));
-            } else {
-                crumb = crumb.child(part.to_string()).child("›");
-            }
-        }
-
+        // ---- 탭 줄 ----
         let many = pane.tabs.len() > 1;
         let accent_soft = t.accent_soft;
         let mut tabs = div()
@@ -2018,30 +2144,31 @@ impl TopaView {
             .flex_none()
             .items_end()
             .gap(px(2.0))
-            .h(px(28.0))
-            .px(px(6.0))
-            .pt(px(4.0))
+            .h(px(34.0))
+            .px(px(8.0))
+            .pt(px(6.0))
             .bg(t.toolbar)
-            .border_b_1()
-            .border_color(t.line)
             .overflow_hidden();
         for (i, tab) in pane.tabs.iter().enumerate() {
             let active = i == pane.active;
             let slot = id as usize * 64 + i;
+            let group: gpui::SharedString = format!("tab-{slot}").into();
             let mut item = div()
                 .id(("tab", slot))
+                .group(group.clone())
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .max_w(px(170.0))
-                .px(px(10.0))
-                .py(px(3.0))
-                .rounded_t(px(6.0))
-                .border_1()
-                .border_b_0()
-                .border_color(if active { t.line } else { t.toolbar })
+                .h(px(28.0))
+                .max_w(px(180.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
+                .rounded_t(px(8.0))
+                .cursor_pointer()
                 .when(active, |d| d.bg(t.bg).text_color(t.text))
-                .when(!active, |d| d.text_color(t.text2).hover(|d| d.bg(t.bg_alt)))
+                .when(!active, |d| {
+                    d.text_color(t.text2).hover(|d| d.bg(t.sel_inactive)).active(|d| d.bg(t.press))
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -2060,15 +2187,16 @@ impl TopaView {
                         this.move_tab(id, d.index, i, cx);
                     }
                 }))
-                .child(div().overflow_hidden().whitespace_nowrap().child(tab.location.display_name()));
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(tab.location.display_name()));
             if many {
+                // 닫기 버튼은 활성 탭이거나 마우스가 올라간 탭에서만 보인다.
                 item = item.child(
-                    div()
-                        .id(("tab-close", slot))
-                        .text_size(px(11.0))
-                        .text_color(t.text2)
-                        .hover(|d| d.text_color(t.text))
-                        .child("×")
+                    widgets::tool_button(("tab-close", slot), t, true)
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(5.0))
+                        .when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
+                        .child(widgets::icon(Icon::Close, 10.0, t.text2))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -2081,13 +2209,11 @@ impl TopaView {
             tabs = tabs.child(item);
         }
         tabs = tabs.child(
-            div()
-                .id(("tab-new", id as usize))
-                .px(px(8.0))
-                .py(px(3.0))
-                .text_color(t.text2)
-                .hover(|d| d.text_color(t.text))
-                .child("+")
+            widgets::tool_button(("tab-new", id as usize), t, true)
+                .w(px(24.0))
+                .h(px(24.0))
+                .mb(px(2.0))
+                .child(widgets::icon(Icon::Plus, 12.0, t.text2))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -2097,16 +2223,211 @@ impl TopaView {
                 ),
         );
 
-        let header = div()
+        // ---- 이동 줄: 뒤로·앞으로·위로·새로고침 + 경로 ----
+        let nav_button = |key: &'static str, glyph: Icon, enabled: bool| {
+            widgets::tool_button((key, id as usize), t, enabled)
+                .child(widgets::icon(glyph, 14.0, t.text))
+        };
+        let go_back = nav_button("nav-back", Icon::ArrowLeft, tab.can_go_back()).when(tab.can_go_back(), |d| {
+            d.on_click(cx.listener(move |this, _, _, cx| {
+                this.layout.set_focus(id);
+                this.go_back(id, cx);
+            }))
+        });
+        let go_forward =
+            nav_button("nav-forward", Icon::ArrowRight, tab.can_go_forward()).when(tab.can_go_forward(), |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    this.layout.set_focus(id);
+                    this.go_forward(id, cx);
+                }))
+            });
+        let can_up = loc.parent().is_some();
+        let go_up = nav_button("nav-up", Icon::ArrowUp, can_up).when(can_up, |d| {
+            d.on_click(cx.listener(move |this, _, _, cx| {
+                this.layout.set_focus(id);
+                this.go_up(id, cx);
+            }))
+        });
+        let reload = nav_button("nav-refresh", Icon::Refresh, true).on_click(cx.listener(move |this, _, _, cx| {
+            this.layout.set_focus(id);
+            this.refresh(id, cx);
+        }));
+
+        let editing = self.path_edit.as_ref().filter(|p| p.pane == id);
+        let mut path_box = div()
+            .id(("path-box", id as usize))
+            .flex_1()
+            .min_w(px(0.0))
+            .h(px(28.0))
+            .px(px(8.0))
             .flex()
-            .px(px(10.0))
-            .py(px(4.0))
-            .text_size(px(11.0))
-            .text_color(t.text2)
+            .items_center()
+            .rounded(px(6.0))
+            .bg(t.bg_alt)
+            .border_1()
+            .border_color(if editing.is_some() { t.accent } else { t.line })
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        if let Some(edit) = editing {
+            let (focus, entity) = (self.main_focus.clone(), cx.entity());
+            path_box = path_box
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .child(if edit.ed.fresh {
+                    div().bg(t.accent).text_color(rgb(0xffffff)).child(edit.ed.text.clone())
+                } else {
+                    let b = utf16_to_byte(&edit.ed.text, edit.ed.cursor);
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(edit.ed.text[..b].to_string())
+                        .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
+                        .child(edit.ed.text[b..].to_string())
+                });
+        } else {
+            // 위치의 조상들을 루트부터 늘어놓는다. 조각을 누르면 그 폴더로 이동한다.
+            let mut chain = vec![loc.clone()];
+            while let Some(parent) = chain.last().and_then(|l| l.parent()) {
+                chain.push(parent);
+            }
+            chain.reverse();
+            let hidden = chain.len().saturating_sub(4);
+            let mut crumbs = div().flex().flex_none().items_center().gap(px(2.0)).text_size(px(12.0));
+            if loc.scheme() != "local" {
+                crumbs = crumbs.child(
+                    div()
+                        .mr(px(4.0))
+                        .px(px(6.0))
+                        .rounded(px(8.0))
+                        .text_size(px(10.0))
+                        .bg(t.accent_soft)
+                        .text_color(t.accent)
+                        .child(loc.scheme().to_uppercase()),
+                );
+            }
+            if hidden > 0 {
+                // 앞쪽 조각은 접는다. 눌러서 경로를 직접 고치면 전체가 보인다.
+                crumbs = crumbs.child(
+                    div()
+                        .id(("crumb-more", id as usize))
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .text_color(t.text2)
+                        .hover(|d| d.bg(t.sel_inactive))
+                        .active(|d| d.bg(t.press))
+                        .child("…")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_path_edit(id, cx);
+                            cx.stop_propagation();
+                        })),
+                );
+            }
+            let last = chain.len() - 1;
+            for (i, place) in chain.into_iter().enumerate().skip(hidden) {
+                if i > hidden {
+                    crumbs = crumbs.child(widgets::icon(Icon::ChevronRight, 10.0, t.text2));
+                }
+                let name = place.display_name();
+                let go = place.clone();
+                crumbs = crumbs.child(
+                    div()
+                        .id(("crumb", id as usize * 64 + i))
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .text_color(if i == last { t.text } else { t.text2 })
+                        .hover(|d| d.bg(t.sel_inactive))
+                        .active(|d| d.bg(t.press))
+                        .child(name)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.layout.set_focus(id);
+                            this.navigate(id, go.clone(), cx);
+                            cx.stop_propagation();
+                        })),
+                );
+            }
+            path_box = path_box
+                .child(crumbs)
+                // 조각 오른쪽의 빈 곳을 누르면 경로를 직접 고친다.
+                .child(
+                    div()
+                        .id(("path-blank", id as usize))
+                        .flex_1()
+                        .h_full()
+                        .min_w(px(24.0))
+                        .cursor_text()
+                        .on_click(cx.listener(move |this, _, _, cx| this.start_path_edit(id, cx))),
+                );
+        }
+        let nav = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.0))
+            .h(px(40.0))
+            .px(px(8.0))
+            .bg(t.bg)
             .border_b_1()
             .border_color(t.line)
-            .child(div().flex_1().child("이름"))
-            .child(div().w(px(80.0)).flex_none().flex().justify_end().child("크기"));
+            .child(go_back)
+            .child(go_forward)
+            .child(go_up)
+            .child(reload)
+            .child(div().w(px(6.0)).flex_none())
+            .child(path_box);
+
+        // ---- 열 머리: 이름 | 수정한 날짜 | 유형 | 크기 ----
+        let (sort_key, ascending) = self.sort.get(&id).copied().unwrap_or((SortKey::Name, true));
+        let head_cell = |key: SortKey, label: &'static str, w: Option<f32>, right: bool, divider: bool| {
+            let sorted = sort_key == key;
+            let cell = div()
+                .id(("col-head", id as usize * 8 + key as usize))
+                .h(px(26.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .text_color(if sorted { t.text } else { t.text2 })
+                .hover(|d| d.bg(t.sel_inactive))
+                .active(|d| d.bg(t.press))
+                .when(divider, |d| d.border_l_1().border_color(t.line))
+                .when(right, |d| d.justify_end())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.layout.set_focus(id);
+                    this.set_sort(id, key, cx);
+                }))
+                .child(label)
+                .when(sorted, |d| {
+                    d.child(widgets::icon(if ascending { Icon::ChevronUp } else { Icon::ChevronDown }, 10.0, t.text2))
+                });
+            match w {
+                Some(w) => cell.w(px(w)).flex_none(),
+                None => cell.flex_1().min_w(px(0.0)).pl(px(26.0)),
+            }
+        };
+        let header = div()
+            .flex()
+            .flex_none()
+            .px(px(10.0))
+            .text_size(px(11.0))
+            .border_b_1()
+            .border_color(t.line)
+            .child(head_cell(SortKey::Name, "이름", None, false, false))
+            .when(show_modified, |d| d.child(head_cell(SortKey::Modified, "수정한 날짜", Some(COL_MODIFIED), false, true)))
+            .when(show_kind, |d| d.child(head_cell(SortKey::Kind, "유형", Some(COL_KIND), false, true)))
+            .child(head_cell(SortKey::Size, "크기", Some(COL_SIZE), true, true));
 
         let mut list = div().flex().flex_col().flex_1().overflow_hidden().child(header);
         let notice = |text: String, color: Rgba| {
@@ -2139,18 +2460,24 @@ impl TopaView {
             }
         }
 
+        // 패널은 배경에서 살짝 떠 있는 둥근 카드다. 포커스는 테두리 색으로만 알려서 크기가 흔들리지 않는다.
         div()
             .id(("pane", id as usize))
             .relative()
             .size_full()
             .flex()
             .flex_col()
+            .rounded(px(10.0))
+            .overflow_hidden()
+            .shadow_sm()
             .bg(t.bg)
-            .when(focused, |d| d.border_2().border_color(t.accent))
+            .border_1()
+            .border_color(if focused { t.accent } else { t.line })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.layout.set_focus(id);
+                    this.path_edit = None;
                     cx.notify();
                 }),
             )
@@ -2165,14 +2492,14 @@ impl TopaView {
                 }),
             )
             .child(tabs)
-            .child(crumb)
+            .child(nav)
             .child(list)
             .when(target, |d| {
                 d.child(
                     div()
                         .absolute()
-                        .right(px(8.0))
-                        .top(px(6.0))
+                        .right(px(10.0))
+                        .top(px(8.0))
                         .px(px(6.0))
                         .rounded(px(8.0))
                         .text_size(px(10.0))
@@ -2379,12 +2706,29 @@ impl Render for Tip {
     }
 }
 
-/// 접힌 사이드바 아이콘에 넣을 글자(이름의 앞 세 글자).
-fn glyph_of(name: &str) -> String {
-    let mut chars = name.chars().take(3);
-    let mut out: String = chars.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    out.extend(chars);
-    out
+/// 열 너비. 머리와 행이 같은 값을 쓴다.
+const COL_MODIFIED: f32 = 140.0;
+const COL_KIND: f32 = 100.0;
+const COL_SIZE: f32 = 84.0;
+
+/// 패널 너비에 따라 (수정한 날짜, 유형) 열을 보일지. 좁으면 유형, 더 좁으면 수정한 날짜도 숨긴다.
+/// 분할 트리를 따라 각 패널의 너비를 어림한다(자식은 같은 비율로 나뉜다).
+fn estimate_widths(node: &LayoutNode, width: f32, out: &mut HashMap<PaneId, f32>) {
+    match node {
+        LayoutNode::Pane(p) => {
+            out.insert(p.id, width);
+        }
+        LayoutNode::Split { axis, children } => {
+            let share = if *axis == Axis::Horizontal { width / children.len().max(1) as f32 } else { width };
+            for c in children {
+                estimate_widths(&c.node, share, out);
+            }
+        }
+    }
+}
+
+fn visible_columns(width: f32) -> (bool, bool) {
+    (width >= 380.0, width >= 520.0)
 }
 
 fn human_size(bytes: u64) -> String {
@@ -2419,6 +2763,9 @@ impl EntityInputHandler for TopaView {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if let Some(p) = self.path_edit.as_ref() {
+            return p.ed.marked.clone();
+        }
         if let Some(r) = self.renaming.as_ref() {
             return r.ed.marked.clone();
         }
@@ -2533,11 +2880,18 @@ impl Render for TopaView {
                 .bg(t.accent_soft)
                 .text_color(t.accent)
                 .cursor_pointer()
+                .hover(|d| d.bg(t.accent_soft).opacity(0.85))
+                .active(|d| d.opacity(0.7))
                 .child(format!("새 버전 {} · 업데이트", u.version))
                 .on_click(cx.listener(|this, _, _, cx| this.start_update(cx)))
                 .into_any_element(),
             UpdateState::Working(u) => div().child(format!("{} 내려받는 중…", u.version)).into_any_element(),
         });
+        // 패널 너비를 화면 폭에서 균등 분할로 어림해 둔다. 좁은 패널은 열을 줄이는 데 쓴다.
+        let side = if self.sidebar_collapsed { SIDEBAR_RAIL } else { self.sidebar_width };
+        let avail = (window.viewport_size().width.to_f64() as f32 - side - 12.0).max(200.0);
+        self.pane_widths.clear();
+        estimate_widths(self.layout.root(), avail, &mut self.pane_widths);
         let root = self.node(self.layout.root(), cx);
         let dialog = self.form.as_ref().map(|form| {
             div()
@@ -2868,7 +3222,7 @@ impl Render for TopaView {
             .bg(t.bg)
             .text_color(t.text)
             .text_size(px(13.0))
-            .child(self.titlebar())
+            .child(self.titlebar(window))
             .child(self.toolbar(cx))
             .child(
                 div()
@@ -2876,7 +3230,7 @@ impl Render for TopaView {
                     .min_h(px(0.0))
                     .flex()
                     .child(self.sidebar(cx))
-                    .child(div().flex_1().min_w(px(0.0)).child(root)),
+                    .child(div().flex_1().min_w(px(0.0)).p(px(6.0)).bg(t.gap).child(root)),
             )
             .child(
                 div()

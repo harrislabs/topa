@@ -15,6 +15,8 @@ pub struct Theme {
     pub accent: Rgba,
     pub accent_soft: Rgba,
     pub sel_inactive: Rgba,
+    /// 버튼을 누르고 있는 동안의 배경. hover(`sel_inactive`)보다 한 단계 진하다.
+    pub press: Rgba,
     pub folder: Rgba,
     pub file: Rgba,
 }
@@ -33,6 +35,7 @@ impl Theme {
             accent: rgb(0x0a64f0),
             accent_soft: rgb(0xdbe8fd),
             sel_inactive: rgb(0xe1e1e4),
+            press: rgb(0xcfcfd4),
             folder: rgb(0x5ba8f5),
             file: rgb(0xc7c7cc),
         }
@@ -51,6 +54,7 @@ impl Theme {
             accent: rgb(0x3d8bff),
             accent_soft: rgb(0x1f3c66),
             sel_inactive: rgb(0x3a3a3e),
+            press: rgb(0x4c4c52),
             folder: rgb(0x4d97e6),
             file: rgb(0x5a5a60),
         }
