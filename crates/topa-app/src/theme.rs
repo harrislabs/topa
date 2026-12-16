@@ -19,6 +19,10 @@ pub struct Theme {
     pub press: Rgba,
     pub folder: Rgba,
     pub file: Rgba,
+    /// 포커스가 없는 패널의 본문·줄무늬·탭 줄 색. 포커스 패널(`bg`)보다 한 단계 회색이다.
+    pub bg_dim: Rgba,
+    pub bg_alt_dim: Rgba,
+    pub toolbar_dim: Rgba,
 }
 
 impl Theme {
@@ -28,7 +32,7 @@ impl Theme {
             bg_alt: rgb(0xf7f7f8),
             toolbar: rgb(0xf4f4f5),
             sidebar: rgb(0xececee),
-            gap: rgb(0xececee),
+            gap: rgb(0xe2e2e6),
             text: rgb(0x1d1d1f),
             text2: rgb(0x6e6e73),
             line: rgb(0xe3e3e6),
@@ -38,6 +42,9 @@ impl Theme {
             press: rgb(0xcfcfd4),
             folder: rgb(0x5ba8f5),
             file: rgb(0xc7c7cc),
+            bg_dim: rgb(0xf3f3f5),
+            bg_alt_dim: rgb(0xeaeaed),
+            toolbar_dim: rgb(0xe9e9ec),
         }
     }
 
@@ -57,6 +64,18 @@ impl Theme {
             press: rgb(0x4c4c52),
             folder: rgb(0x4d97e6),
             file: rgb(0x5a5a60),
+            bg_dim: rgb(0x19191b),
+            bg_alt_dim: rgb(0x202023),
+            toolbar_dim: rgb(0x232326),
+        }
+    }
+
+    /// 패널 하나를 그릴 색. 포커스가 있으면 그대로, 없으면 본문을 회색 톤으로 눌러 어느 패널이 활성인지 한눈에 보이게 한다.
+    pub fn for_pane(self, focused: bool) -> Self {
+        if focused {
+            self
+        } else {
+            Self { bg: self.bg_dim, bg_alt: self.bg_alt_dim, toolbar: self.toolbar_dim, ..self }
         }
     }
 

@@ -331,6 +331,8 @@ pub struct TopaView {
     queue_failures: Vec<String>,
     /// 삭제 확인 창에 떠 있는 항목.
     confirm_delete: Option<PendingDelete>,
+    /// 창이 지금 활성인지. 비활성이면 포커스 패널도 파란 강조를 끄고 회색으로 보인다.
+    window_active: bool,
     /// 확인을 기다리는 저장된 연결 제거.
     confirm_saved: Option<SavedConnection>,
     /// 마우스가 마지막으로 있던 자리. 키보드로 메뉴를 열 때 그 자리에 연다.
@@ -906,6 +908,7 @@ impl TopaView {
             tab_cache: HashMap::new(),
             queue_failures: Vec::new(),
             confirm_delete: None,
+            window_active: true,
             confirm_saved: None,
             mouse: gpui::point(px(300.0), px(120.0)),
             renaming: None,
@@ -3650,6 +3653,8 @@ impl TopaView {
         };
 
         let accent_soft = t.accent_soft;
+        // 지금 보고 있는 폴더(포커스 패널)와 같은 항목은 강조해 어디에 있는지 알려 준다.
+        let here = self.pane_location(self.layout.focus());
         let mut favorites = div().flex().flex_col();
         for (i, d) in self.dirs.iter().enumerate() {
             let name = if *d == self.home {
@@ -3667,6 +3672,7 @@ impl TopaView {
                     t.accent,
                     self.icons.get(d.to_string_lossy().as_ref()).cloned(),
                 )
+                .when(here.as_ref() == Some(&loc), |d| d.bg(t.accent_soft).text_color(t.accent))
                 .on_click(cx.listener({
                     let loc = loc.clone();
                     move |this, ev: &ClickEvent, _, cx| {
@@ -3713,6 +3719,7 @@ impl TopaView {
             let middle = loc.clone();
             devices = devices.child(
                 item(format!("vol-{i}"), v.name.clone(), Icon::Folder, rgb(0x8a8f98), self.icons.get(v.path.to_string_lossy().as_ref()).cloned())
+                    .when(here.as_ref() == Some(&loc), |d| d.bg(t.accent_soft).text_color(t.accent))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         let focus = this.layout.focus();
                         this.open_location(focus, loc.clone(), ev.modifiers(), cx);
@@ -3738,7 +3745,7 @@ impl TopaView {
         let mut network = div().flex().flex_col();
         for (i, (authority, root)) in self.ftp.connections().into_iter().enumerate() {
             let label = format!("{} · FTP", authority.rsplit('@').next().unwrap_or(&authority));
-            network = network.child(item(format!("ftp-{i}"), label, Icon::Network, rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).on_click(
+            network = network.child(item(format!("ftp-{i}"), label, Icon::Network, rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).when(here.as_ref() == Some(&root), |d| d.bg(t.accent_soft).text_color(t.accent)).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, root.clone(), cx);
@@ -3747,7 +3754,7 @@ impl TopaView {
         }
         for (i, (authority, root)) in self.sftp.connections().into_iter().enumerate() {
             let label = format!("{} · SFTP", authority.rsplit('@').next().unwrap_or(&authority));
-            network = network.child(item(format!("sftp-{i}"), label, Icon::Network, rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).on_click(
+            network = network.child(item(format!("sftp-{i}"), label, Icon::Network, rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).when(here.as_ref() == Some(&root), |d| d.bg(t.accent_soft).text_color(t.accent)).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, root.clone(), cx);
@@ -3939,8 +3946,10 @@ impl TopaView {
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let t = self.theme;
         let focused = self.layout.focus() == id;
+        let t = self.theme.for_pane(focused);
+        // 창이 비활성이면 포커스 패널의 선택도 회색으로(파란 강조는 활성 창에서만).
+        let active = focused && self.window_active;
         let selected = self.selected.get(&id).cloned().unwrap_or_default();
         let col_w = self.col_widths;
         let inline_rename = self
@@ -3964,7 +3973,7 @@ impl TopaView {
                 let is_dir = e.kind == EntryKind::Dir;
                 let icon = self.type_icon(&type_key(e), cx);
                 let sel = selected.items.contains(&i);
-                let (row_bg, row_fg, meta_fg) = match (sel, focused) {
+                let (row_bg, row_fg, meta_fg) = match (sel, active) {
                     (true, true) => (Some(t.accent), rgb(0xffffff), rgba(0xffffffcc)),
                     (true, false) => (Some(t.sel_inactive), t.text, t.text2),
                     _ if i % 2 == 1 => (Some(t.bg_alt), t.text, t.text2),
@@ -4144,9 +4153,10 @@ impl TopaView {
     }
 
     fn pane(&self, pane: &Pane, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
         let id = pane.id;
         let focused = self.layout.focus() == id;
+        let t = self.theme.for_pane(focused);
+        let active_pane = focused && self.window_active;
         let target = !focused && self.layout.copy_target() == Some(id);
         let tab = pane.active_tab();
         let loc = tab.location.clone();
@@ -4164,7 +4174,8 @@ impl TopaView {
             .h(px(34.0))
             .px(px(8.0))
             .pt(px(6.0))
-            .bg(t.bg)
+            // 회색 띠 위에서 활성 탭만 본문과 같은 색으로 이어진다.
+            .bg(t.toolbar)
             .overflow_hidden()
             .id(("tab-bar", id as usize))
             .drag_over::<DraggedTab>(move |style, d, _, _| if d.pane != id { style.bg(accent_soft) } else { style })
@@ -4228,7 +4239,9 @@ impl TopaView {
                 .pr(px(if many { 4.0 } else { 10.0 }))
                 .rounded_t(px(8.0))
                 .cursor_pointer()
-                .when(active, |d| d.bg(t.sel_inactive).text_color(t.text))
+                .when(active, |d| {
+                    d.bg(t.bg).text_color(t.text).when(active_pane, |d| d.font_weight(FontWeight::SEMIBOLD).border_t_2().border_color(t.accent))
+                })
                 .when(!active, |d| {
                     d.text_color(t.text2).hover(|d| d.bg(t.bg_alt)).active(|d| d.bg(t.press))
                 })
@@ -4645,7 +4658,7 @@ impl TopaView {
             .shadow_sm()
             .bg(t.bg)
             .border_1()
-            .border_color(if focused { t.accent } else { t.line })
+            .border_color(if active_pane { t.accent } else { t.line })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -5191,6 +5204,8 @@ fn utf16_to_byte(text: &str, utf16: usize) -> usize {
 impl Render for TopaView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        // 화면 캡처용 빌드의 숨은 창은 늘 비활성으로 보고되므로, 그쪽에서는 활성으로 본다(`TOPA_SNAPSHOT_INACTIVE` 로 비활성 모습을 찍는다).
+        self.window_active = window.is_window_active() || (cfg!(feature = "snapshot") && std::env::var_os("TOPA_SNAPSHOT_INACTIVE").is_none());
         // 포커스가 어디에도 없으면(창을 처음 열었거나 접속 창을 닫은 뒤) 단축키를 받도록 되돌린다.
         if window.focused(cx).is_none() {
             self.main_focus.focus(window, cx);

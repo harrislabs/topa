@@ -39,9 +39,12 @@ fn main() {
             |window, cx| {
                 #[cfg(windows)]
                 set_window_icons(window);
-                #[cfg(not(windows))]
-                let _ = &window;
-                cx.new(|cx| view::TopaView::new(theme::Theme::from_env(), cx))
+                cx.new(|cx| {
+                    let view = view::TopaView::new(theme::Theme::from_env(), cx);
+                    // 창이 활성·비활성이 될 때 다시 그려 포커스 강조를 켜고 끈다.
+                    cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
+                    view
+                })
             },
         );
         #[cfg(feature = "snapshot")]
