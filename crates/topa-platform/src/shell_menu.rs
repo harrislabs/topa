@@ -324,14 +324,11 @@ pub fn shutdown() {
     }
 }
 
-fn take_host() -> Result<Arc<Host>, String> {
+/// 미리 띄워 둔 호스트(있고 살아 있으면)를 꺼낸다. 하나 쓰면 다음 것을 미리 준비한다.
+fn take_warm() -> Option<Arc<Host>> {
     let warm = WARM.lock().ok().and_then(|mut w| w.take()).filter(|h| h.alive());
-    // 하나 쓰면 다음 것을 미리 준비한다.
     prewarm();
-    match warm {
-        Some(h) => Ok(h),
-        None => Host::spawn(),
-    }
+    warm
 }
 
 /// 읽어 둔 셸 메뉴. 호스트 프로세스가 같은 메뉴 객체를 쥐고 기다리므로, 항목을 고르거나 버릴 때까지 산다.
@@ -355,7 +352,6 @@ impl ShellMenu {
     /// 호스트에 `paths` 의 메뉴를 묻는다(최상위 항목만, 하위 메뉴는 `expand` 로).
     /// `paths` 가 비면 `dir` 폴더의 빈 곳 메뉴. 블로킹이므로 백그라운드에서 부른다.
     pub fn open(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
-        let host = take_host()?;
         let mut request = String::new();
         if paths.is_empty() {
             request.push_str(&format!("DIR\t{}\n", clean_label(dir)));
@@ -364,6 +360,14 @@ impl ShellMenu {
             request.push_str(&format!("PATH\t{}\n", clean_label(&p.to_string_lossy())));
         }
         request.push_str("GO\n");
+        // 미리 띄운 호스트가 실패하면(응답 없음 제외) 새 호스트로 한 번 더 시도한다.
+        if let Some(warm) = take_warm() {
+            match warm.query(&request, "메뉴 열기(미리 띄운 호스트)") {
+                Ok(items) => return Ok(Self { items, host: warm }),
+                Err(e) => crate::append_log("shell.log", &format!("미리 띄운 호스트 실패, 새로 시도: {e}")),
+            }
+        }
+        let host = Host::spawn()?;
         let items = host.query(&request, "메뉴 열기")?;
         Ok(Self { items, host })
     }

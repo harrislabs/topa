@@ -38,11 +38,6 @@ pub fn run_shell_host() -> i32 {
         println!("ERR\t{msg}");
         eprintln!("{msg}");
     }));
-    // SAFETY: 이 스레드를 단일 스레드 아파트(STA)로 한 번 초기화한다. 셸 확장이 요구하는 모델이다.
-    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
-        println!("ERR\tCOM 을 초기화하지 못했습니다");
-        return 1;
-    }
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
 
@@ -65,6 +60,12 @@ pub fn run_shell_host() -> i32 {
     }
     if !got_go {
         return 0;
+    }
+    // COM 은 요청을 받은 뒤에 켠다. 미리 띄워 둔 호스트가 아파트 안에서 입력만 기다리지 않게 하려는 것이다.
+    // SAFETY: 이 스레드를 단일 스레드 아파트(STA)로 한 번 초기화한다. 셸 확장이 요구하는 모델이다.
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+        println!("ERR\tCOM 을 초기화하지 못했습니다");
+        return 1;
     }
 
     let t0 = Instant::now();
