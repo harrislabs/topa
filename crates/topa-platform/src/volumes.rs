@@ -22,7 +22,7 @@ pub fn list_in(dirs: &[PathBuf]) -> Vec<Volume> {
             out.push(Volume { name, path: entry.path() });
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|v| v.name.to_lowercase());
     out
 }
 
