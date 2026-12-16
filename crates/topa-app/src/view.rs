@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui::{
     AnyElement, ClickEvent, Image, ImageFormat, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, MouseMoveEvent, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
-    px, rgb, rgba, uniform_list,
+    px, rgb, rgba, uniform_list, ScrollStrategy, UniformListScrollHandle,
 };
 use topa_core::{
     Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, VfsRegistry,
@@ -134,6 +134,8 @@ pub struct TopaView {
     dirs: Vec<PathBuf>,
     data: HashMap<PaneId, PaneData>,
     selected: HashMap<PaneId, Selection>,
+    /// 패널별 목록 스크롤 핸들. 키보드로 선택을 옮길 때 보이는 곳으로 스크롤한다.
+    scrolls: HashMap<PaneId, UniformListScrollHandle>,
     registry: VfsRegistry,
     ftp: Arc<FtpVfs>,
     sftp: Arc<SftpVfs>,
@@ -186,6 +188,8 @@ impl TransferOp {
 #[derive(Default, Clone)]
 struct Selection {
     anchor: usize,
+    /// 키보드로 움직이는 쪽 끝. Shift+방향키는 `anchor` 와 `cursor` 사이를 선택한다.
+    cursor: usize,
     items: BTreeSet<usize>,
 }
 
@@ -259,6 +263,7 @@ impl TopaView {
             dirs,
             data: HashMap::new(),
             selected: HashMap::new(),
+            scrolls: HashMap::new(),
             registry,
             ftp,
             sftp,
@@ -305,6 +310,8 @@ impl TopaView {
     fn load(&mut self, id: PaneId, cx: &mut Context<Self>) {
         let Some(loc) = self.pane_location(id) else { return };
         self.selected.remove(&id);
+        let handle = self.scrolls.entry(id).or_default().clone();
+        handle.scroll_to_item_strict(0, ScrollStrategy::Top);
         let Some(vfs) = self.registry.get(&loc) else {
             self.data.insert(id, PaneData::Failed("지원하지 않는 위치입니다".into()));
             return;
@@ -359,12 +366,48 @@ impl TopaView {
         }
     }
 
+    /// 키보드로 선택을 옮긴다. `extend` 이면 Shift 처럼 기준 행부터 범위로 선택한다.
+    fn move_cursor(&mut self, to: impl FnOnce(Option<usize>, usize) -> usize, extend: bool, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let Some(PaneData::Ready(list)) = self.data.get(&pane) else { return };
+        if list.is_empty() {
+            return;
+        }
+        let last = list.len() - 1;
+        let sel = self.selected.entry(pane).or_default();
+        let had = !sel.items.is_empty();
+        let cursor = to(had.then_some(sel.cursor), last).min(last);
+        sel.cursor = cursor;
+        if extend && had {
+            let (lo, hi) = (sel.anchor.min(cursor), sel.anchor.max(cursor));
+            sel.items = (lo..=hi).collect();
+        } else {
+            sel.anchor = cursor;
+            sel.items = BTreeSet::from([cursor]);
+        }
+        if let Some(h) = self.scrolls.get(&pane) {
+            h.scroll_to_item(cursor, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    /// Enter: 커서가 가리키는 폴더로 들어간다.
+    fn open_cursor(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let entries = self.selected_entries(pane);
+        if let ([entry], Some(loc)) = (entries.as_slice(), self.pane_location(pane))
+            && entry.kind == EntryKind::Dir
+        {
+            self.navigate(pane, loc.join(&entry.name), cx);
+        }
+    }
+
     /// 패널의 모든 항목을 선택한다.
     fn select_all(&mut self, cx: &mut Context<Self>) {
         let pane = self.layout.focus();
         if let Some(PaneData::Ready(list)) = self.data.get(&pane) {
             let items: BTreeSet<usize> = (0..list.len()).collect();
-            self.selected.insert(pane, Selection { anchor: 0, items });
+            self.selected.insert(pane, Selection { anchor: 0, cursor: list.len().saturating_sub(1), items });
             cx.notify();
         }
     }
@@ -661,6 +704,17 @@ impl TopaView {
         match event.keystroke.key.as_str() {
             "b" if command => self.toggle_sidebar(cx),
             "a" if command => self.select_all(cx),
+            "up" => self.move_cursor(|c, last| c.map_or(last, |c| c.saturating_sub(1)), mods.shift, cx),
+            "down" => self.move_cursor(|c, _| c.map_or(0, |c| c + 1), mods.shift, cx),
+            "pageup" => self.move_cursor(|c, last| c.map_or(last, |c| c.saturating_sub(10)), mods.shift, cx),
+            "pagedown" => self.move_cursor(|c, _| c.map_or(0, |c| c + 10), mods.shift, cx),
+            "home" => self.move_cursor(|_, _| 0, mods.shift, cx),
+            "end" => self.move_cursor(|_, last| last, mods.shift, cx),
+            "enter" => self.open_cursor(cx),
+            "backspace" => {
+                let pane = self.layout.focus();
+                self.go_up(pane, cx);
+            }
             "f5" => self.start_transfer(TransferOp::Copy, None, cx),
             "f6" => self.start_transfer(TransferOp::Move, None, cx),
             "f2" => self.ask_rename(cx),
@@ -1191,6 +1245,7 @@ impl TopaView {
                         let m = ev.modifiers();
                         let command = if cfg!(target_os = "macos") { m.platform } else { m.control };
                         let sel = this.selected.entry(id).or_default();
+                        sel.cursor = i;
                         if m.shift {
                             let (lo, hi) = (sel.anchor.min(i), sel.anchor.max(i));
                             sel.items = (lo..=hi).collect();
@@ -1341,6 +1396,7 @@ impl TopaView {
                             this.rows(id, &entries, range, cx)
                         }),
                     )
+                    .when_some(self.scrolls.get(&id), |l, h| l.track_scroll(h))
                     .flex_1(),
                 );
             }
