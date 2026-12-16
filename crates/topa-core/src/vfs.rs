@@ -1,10 +1,12 @@
 //! 로컬·원격 저장소를 같은 방식으로 다루기 위한 추상화.
 //!
-//! 지금은 동기 목록 조회만 정의한다. 비동기 전환, 전송 큐, 쓰기 연산은
+//! 동기 방식으로 목록 조회, 읽기·쓰기 스트림, 폴더 만들기, 파일 삭제를 정의한다.
+//! 비동기 전환과 전송 큐는
 //! 원격(SFTP/FTP) 설계를 정한 뒤 확장한다.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -140,11 +142,38 @@ impl VfsRegistry {
     }
 }
 
+/// 파일에 쓰는 쪽. `finish` 로 끝을 알려야 원격 전송이 정상 종료된다.
+pub trait FileWriter: Write + Send {
+    fn finish(self: Box<Self>) -> Result<(), VfsError>;
+}
+
+fn unsupported<T>() -> Result<T, VfsError> {
+    Err(VfsError::new("이 위치에서는 지원하지 않는 작업입니다"))
+}
+
 pub trait Vfs: Send + Sync {
     /// 이 구현이 처리하는 scheme. 예: `local`, `sftp`.
     fn scheme(&self) -> &str;
 
     fn list(&self, location: &Location) -> Result<Vec<Entry>, VfsError>;
+
+    /// 파일 내용을 읽는 스트림.
+    fn open_read(&self, _location: &Location) -> Result<Box<dyn Read + Send>, VfsError> {
+        unsupported()
+    }
+
+    /// 새 파일을 만들어 쓰는 스트림. 이미 있으면 덮어쓴다(덮어쓸지는 호출하는 쪽이 정한다).
+    fn create_write(&self, _location: &Location) -> Result<Box<dyn FileWriter>, VfsError> {
+        unsupported()
+    }
+
+    fn make_dir(&self, _location: &Location) -> Result<(), VfsError> {
+        unsupported()
+    }
+
+    fn remove_file(&self, _location: &Location) -> Result<(), VfsError> {
+        unsupported()
+    }
 }
 
 #[cfg(test)]

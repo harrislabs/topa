@@ -4,6 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, ClickEvent, Image, ImageFormat, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
@@ -11,7 +14,8 @@ use gpui::{
     px, rgb, rgba, uniform_list,
 };
 use topa_core::{
-    Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, VfsRegistry,
+    Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, VfsRegistry,
+    copy_into,
 };
 use topa_platform::{LocalVfs, Settings};
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
@@ -144,6 +148,9 @@ pub struct TopaView {
     sidebar_width: f32,
     /// 사이드바 가장자리를 끌고 있는 중.
     resizing: bool,
+    transfer: Option<ActiveTransfer>,
+    /// 상태 표시줄에 남기는 마지막 작업 결과.
+    notice: Option<String>,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
     icons: HashMap<String, Arc<Image>>,
     /// 파일 형식별 아이콘. `None` 은 가져오지 못했다는 뜻(대체 그림을 쓴다).
@@ -153,6 +160,15 @@ pub struct TopaView {
 }
 
 const NETWORK_ICON: &str = "<network>";
+
+/// 진행 중인 복사.
+struct ActiveTransfer {
+    progress: Arc<Progress>,
+    /// 복사하는 항목 이름.
+    label: String,
+    /// 파일 하나를 복사할 때만 아는 전체 크기. 폴더는 훑어 보기 전에는 모른다.
+    total: Option<u64>,
+}
 
 const SIDEBAR_MIN: f32 = 160.0;
 const SIDEBAR_MAX: f32 = 420.0;
@@ -211,6 +227,8 @@ impl TopaView {
             sidebar_collapsed: saved.sidebar_collapsed,
             sidebar_width: saved.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resizing: false,
+            transfer: None,
+            notice: None,
             icons,
             type_icons: HashMap::new(),
             type_icons_loading: HashSet::new(),
@@ -282,8 +300,101 @@ impl TopaView {
             let active = pane.active;
             pane.tabs[active].location = location;
         }
+        self.notice = None;
         self.load(id, cx);
         cx.notify();
+    }
+
+    /// 포커스된 패널에서 선택한 항목을 "복사 대상" 패널의 폴더로 복사한다.
+    fn start_copy(&mut self, cx: &mut Context<Self>) {
+        if self.transfer.is_some() {
+            return;
+        }
+        let from = self.layout.focus();
+        let Some(to) = self.layout.copy_target() else {
+            self.notice = Some("복사할 대상 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요".into());
+            cx.notify();
+            return;
+        };
+        let entry = match (self.data.get(&from), self.selected.get(&from)) {
+            (Some(PaneData::Ready(list)), Some(&i)) => list.get(i).cloned(),
+            _ => None,
+        };
+        let (Some(entry), Some(src_dir), Some(dst_dir)) =
+            (entry, self.pane_location(from), self.pane_location(to))
+        else {
+            self.notice = Some("복사할 항목을 먼저 선택하세요".into());
+            cx.notify();
+            return;
+        };
+        if src_dir == dst_dir {
+            self.notice = Some("같은 폴더로는 복사할 수 없습니다".into());
+            cx.notify();
+            return;
+        }
+        let src = src_dir.join(&entry.name);
+        let progress = Arc::new(Progress::default());
+        self.notice = None;
+        self.transfer = Some(ActiveTransfer {
+            progress: progress.clone(),
+            label: entry.name.clone(),
+            total: (entry.kind == EntryKind::File).then_some(entry.size),
+        });
+
+        // 복사는 백그라운드 스레드에서 하고, 화면은 0.1초마다 진행 상황을 읽어 그린다.
+        let registry = self.registry.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let outcome = Arc::new(Mutex::new(None));
+        {
+            let (progress, done, outcome) = (progress.clone(), done.clone(), outcome.clone());
+            let kind = entry.kind;
+            let dst_dir = dst_dir.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let result = copy_into(&registry, &src, kind, &dst_dir, &progress);
+                    *outcome.lock().expect("결과 잠금") = Some(result);
+                    done.store(true, Ordering::Release);
+                })
+                .detach();
+        }
+        cx.spawn(async move |this, cx| {
+            while !done.load(Ordering::Acquire) {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+            let result = outcome.lock().expect("결과 잠금").take().expect("결과");
+            this.update(cx, |this, cx| {
+                let p = this.transfer.take().map(|t| (t.label, t.progress));
+                if let Some((label, p)) = p {
+                    let (files, skipped) =
+                        (p.files.load(Ordering::Relaxed), p.skipped.load(Ordering::Relaxed));
+                    this.notice = Some(match result {
+                        Ok(()) if skipped > 0 => format!(
+                            "복사 완료: {label} · {files}개 복사, 이미 있어서 {skipped}개 건너뜀"
+                        ),
+                        Ok(()) => format!("복사 완료: {label} · {files}개 파일"),
+                        Err(err) => format!("복사 실패: {label} · {err}"),
+                    });
+                }
+                // 복사한 곳의 목록을 새로 읽어 결과를 보여 준다.
+                if this.pane_location(to).as_ref() == Some(&dst_dir) {
+                    this.load(to, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = &self.transfer {
+            t.progress.request_cancel();
+            cx.notify();
+        }
     }
 
     fn go_up(&mut self, id: PaneId, cx: &mut Context<Self>) {
@@ -329,8 +440,14 @@ impl TopaView {
     fn on_main_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mods = &event.keystroke.modifiers;
         let command = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
-        if self.form.is_none() && command && event.keystroke.key == "b" {
-            self.toggle_sidebar(cx);
+        if self.form.is_some() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "b" if command => self.toggle_sidebar(cx),
+            "f5" => self.start_copy(cx),
+            "escape" => self.cancel_copy(cx),
+            _ => {}
         }
     }
 
@@ -554,6 +671,18 @@ impl TopaView {
                     .child("▥"),
             )
             .child(up)
+            .child(
+                div()
+                    .id("copy")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .hover(|d| d.bg(t.sel_inactive))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_copy(cx)))
+                    .child("복사 ▶ F5"),
+            )
             .child(
                 div()
                     .flex()
@@ -1156,7 +1285,22 @@ impl Render for TopaView {
             Some(PaneData::Failed(_)) => "오류".to_string(),
             _ => "불러오는 중".to_string(),
         };
-        let status = format!("패널 {}개 · 포커스 {} · {}", self.layout.pane_count(), focus + 1, count);
+        let status = if let Some(t) = &self.transfer {
+            let bytes = t.progress.bytes.load(Ordering::Relaxed);
+            let files = t.progress.files.load(Ordering::Relaxed);
+            let amount = match t.total {
+                Some(total) if total > 0 => {
+                    format!("{}% ({} / {})", (bytes * 100 / total).min(100), human_size(bytes), human_size(total))
+                }
+                _ => format!("{} · 파일 {files}개 끝", human_size(bytes)),
+            };
+            let cancelling = if t.progress.cancelled() { " · 취소하는 중…" } else { " · Esc 로 취소" };
+            format!("복사 중: {} · {amount}{cancelling}", t.label)
+        } else if let Some(notice) = &self.notice {
+            notice.clone()
+        } else {
+            format!("패널 {}개 · 포커스 {} · {}", self.layout.pane_count(), focus + 1, count)
+        };
         let root = self.node(self.layout.root(), cx);
         let dialog = self.form.as_ref().map(|form| {
             div()

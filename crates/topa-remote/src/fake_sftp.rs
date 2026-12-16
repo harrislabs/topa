@@ -2,17 +2,17 @@
 //!
 //! 계정은 `demo` / `demo`, 시작 폴더는 `/home/demo`. 메모리에 고정된 폴더 트리만 보여 준다.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
-    File, FileAttributes, FileMode, Handle, Name, SftpHandle, SftpString, Status, StatusCode,
-    Version,
+    Data, File, FileAttributes, FileMode, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
+    StatusCode, Version,
 };
 use tokio::sync::Mutex;
 
@@ -38,18 +38,40 @@ fn attrs(is_dir: bool, size: u64) -> FileAttributes {
     a
 }
 
-fn children(dir: &str) -> Vec<File> {
+/// 메모리 위의 파일 트리. 폴더는 `None`. 서버의 모든 연결이 공유한다.
+type Store = Arc<StdMutex<BTreeMap<String, Option<Vec<u8>>>>>;
+
+fn initial_store() -> Store {
+    let map = TREE
+        .iter()
+        .map(|(p, d, size)| (p.to_string(), (!*d).then(|| vec![b'x'; *size as usize])))
+        .collect();
+    Arc::new(StdMutex::new(map))
+}
+
+fn children(dir: &str, store: &BTreeMap<String, Option<Vec<u8>>>) -> Vec<File> {
     let prefix = if dir == "/" { "/".to_string() } else { format!("{dir}/") };
-    TREE.iter()
-        .filter_map(|(path, is_dir, size)| {
+    store
+        .iter()
+        .filter_map(|(path, data)| {
             let name = path.strip_prefix(&prefix)?;
-            (!name.is_empty() && !name.contains('/')).then(|| File::new(name, attrs(*is_dir, *size)))
+            (!name.is_empty() && !name.contains('/')).then(|| {
+                let size = data.as_ref().map_or(0, |d| d.len() as u64);
+                File::new(name, attrs(data.is_none(), size))
+            })
         })
         .collect()
 }
 
-fn exists_dir(path: &str) -> bool {
-    path == "/" || TREE.iter().any(|(p, d, _)| *d && *p == path)
+fn exists_dir(path: &str, store: &BTreeMap<String, Option<Vec<u8>>>) -> bool {
+    path == "/" || matches!(store.get(path), Some(None))
+}
+
+fn parent_of(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &path[..i],
+    }
 }
 
 fn ok(id: u32) -> Status {
@@ -62,18 +84,19 @@ fn ok(id: u32) -> Status {
 }
 
 #[derive(Clone)]
-struct Server;
+struct Server(Store);
 
 impl russh::server::Server for Server {
     type Handler = Ssh;
 
     fn new_client(&mut self, _: Option<SocketAddr>) -> Ssh {
-        Ssh { channels: Arc::default() }
+        Ssh { channels: Arc::default(), store: self.0.clone() }
     }
 }
 
 struct Ssh {
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    store: Store,
 }
 
 impl russh::server::Handler for Ssh {
@@ -108,7 +131,11 @@ impl russh::server::Handler for Ssh {
             let channel = self.channels.lock().await.remove(&channel_id);
             if let Some(channel) = channel {
                 session.channel_success(channel_id)?;
-                russh_sftp::server::run(channel.into_stream(), Files::default()).await;
+                russh_sftp::server::run(
+                    channel.into_stream(),
+                    Files { done: HashSet::new(), store: self.store.clone() },
+                )
+                .await;
                 return Ok(());
             }
         }
@@ -117,10 +144,10 @@ impl russh::server::Handler for Ssh {
     }
 }
 
-#[derive(Default)]
 struct Files {
     /// readdir 로 이미 내용을 보낸 핸들.
     done: HashSet<Vec<u8>>,
+    store: Store,
 }
 
 impl russh_sftp::server::Handler for Files {
@@ -142,7 +169,7 @@ impl russh_sftp::server::Handler for Files {
     async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, StatusCode> {
         let p = path.trim_end_matches('/').to_string();
         let p = if p.is_empty() { "/".to_string() } else { p };
-        if !exists_dir(&p) {
+        if !exists_dir(&p, &self.store.lock().expect("저장소 잠금")) {
             return Err(StatusCode::NoSuchFile);
         }
         self.done.remove(p.as_bytes());
@@ -155,7 +182,84 @@ impl russh_sftp::server::Handler for Files {
             return Err(StatusCode::Eof);
         }
         let dir = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        Ok(Name { id, files: children(&dir) })
+        Ok(Name { id, files: children(&dir, &self.store.lock().expect("저장소 잠금")) })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: SftpString,
+        flags: OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        let mut store = self.store.lock().expect("저장소 잠금");
+        if !exists_dir(parent_of(&filename), &store) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        match store.get(&filename) {
+            Some(Some(_)) => {}
+            Some(None) => return Err(StatusCode::Failure),
+            None if flags.contains(OpenFlags::CREATE) => {
+                store.insert(filename.clone(), Some(Vec::new()));
+            }
+            None => return Err(StatusCode::NoSuchFile),
+        }
+        if flags.contains(OpenFlags::TRUNCATE) {
+            store.insert(filename.clone(), Some(Vec::new()));
+        }
+        Ok(Handle { id, handle: format!("file:{filename}").into() })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        let path = String::from_utf8_lossy(handle.as_bytes()).trim_start_matches("file:").to_string();
+        let store = self.store.lock().expect("저장소 잠금");
+        let Some(Some(data)) = store.get(&path) else { return Err(StatusCode::NoSuchFile) };
+        let start = offset as usize;
+        if start >= data.len() {
+            return Err(StatusCode::Eof);
+        }
+        let end = (start + len as usize).min(data.len());
+        Ok(Data { id, data: data[start..end].to_vec() })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        let path = String::from_utf8_lossy(handle.as_bytes()).trim_start_matches("file:").to_string();
+        let mut store = self.store.lock().expect("저장소 잠금");
+        let Some(Some(file)) = store.get_mut(&path) else { return Err(StatusCode::NoSuchFile) };
+        let end = offset as usize + data.len();
+        if file.len() < end {
+            file.resize(end, 0);
+        }
+        file[offset as usize..end].copy_from_slice(&data);
+        Ok(ok(id))
+    }
+
+    async fn mkdir(&mut self, id: u32, path: SftpString, _: FileAttributes) -> Result<Status, StatusCode> {
+        let mut store = self.store.lock().expect("저장소 잠금");
+        if !exists_dir(parent_of(&path), &store) || store.contains_key(&path) {
+            return Err(StatusCode::Failure);
+        }
+        store.insert(path.clone(), None);
+        Ok(ok(id))
+    }
+
+    async fn remove(&mut self, id: u32, path: SftpString) -> Result<Status, StatusCode> {
+        match self.store.lock().expect("저장소 잠금").remove(&path) {
+            Some(Some(_)) => Ok(ok(id)),
+            _ => Err(StatusCode::NoSuchFile),
+        }
     }
 
     async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
@@ -171,7 +275,7 @@ pub async fn serve(listener: tokio::net::TcpListener) -> std::io::Result<()> {
         keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("키 생성")],
         ..Default::default()
     };
-    let mut server = Server;
+    let mut server = Server(initial_store());
     server.run_on_socket(Arc::new(config), &listener).await
 }
 

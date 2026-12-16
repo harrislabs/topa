@@ -15,3 +15,6 @@ rand = "0.10"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+topa-platform.workspace = true

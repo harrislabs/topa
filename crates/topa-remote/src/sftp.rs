@@ -10,17 +10,20 @@
 //! 거부한다. 파일에 저장하는 known_hosts 는 아직 없다.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use russh::client;
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
+use russh_sftp::client::fs::File as RemoteFile;
 use russh_sftp::protocol::FileType;
-use tokio::runtime::Runtime;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
-use topa_core::{Entry, EntryKind, Location, Vfs, VfsError};
+use topa_core::{Entry, EntryKind, FileWriter, Location, Vfs, VfsError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -289,5 +292,87 @@ impl Vfs for SftpVfs {
             .cloned()
             .ok_or_else(|| VfsError::new("연결되지 않은 서버입니다"))?;
         self.runtime.block_on(session.list(location.remote_path()))
+    }
+
+    fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, VfsError> {
+        let session = self.session_for(location)?;
+        let file = self.runtime.block_on(async {
+            let sftp = session.sftp().await?;
+            sftp.open(location.remote_path())
+                .await
+                .map_err(|e| VfsError::new(format!("다운로드 실패: {e}")))
+        })?;
+        Ok(Box::new(SftpFile { rt: self.runtime.handle().clone(), file }))
+    }
+
+    fn create_write(&self, location: &Location) -> Result<Box<dyn FileWriter>, VfsError> {
+        let session = self.session_for(location)?;
+        let file = self.runtime.block_on(async {
+            let sftp = session.sftp().await?;
+            sftp.create(location.remote_path())
+                .await
+                .map_err(|e| VfsError::new(format!("업로드 실패: {e}")))
+        })?;
+        Ok(Box::new(SftpFile { rt: self.runtime.handle().clone(), file }))
+    }
+
+    fn make_dir(&self, location: &Location) -> Result<(), VfsError> {
+        let session = self.session_for(location)?;
+        self.runtime.block_on(async {
+            let sftp = session.sftp().await?;
+            sftp.create_dir(location.remote_path())
+                .await
+                .map_err(|e| VfsError::new(format!("폴더를 만들지 못했습니다: {e}")))
+        })
+    }
+
+    fn remove_file(&self, location: &Location) -> Result<(), VfsError> {
+        let session = self.session_for(location)?;
+        self.runtime.block_on(async {
+            let sftp = session.sftp().await?;
+            sftp.remove_file(location.remote_path())
+                .await
+                .map_err(|e| VfsError::new(format!("삭제하지 못했습니다: {e}")))
+        })
+    }
+}
+
+/// 비동기 파일을 동기 `Read`/`Write` 로 보이게 하는 어댑터. 호출 스레드는 런타임 밖이어야 한다.
+struct SftpFile {
+    rt: Handle,
+    file: RemoteFile,
+}
+
+impl Read for SftpFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.rt.block_on(self.file.read(buf))
+    }
+}
+
+impl Write for SftpFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.rt.block_on(self.file.write(buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.rt.block_on(self.file.flush())
+    }
+}
+
+impl FileWriter for SftpFile {
+    fn finish(mut self: Box<Self>) -> Result<(), VfsError> {
+        let rt = self.rt.clone();
+        rt.block_on(self.file.shutdown())
+            .map_err(|e| VfsError::new(format!("업로드 실패: {e}")))
+    }
+}
+
+impl SftpVfs {
+    fn session_for(&self, location: &Location) -> Result<Arc<Session>, VfsError> {
+        self.sessions
+            .lock()
+            .expect("세션 목록 잠금")
+            .get(location.authority())
+            .cloned()
+            .ok_or_else(|| VfsError::new("연결되지 않은 서버입니다"))
     }
 }

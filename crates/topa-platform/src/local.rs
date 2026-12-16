@@ -1,10 +1,28 @@
 //! 로컬 파일 시스템용 `Vfs` 구현.
 
 use std::fs;
+use std::io::{Read, Write};
 
-use topa_core::{Entry, EntryKind, Location, Vfs, VfsError};
+use topa_core::{Entry, EntryKind, FileWriter, Location, Vfs, VfsError};
 
 pub struct LocalVfs;
+
+struct LocalWriter(fs::File);
+
+impl Write for LocalWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl FileWriter for LocalWriter {
+    fn finish(mut self: Box<Self>) -> Result<(), VfsError> {
+        self.0.flush().map_err(to_vfs_error)
+    }
+}
 
 fn to_vfs_error(err: std::io::Error) -> VfsError {
     VfsError::new(err.to_string())
@@ -29,6 +47,22 @@ impl Vfs for LocalVfs {
         out.sort_by_key(|e| e.name.to_lowercase());
         Ok(out)
     }
+
+    fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, VfsError> {
+        Ok(Box::new(fs::File::open(location.path()).map_err(to_vfs_error)?))
+    }
+
+    fn create_write(&self, location: &Location) -> Result<Box<dyn FileWriter>, VfsError> {
+        Ok(Box::new(LocalWriter(fs::File::create(location.path()).map_err(to_vfs_error)?)))
+    }
+
+    fn make_dir(&self, location: &Location) -> Result<(), VfsError> {
+        fs::create_dir(location.path()).map_err(to_vfs_error)
+    }
+
+    fn remove_file(&self, location: &Location) -> Result<(), VfsError> {
+        fs::remove_file(location.path()).map_err(to_vfs_error)
+    }
 }
 
 #[cfg(test)]
@@ -41,6 +75,23 @@ mod tests {
         let entries = LocalVfs.list(&Location::local(".")).unwrap();
         assert!(entries.iter().any(|e| e.name == "Cargo.toml" && e.kind == EntryKind::File));
         assert!(entries.iter().any(|e| e.name == "src" && e.kind == EntryKind::Dir));
+    }
+
+    #[test]
+    fn write_read_mkdir_remove_round_trip() {
+        let dir = std::env::temp_dir().join(format!("topa-local-{}", std::process::id()));
+        let base = Location::local(&dir.to_string_lossy());
+        LocalVfs.make_dir(&base).unwrap();
+        let file = base.join("a.txt");
+        let mut w = LocalVfs.create_write(&file).unwrap();
+        w.write_all("안녕".as_bytes()).unwrap();
+        w.finish().unwrap();
+        let mut text = String::new();
+        LocalVfs.open_read(&file).unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "안녕");
+        LocalVfs.remove_file(&file).unwrap();
+        assert!(LocalVfs.list(&base).unwrap().is_empty());
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

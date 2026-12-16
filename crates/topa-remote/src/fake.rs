@@ -1,10 +1,65 @@
-//! 개발·테스트용 가짜 FTP 서버. 목록 조회에 필요한 최소 명령만 구현한다.
+//! 개발·테스트용 가짜 FTP 서버. 목록·다운로드·업로드·폴더 만들기·삭제에 필요한 최소 명령만 구현한다.
 //!
-//! 계정은 `demo` / `demo` 하나뿐이고, 파일 트리는 코드에 고정되어 있다.
+//! 계정은 `demo` / `demo` 하나뿐이다. 파일 트리는 코드에 고정되어 있고, 업로드한 것은 메모리에만 남는다.
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::thread;
+
+/// 업로드로 생긴 파일과 폴더. 서버 하나의 모든 연결이 공유한다.
+#[derive(Default)]
+struct Store {
+    files: BTreeMap<String, Vec<u8>>,
+    dirs: BTreeSet<String>,
+}
+
+type Shared = Arc<Mutex<Store>>;
+
+fn parent_and_name(path: &str) -> (&str, &str) {
+    let idx = path.rfind('/').unwrap_or(0);
+    (if idx == 0 { "/" } else { &path[..idx] }, &path[idx + 1..])
+}
+
+/// 고정 트리에 업로드된 항목을 합친 목록. 폴더가 없으면 `None`.
+fn listing(path: &str, store: &Store) -> Option<Vec<(String, bool, u64)>> {
+    let fixed = tree(path);
+    if fixed.is_none() && !store.dirs.contains(path) {
+        return None;
+    }
+    let mut out: Vec<(String, bool, u64)> = fixed
+        .unwrap_or(&[])
+        .iter()
+        .map(|(n, d, s)| (n.to_string(), *d, *s))
+        .collect();
+    for d in &store.dirs {
+        let (parent, name) = parent_and_name(d);
+        if parent == path {
+            out.push((name.to_string(), true, 4096));
+        }
+    }
+    for (f, data) in &store.files {
+        let (parent, name) = parent_and_name(f);
+        if parent == path {
+            out.push((name.to_string(), false, data.len() as u64));
+        }
+    }
+    Some(out)
+}
+
+/// 다운로드 내용. 업로드된 파일은 그대로, 고정 트리의 파일은 경로를 담은 짧은 글이다.
+fn content(path: &str, store: &Store) -> Option<Vec<u8>> {
+    if let Some(data) = store.files.get(path) {
+        return Some(data.clone());
+    }
+    let (parent, name) = parent_and_name(path);
+    let items = tree(parent)?;
+    items
+        .iter()
+        .any(|(n, d, _)| *n == name && !*d)
+        .then(|| format!("fake content of {path}\n").into_bytes())
+}
 
 /// (이름, 디렉터리 여부, 크기)
 type Item = (&'static str, bool, u64);
@@ -48,7 +103,7 @@ fn reply(w: &mut TcpStream, line: &str) {
     let _ = write!(w, "{line}\r\n");
 }
 
-fn handle(stream: TcpStream) {
+fn handle(stream: TcpStream, store: Shared) {
     let Ok(mut w) = stream.try_clone() else { return };
     let mut r = BufReader::new(stream);
     let mut cwd = "/".to_string();
@@ -82,7 +137,7 @@ fn handle(stream: TcpStream) {
             "PWD" => reply(&mut w, &format!("257 \"{cwd}\" is current directory")),
             "CWD" => {
                 let target = resolve(&cwd, arg);
-                if tree(&target).is_some() {
+                if listing(&target, &store.lock().expect("저장소 잠금")).is_some() {
                     cwd = target;
                     reply(&mut w, "250 ok");
                 } else {
@@ -103,11 +158,12 @@ fn handle(stream: TcpStream) {
             "LIST" => {
                 let path_arg = arg.split_whitespace().find(|a| !a.starts_with('-')).unwrap_or("");
                 let target = resolve(&cwd, path_arg);
-                match (tree(&target), pasv.take()) {
+                let items = listing(&target, &store.lock().expect("저장소 잠금"));
+                match (items, pasv.take()) {
                     (Some(items), Some(listener)) => {
                         reply(&mut w, "150 here comes the listing");
                         if let Ok((mut data, _)) = listener.accept() {
-                            for (name, is_dir, size) in items {
+                            for (name, is_dir, size) in &items {
                                 let kind = if *is_dir { "drwxr-xr-x" } else { "-rw-r--r--" };
                                 let _ = write!(
                                     data,
@@ -121,6 +177,58 @@ fn handle(stream: TcpStream) {
                     (_, None) => reply(&mut w, "425 use PASV first"),
                 }
             }
+            "RETR" => {
+                let target = resolve(&cwd, arg);
+                let body = content(&target, &store.lock().expect("저장소 잠금"));
+                match (body, pasv.take()) {
+                    (Some(body), Some(listener)) => {
+                        reply(&mut w, "150 opening data connection");
+                        if let Ok((mut data, _)) = listener.accept() {
+                            let _ = data.write_all(&body);
+                        }
+                        reply(&mut w, "226 transfer complete");
+                    }
+                    (None, _) => reply(&mut w, "550 no such file"),
+                    (_, None) => reply(&mut w, "425 use PASV first"),
+                }
+            }
+            "STOR" => {
+                let target = resolve(&cwd, arg);
+                let (parent, _) = parent_and_name(&target);
+                let parent_ok = listing(parent, &store.lock().expect("저장소 잠금")).is_some();
+                match (parent_ok, pasv.take()) {
+                    (true, Some(listener)) => {
+                        reply(&mut w, "150 ok to send data");
+                        let mut body = Vec::new();
+                        if let Ok((mut data, _)) = listener.accept() {
+                            let _ = data.read_to_end(&mut body);
+                        }
+                        store.lock().expect("저장소 잠금").files.insert(target, body);
+                        reply(&mut w, "226 transfer complete");
+                    }
+                    (false, _) => reply(&mut w, "550 no such directory"),
+                    (_, None) => reply(&mut w, "425 use PASV first"),
+                }
+            }
+            "MKD" => {
+                let target = resolve(&cwd, arg);
+                let (parent, _) = parent_and_name(&target);
+                let mut st = store.lock().expect("저장소 잠금");
+                if listing(parent, &st).is_some() && listing(&target, &st).is_none() {
+                    st.dirs.insert(target.clone());
+                    reply(&mut w, &format!("257 \"{target}\" created"));
+                } else {
+                    reply(&mut w, "550 cannot create directory");
+                }
+            }
+            "DELE" => {
+                let target = resolve(&cwd, arg);
+                if store.lock().expect("저장소 잠금").files.remove(&target).is_some() {
+                    reply(&mut w, "250 deleted");
+                } else {
+                    reply(&mut w, "550 no such file");
+                }
+            }
             "QUIT" => {
                 reply(&mut w, "221 bye");
                 return;
@@ -132,8 +240,10 @@ fn handle(stream: TcpStream) {
 
 /// 주어진 리스너에서 연결을 받아 처리한다. 반환하지 않는다.
 pub fn serve(listener: TcpListener) {
+    let store = Shared::default();
     for conn in listener.incoming().flatten() {
-        thread::spawn(move || handle(conn));
+        let store = store.clone();
+        thread::spawn(move || handle(conn, store));
     }
 }
 
