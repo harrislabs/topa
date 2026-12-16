@@ -115,6 +115,7 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "불러오는 중…" => "Loading…",
         "비어 있음" => "Empty",
         "일치하는 항목 없음" => "No matches",
+        "폴더를 자기 자신 안으로는 옮길 수 없습니다" => "A folder cannot be moved into itself",
         "새 탭에서 열기" => "Open in New Tab",
         "반대편 패널에서 열기" => "Open in Other Pane",
         "탭 복제" => "Duplicate Tab",

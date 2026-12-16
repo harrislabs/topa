@@ -66,6 +66,11 @@ one window.
 | `Ctrl/Cmd+U` | Swap the folders of this pane and the other pane |
 | `Ctrl/Cmd+Alt+←/→` or `1…9` | Focus the previous / next pane, or pane by number |
 
+Drag items from a list onto another pane, a folder row, a tab or a sidebar
+favorite to copy them there; hold `Shift` or `Alt` when dropping to move
+instead. Drag a tab onto another pane's tab bar to move it there, or drop a
+folder on a tab bar to open it in a new tab.
+
 Clicking a sidebar favorite or a path segment with `Ctrl/Cmd` (or the middle
 button) opens it in a new tab; with `Alt` it opens in the other pane. Right-click
 a tab for duplicate, send to the other pane, and close-others/close-right.

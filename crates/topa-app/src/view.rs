@@ -557,6 +557,12 @@ struct DraggedFavorite {
     label: String,
 }
 
+/// 목록에서 끌고 있는 항목. 끌기를 시작한 행(`index`)이 선택에 들어 있으면 선택 전체, 아니면 그 행 하나를 뜻한다.
+struct DraggedItems {
+    pane: PaneId,
+    index: usize,
+}
+
 /// 탭 막대에서 끌고 있는 탭.
 struct DraggedTab {
     pane: PaneId,
@@ -1185,22 +1191,15 @@ impl TopaView {
         self.tab_changed(id, cx);
     }
 
-    /// 탭을 반대편 패널로 보낸다(위치만 옮기고 방문 기록은 새로 시작한다).
+    /// 탭을 반대편 패널로 보낸다.
     fn tab_send(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
-        let (Some(loc), Some(other)) = (self.tab_location(id, index), self.other_pane(id)) else {
-            self.notice = Some(tr("반대편 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요").into());
-            cx.notify();
-            return;
-        };
-        if self.layout.pane(id).is_none_or(|p| p.tabs.len() < 2) {
-            self.notice = Some(tr("마지막 탭은 보낼 수 없습니다").into());
-            cx.notify();
-            return;
+        match self.other_pane(id) {
+            Some(other) => self.move_tab_across(id, index, other, cx),
+            None => {
+                self.notice = Some(tr("반대편 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요").into());
+                cx.notify();
+            }
         }
-        self.open_tab_at(other, loc, cx);
-        self.close_tab(id, index, cx);
-        // 닫은 탭이 아니라 옮긴 탭이므로 "닫은 탭 복원" 목록에서는 뺀다.
-        self.closed_tabs.pop();
     }
 
     fn tab_close_others(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
@@ -2053,6 +2052,20 @@ impl TopaView {
     /// 요청을 검사한다: 같은 폴더면 거절하고, 대상에 같은 이름이 있으면 덮어쓸지 묻고, 아니면 바로 시작한다.
     fn request_transfer(&mut self, r: TransferRequest, cx: &mut Context<Self>) {
         let verb = r.op.verb();
+        // 폴더를 자기 자신이나 그 안쪽으로 복사·이동하면 끝없이 이어지므로 막는다.
+        if let Some(dst) = r.dst_dir.as_ref() {
+            let dst = dst.as_str().trim_end_matches('/');
+            let inside = r.entries.iter().filter(|e| e.kind == EntryKind::Dir).any(|e| {
+                let src = r.src_dir.join(&e.name);
+                let src = src.as_str().trim_end_matches('/');
+                dst == src || dst.starts_with(&format!("{src}/"))
+            });
+            if inside {
+                self.notice = Some(tr("폴더를 자기 자신 안으로는 옮길 수 없습니다").into());
+                cx.notify();
+                return;
+            }
+        }
         if r.dst_dir.as_ref() == Some(&r.src_dir) {
             self.notice = Some(crate::trf!("같은 폴더로는 {verb}할 수 없습니다", verb = verb));
             cx.notify();
@@ -2088,6 +2101,49 @@ impl TopaView {
         } else {
             self.run_job(job, cx);
         }
+    }
+
+    /// 끌기가 시작된 행에 해당하는 항목들(행이 선택에 들어 있으면 선택 전체).
+    fn dragged_entries(&self, d: &DraggedItems) -> Vec<Entry> {
+        let Some(PaneData::Ready(list)) = self.data.get(&d.pane) else { return Vec::new() };
+        match self.selected.get(&d.pane) {
+            Some(sel) if sel.items.contains(&d.index) => sel.items.iter().filter_map(|&i| list.get(i).cloned()).collect(),
+            _ => list.get(d.index).cloned().into_iter().collect(),
+        }
+    }
+
+    /// 끌어다 놓은 항목을 `dst_dir` 로 복사한다(Shift·Alt 를 누르고 놓으면 이동).
+    /// 그 폴더를 지금 보여 주는 패널이 있으면 겹치는 이름을 미리 확인하고 끝난 뒤 목록도 새로 읽는다.
+    fn drop_items(&mut self, d: &DraggedItems, dst_dir: Location, m: gpui::Modifiers, cx: &mut Context<Self>) {
+        let Some(src_dir) = self.pane_location(d.pane) else { return };
+        let entries = self.dragged_entries(d);
+        if entries.is_empty() || dst_dir == src_dir {
+            return;
+        }
+        let op = if m.shift || m.alt { TransferOp::Move } else { TransferOp::Copy };
+        let dst_pane = self.layout.pane_ids().into_iter().find(|&p| self.pane_location(p).as_ref() == Some(&dst_dir));
+        self.layout.set_focus(d.pane);
+        self.request_transfer(
+            TransferRequest { op, from: d.pane, to: dst_pane, src_dir, dst_dir: Some(dst_dir), entries, permanent: false },
+            cx,
+        );
+    }
+
+    /// 탭을 다른 패널로 옮긴다(위치만 옮기고 방문 기록은 새로 시작한다). 마지막 탭은 옮기지 않는다.
+    fn move_tab_across(&mut self, from: PaneId, index: usize, to: PaneId, cx: &mut Context<Self>) {
+        let Some(loc) = self.tab_location(from, index) else { return };
+        if from == to {
+            return;
+        }
+        if self.layout.pane(from).is_none_or(|p| p.tabs.len() < 2) {
+            self.notice = Some(tr("마지막 탭은 보낼 수 없습니다").into());
+            cx.notify();
+            return;
+        }
+        self.open_tab_at(to, loc, cx);
+        self.close_tab(from, index, cx);
+        // 닫은 탭이 아니라 옮긴 탭이므로 "닫은 탭 복원" 목록에서는 뺀다.
+        self.closed_tabs.pop();
     }
 
     /// Cmd/Ctrl+C·X: 선택한 항목을 담아 둔다. 붙여넣기(Cmd/Ctrl+V)가 포커스 패널의 폴더로 보낸다.
@@ -2798,6 +2854,7 @@ impl TopaView {
                 d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string())
             };
             let loc = Location::local(&d.to_string_lossy());
+            let drop_loc = loc.clone();
             favorites = favorites.child(
                 item(
                     format!("fav-{i}"),
@@ -2825,6 +2882,10 @@ impl TopaView {
                 })
                 .drag_over::<DraggedFavorite>(move |style, _, _, _| style.bg(accent_soft))
                 .on_drop(cx.listener(move |this, d: &DraggedFavorite, _, cx| this.move_favorite_to(d.index, i, cx)))
+                .drag_over::<DraggedItems>(move |style, _, _, _| style.bg(accent_soft))
+                .on_drop(cx.listener(move |this, d: &DraggedItems, window, cx| {
+                    this.drop_items(d, drop_loc.clone(), window.modifiers(), cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -3009,9 +3070,26 @@ impl TopaView {
                     _ if i % 2 == 1 => (Some(t.bg_alt), t.text, t.text2),
                     _ => (None, t.text, t.text2),
                 };
+                let drag_label = if sel && selected.items.len() > 1 {
+                    crate::trf!("{n}개 항목", n = selected.items.len())
+                } else {
+                    e.name.clone()
+                };
+                let folder_name = e.name.clone();
                 div()
                     .id(("row", i))
                     .w_full()
+                    .on_drag(DraggedItems { pane: id, index: i }, move |_, _, _, cx| cx.new(|_| TabGhost(drag_label.clone())))
+                    .when(is_dir, |d| {
+                        d.drag_over::<DraggedItems>(move |style, _, _, _| style.bg(t.accent_soft)).on_drop(cx.listener(
+                            move |this, d: &DraggedItems, window, cx| {
+                                if let Some(dir) = this.pane_location(id) {
+                                    this.drop_items(d, dir.join(&folder_name), window.modifiers(), cx);
+                                }
+                                cx.stop_propagation();
+                            },
+                        ))
+                    })
                     .when(!sel, |d| d.hover(|d| d.bg(Rgba { a: 0.6, ..t.sel_inactive })))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.row_down = true))
                     .flex()
@@ -3149,6 +3227,22 @@ impl TopaView {
             .bg(t.bg)
             .overflow_hidden()
             .id(("tab-bar", id as usize))
+            .drag_over::<DraggedTab>(move |style, d, _, _| if d.pane != id { style.bg(accent_soft) } else { style })
+            .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| {
+                if d.pane != id {
+                    this.move_tab_across(d.pane, d.index, id, cx);
+                }
+            }))
+            .drag_over::<DraggedItems>(move |style, _, _, _| style.bg(accent_soft))
+            .on_drop(cx.listener(move |this, d: &DraggedItems, _, cx| {
+                // 폴더 하나를 탭 막대의 빈 곳에 놓으면 새 탭으로 연다.
+                let entries = this.dragged_entries(d);
+                if let ([e], Some(dir)) = (entries.as_slice(), this.pane_location(d.pane))
+                    && e.kind == EntryKind::Dir
+                {
+                    this.open_tab_at(id, dir.join(&e.name), cx);
+                }
+            }))
             // 탭이 없는 빈 줄을 더블클릭하면 새 탭.
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
@@ -3222,6 +3316,17 @@ impl TopaView {
                 .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| {
                     if d.pane == id {
                         this.move_tab(id, d.index, i, cx);
+                    } else {
+                        this.move_tab_across(d.pane, d.index, id, cx);
+                    }
+                    cx.stop_propagation();
+                }))
+                .drag_over::<DraggedItems>(move |style, _, _, _| style.bg(accent_soft))
+                .on_drop(cx.listener({
+                    let dst = tab.location.clone();
+                    move |this, d: &DraggedItems, window, cx| {
+                        this.drop_items(d, dst.clone(), window.modifiers(), cx);
+                        cx.stop_propagation();
                     }
                 }))
                 .on_mouse_down(
@@ -3591,6 +3696,12 @@ impl TopaView {
                     cx.notify();
                 }),
             )
+            .drag_over::<DraggedItems>(move |style, _, _, _| style.border_color(t.accent))
+            .on_drop(cx.listener(move |this, d: &DraggedItems, window, cx| {
+                if let Some(dir) = this.pane_location(id) {
+                    this.drop_items(d, dir, window.modifiers(), cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(move |this, _, _, cx| {
