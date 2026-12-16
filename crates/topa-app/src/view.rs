@@ -3157,8 +3157,7 @@ impl TopaView {
         if !self.resizing {
             return;
         }
-        // 사이드바 카드는 창 가장자리에서 6px 안쪽에 있다.
-        let x = f32::from(event.position.x) - 6.0;
+        let x: f32 = event.position.x.into();
         if x < SIDEBAR_COLLAPSE_BELOW {
             self.sidebar_collapsed = true;
         } else {
@@ -3797,37 +3796,30 @@ impl TopaView {
         );
 
         let width = if rail { SIDEBAR_RAIL } else { self.sidebar_width };
-        // 패널과 같은 둥근 카드. 늘 쓸 수 있는 영역이라 파란 테두리는 주지 않는다.
-        let card = div()
-            .size_full()
+        div()
+            .relative()
+            .w(px(width))
+            .flex_none()
             .flex()
             .flex_col()
-            .p(px(if rail { 4.0 } else { 8.0 }))
-            .rounded(px(10.0))
-            .overflow_hidden()
-            .shadow_sm()
-            .bg(t.bg)
-            .border_1()
+            .p(px(8.0))
+            .bg(t.sidebar)
+            .border_r_1()
             .border_color(t.line)
             .child(heading(tr("즐겨찾기"), Icon::Star))
             .child(favorites)
             .children((!self.volumes.is_empty()).then(|| heading(tr("기기"), Icon::Folder)))
             .children((!self.volumes.is_empty()).then_some(devices))
             .child(heading(tr("네트워크"), Icon::Network))
-            .child(network);
-        div()
-            .relative()
-            .w(px(width))
-            .flex_none()
-            .child(card)
-            // 오른쪽 틈의 끌기 손잡이.
+            .child(network)
+            // 오른쪽 가장자리의 끌기 손잡이.
             .child(
                 div()
                     .id("sidebar-resize")
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .right(px(-6.0))
+                    .right(px(-3.0))
                     .w(px(6.0))
                     .cursor_col_resize()
                     .on_mouse_down(
@@ -5298,7 +5290,7 @@ impl Render for TopaView {
         });
         // 패널 너비를 화면 폭에서 균등 분할로 어림해 둔다. 좁은 패널은 열을 줄이는 데 쓴다.
         let side = if self.sidebar_collapsed { SIDEBAR_RAIL } else { self.sidebar_width };
-        let avail = (window.viewport_size().width.to_f64() as f32 - side - 18.0).max(200.0);
+        let avail = (window.viewport_size().width.to_f64() as f32 - side - 12.0).max(200.0);
         self.pane_widths.clear();
         estimate_widths(self.layout.root(), avail, &mut self.pane_widths);
         let root_node = self.layout.root().clone();
@@ -6250,11 +6242,8 @@ impl Render for TopaView {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .gap(px(6.0))
-                    .p(px(6.0))
-                    .bg(t.gap)
                     .child(self.sidebar(cx))
-                    .child(div().flex_1().min_w(px(0.0)).child(root)),
+                    .child(div().flex_1().min_w(px(0.0)).p(px(6.0)).bg(t.gap).child(root)),
             )
             .child(
                 div()
