@@ -2,7 +2,7 @@
 //!
 //!   cargo run -p topa-app --features snapshot   (TOPA_SNAPSHOT=/경로/화면.png)
 //!
-//! `TOPA_SNAPSHOT_KEYS` 에 쉼표로 키 이름을 적으면 찍기 전에 그 키들을 차례로 누른다
+//! `TOPA_SNAPSHOT_KEYS` 에 쉼표로 키 이름을 적으면 찍기 전에(클릭을 마친 뒤) 그 키들을 차례로 누른다
 //! (`cmd-l` 처럼 `-` 로 수식키를 붙인다). `TOPA_SNAPSHOT_CLICKS="r:x:y,l:x:y,d:x1:y1:x2:y2"` 는 그 자리를 우클릭(r)·클릭(l)·끌어 놓기(d)한다.
 
 use std::time::Duration;
@@ -25,15 +25,6 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
     cx.spawn(async move |cx| {
         let Ok(handle) = window.await else { return };
         cx.background_executor().timer(Duration::from_millis(std::env::var("TOPA_SNAPSHOT_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2500))).await;
-        let keys: Vec<String> = std::env::var("TOPA_SNAPSHOT_KEYS")
-            .map(|k| k.split(',').filter(|k| !k.is_empty()).map(String::from).collect())
-            .unwrap_or_default();
-        for key in keys {
-            if let Ok(stroke) = Keystroke::parse_with_os(&key, gpui::OperatingSystem::Mac) {
-                cx.update_window(handle.into(), |_, window, cx| window.dispatch_keystroke(stroke, cx)).ok();
-            }
-            cx.background_executor().timer(Duration::from_millis(400)).await;
-        }
         let clicks: Vec<String> = std::env::var("TOPA_SNAPSHOT_CLICKS")
             .map(|k| k.split(',').filter(|k| !k.is_empty()).map(String::from).collect())
             .unwrap_or_default();
@@ -103,6 +94,15 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
                 );
             })
             .ok();
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+        }
+        let keys: Vec<String> = std::env::var("TOPA_SNAPSHOT_KEYS")
+            .map(|k| k.split(',').filter(|k| !k.is_empty()).map(String::from).collect())
+            .unwrap_or_default();
+        for key in keys {
+            if let Ok(stroke) = Keystroke::parse_with_os(&key, gpui::OperatingSystem::Mac) {
+                cx.update_window(handle.into(), |_, window, cx| window.dispatch_keystroke(stroke, cx)).ok();
+            }
             cx.background_executor().timer(Duration::from_millis(400)).await;
         }
         cx.update_window(handle.into(), |_, window, cx| {

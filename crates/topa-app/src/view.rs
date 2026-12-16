@@ -3230,7 +3230,8 @@ impl Render for TopaView {
                 .bg(rgba(0x00000059))
                 .child(
                     div()
-                        .w(px(380.0))
+                        .w(px(500.0))
+                        .max_w(gpui::relative(0.92))
                         .p(px(18.0))
                         .flex()
                         .flex_col()
@@ -3248,11 +3249,13 @@ impl Render for TopaView {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .justify_end()
                                 .gap(px(8.0))
                                 .child(
                                     div()
                                         .id("delete-cancel")
+                                        .flex_none()
                                         .px(px(12.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
@@ -3267,6 +3270,7 @@ impl Render for TopaView {
                                     d.child(
                                         div()
                                             .id("delete-permanent")
+                                            .flex_none()
                                             .px(px(12.0))
                                             .py(px(5.0))
                                             .rounded(px(6.0))
@@ -3284,6 +3288,7 @@ impl Render for TopaView {
                                 .child(
                                     div()
                                         .id("delete-ok")
+                                        .flex_none()
                                         .px(px(12.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
@@ -3316,7 +3321,8 @@ impl Render for TopaView {
                 .bg(rgba(0x00000059))
                 .child(
                     div()
-                        .w(px(420.0))
+                        .w(px(480.0))
+                        .max_w(gpui::relative(0.92))
                         .p(px(18.0))
                         .flex()
                         .flex_col()
@@ -3337,6 +3343,7 @@ impl Render for TopaView {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .justify_end()
                                 .gap(px(8.0))
                                 .child(
