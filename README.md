@@ -71,6 +71,10 @@ favorite to copy them there; hold `Shift` or `Alt` when dropping to move
 instead. Drag a tab onto another pane's tab bar to move it there, or drop a
 folder on a tab bar to open it in a new tab.
 
+Drag the gap between panes to resize them (double-click it to even them out),
+and drag a column header's left edge to change that column's width (double-click
+to reset); column widths are remembered.
+
 Clicking a sidebar favorite or a path segment with `Ctrl/Cmd` (or the middle
 button) opens it in a new tab; with `Alt` it opens in the other pane. Right-click
 a tab for duplicate, send to the other pane, and close-others/close-right.

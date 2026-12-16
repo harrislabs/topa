@@ -150,6 +150,26 @@ impl Pane {
     }
 }
 
+fn node_at<'a>(n: &'a LayoutNode, path: &[usize]) -> Option<&'a LayoutNode> {
+    match path.split_first() {
+        None => Some(n),
+        Some((&i, rest)) => match n {
+            LayoutNode::Split { children, .. } => node_at(&children.get(i)?.node, rest),
+            LayoutNode::Pane(_) => None,
+        },
+    }
+}
+
+fn node_at_mut<'a>(n: &'a mut LayoutNode, path: &[usize]) -> Option<&'a mut LayoutNode> {
+    match path.split_first() {
+        None => Some(n),
+        Some((&i, rest)) => match n {
+            LayoutNode::Split { children, .. } => node_at_mut(&mut children.get_mut(i)?.node, rest),
+            LayoutNode::Pane(_) => None,
+        },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Child {
     pub node: LayoutNode,
@@ -286,6 +306,27 @@ impl Layout {
         }
     }
 
+    /// `path`(루트에서 자식 번호를 따라간 길)에 있는 분할의 자식 weight 들.
+    pub fn split_weights(&self, path: &[usize]) -> Option<Vec<f32>> {
+        match node_at(&self.root, path)? {
+            LayoutNode::Split { children, .. } => Some(children.iter().map(|c| c.weight).collect()),
+            LayoutNode::Pane(_) => None,
+        }
+    }
+
+    /// 분할의 weight 들을 바꾼다. 개수가 맞지 않거나 분할이 아니면 `false`.
+    pub fn set_split_weights(&mut self, path: &[usize], weights: &[f32]) -> bool {
+        match node_at_mut(&mut self.root, path) {
+            Some(LayoutNode::Split { children, .. }) if children.len() == weights.len() => {
+                for (c, w) in children.iter_mut().zip(weights) {
+                    c.weight = w.max(0.01);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// 패널을 닫는다. 마지막 하나는 닫지 않는다. 닫았으면 `true`.
     pub fn close(&mut self, id: PaneId) -> bool {
         if self.pane_count() <= 1 || !remove_pane(&mut self.root, id) {
@@ -417,6 +458,16 @@ mod tests {
         assert_eq!(Layout::rows(2, loc()).pane_count(), 2);
         assert_eq!(Layout::main_left(loc()).pane_count(), 3);
         assert_eq!(Layout::main_top(loc()).pane_count(), 3);
+    }
+
+    #[test]
+    fn split_weights_roundtrip() {
+        let mut l = Layout::grid_2x2(loc());
+        assert_eq!(l.split_weights(&[]).unwrap().len(), 2);
+        assert!(l.set_split_weights(&[0], &[3.0, 1.0]));
+        assert_eq!(l.split_weights(&[0]).unwrap(), vec![3.0, 1.0]);
+        assert!(!l.set_split_weights(&[0], &[1.0]));
+        assert!(l.split_weights(&[0, 0]).is_none());
     }
 
     #[test]

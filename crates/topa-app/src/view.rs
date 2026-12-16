@@ -312,6 +312,13 @@ pub struct TopaView {
     sidebar_width: f32,
     /// 사이드바 가장자리를 끌고 있는 중.
     resizing: bool,
+    /// 패널 분할선을 끄는 중.
+    split_drag: Option<SplitDrag>,
+    /// 열 너비(수정한 날짜·유형·크기)와 열 경계를 끄는 중인 상태 `(열, 시작 x, 시작 너비)`.
+    col_widths: [f32; 3],
+    col_drag: Option<(usize, f32, f32)>,
+    /// 분할 컨테이너(길 → 너비·높이)를 마지막으로 그렸을 때 잰 크기.
+    split_sizes: SplitSizes,
     transfer: Option<ActiveTransfer>,
     /// 진행 중인 작업이 끝나면 차례로 시작할 작업.
     queue: VecDeque<Job>,
@@ -557,6 +564,20 @@ struct DraggedFavorite {
     label: String,
 }
 
+/// 분할 컨테이너 길 → (너비, 높이).
+type SplitSizes = std::rc::Rc<std::cell::RefCell<HashMap<Vec<usize>, (f32, f32)>>>;
+
+/// 분할선 끌기 상태. 분할선 `index` 는 자식 `index` 와 `index + 1` 사이.
+struct SplitDrag {
+    path: Vec<usize>,
+    index: usize,
+    axis: Axis,
+    start: f32,
+    weights: Vec<f32>,
+    /// 두 자식이 차지하는 화면 길이(픽셀).
+    pair_px: f32,
+}
+
 /// 목록에서 끌고 있는 항목. 끌기를 시작한 행(`index`)이 선택에 들어 있으면 선택 전체, 아니면 그 행 하나를 뜻한다.
 struct DraggedItems {
     pane: PaneId,
@@ -670,6 +691,10 @@ impl TopaView {
             sidebar_collapsed: saved.sidebar_collapsed,
             sidebar_width: saved.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resizing: false,
+            split_drag: None,
+            col_widths: saved.column_widths.map(|w| w.clamp(COL_MIN, COL_MAX)),
+            col_drag: None,
+            split_sizes: Default::default(),
             transfer: None,
             queue: VecDeque::new(),
             tab_cache: HashMap::new(),
@@ -2368,6 +2393,7 @@ impl TopaView {
             language: self.language.clone(),
             hidden_columns: self.hidden_columns(),
             show_hidden: self.show_hidden,
+            column_widths: self.col_widths,
         };
         if let Err(err) = settings.save() {
             eprintln!("설정을 저장하지 못했습니다: {err}");
@@ -2376,6 +2402,24 @@ impl TopaView {
 
     /// 가장자리를 끄는 동안 마우스 위치로 너비를 정한다. 너무 좁아지면 접는다.
     fn on_main_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((col, start, w0)) = self.col_drag {
+            let x: f32 = event.position.x.into();
+            self.col_widths[col] = (w0 - (x - start)).clamp(COL_MIN, COL_MAX);
+            cx.notify();
+            return;
+        }
+        if let Some(d) = &self.split_drag {
+            let pos: f32 = if d.axis == Axis::Horizontal { event.position.x.into() } else { event.position.y.into() };
+            let sum = d.weights[d.index] + d.weights[d.index + 1];
+            let a = (d.weights[d.index] + (pos - d.start) / d.pair_px.max(1.0) * sum).clamp(sum * 0.12, sum * 0.88);
+            let mut w = d.weights.clone();
+            w[d.index] = a;
+            w[d.index + 1] = sum - a;
+            let path = d.path.clone();
+            self.layout.set_split_weights(&path, &w);
+            cx.notify();
+            return;
+        }
         if !self.resizing {
             return;
         }
@@ -2994,24 +3038,78 @@ impl TopaView {
 
     // ---- 분할 트리 ----
 
-    fn node(&self, node: &LayoutNode, cx: &mut Context<Self>) -> AnyElement {
+    fn node(&self, node: &LayoutNode, path: &[usize], cx: &mut Context<Self>) -> AnyElement {
         match node {
             LayoutNode::Pane(p) => self.pane(p, cx).into_any_element(),
             LayoutNode::Split { axis, children } => {
                 let t = self.theme;
-                let mut d = div().flex().size_full().gap(px(6.0)).bg(t.gap);
+                let axis = *axis;
+                let mut d = div().relative().flex().size_full().gap(px(6.0)).bg(t.gap);
                 d = match axis {
                     Axis::Horizontal => d.flex_row(),
                     Axis::Vertical => d.flex_col(),
                 };
-                for c in children {
-                    d = d.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .child(self.node(&c.node, cx)),
-                    );
+                // 이 분할의 크기를 재서 분할선을 끌 때 픽셀을 weight 로 바꾸는 데 쓴다.
+                let (sizes, key) = (self.split_sizes.clone(), path.to_vec());
+                d = d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| {
+                            sizes.borrow_mut().insert(key.clone(), (bounds.size.width.into(), bounds.size.height.into()));
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                );
+                let last = children.len().saturating_sub(1);
+                let weights: Vec<f32> = children.iter().map(|c| c.weight).collect();
+                for (i, c) in children.iter().enumerate() {
+                    let mut item = div().relative().min_w(px(0.0)).min_h(px(0.0));
+                    item.style().flex_grow = Some(c.weight);
+                    item.style().flex_shrink = Some(1.0);
+                    item.style().flex_basis = Some(px(0.0).into());
+                    let mut child_path = path.to_vec();
+                    child_path.push(i);
+                    item = item.child(self.node(&c.node, &child_path, cx));
+                    if i < last {
+                        let (path, weights) = (path.to_vec(), weights.clone());
+                        let handle = div().id(("split", hash_path(&path, i))).absolute();
+                        let handle = match axis {
+                            Axis::Horizontal => handle.top_0().bottom_0().right(px(-6.0)).w(px(6.0)).cursor_col_resize(),
+                            Axis::Vertical => handle.left_0().right_0().bottom(px(-6.0)).h(px(6.0)).cursor_row_resize(),
+                        };
+                        item = item.child(
+                            handle
+                                .hover(move |s| s.bg(t.accent_soft))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                        let (w, h) = this.split_sizes.borrow().get(&path).copied().unwrap_or((600.0, 400.0));
+                                        let total = if axis == Axis::Horizontal { w } else { h };
+                                        let sum: f32 = weights.iter().sum::<f32>().max(0.01);
+                                        let pair = weights[i] + weights[i + 1];
+                                        let avail = total - 6.0 * (weights.len() as f32 - 1.0);
+                                        let pos = if axis == Axis::Horizontal { e.position.x } else { e.position.y };
+                                        if e.click_count >= 2 {
+                                            this.layout.set_split_weights(&path, &vec![1.0; weights.len()]);
+                                            this.persist();
+                                        } else {
+                                            this.split_drag = Some(SplitDrag {
+                                                path: path.clone(),
+                                                index: i,
+                                                axis,
+                                                start: pos.into(),
+                                                weights: weights.clone(),
+                                                pair_px: avail * pair / sum,
+                                            });
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                    }
+                    d = d.child(item);
                 }
                 d.into_any_element()
             }
@@ -3056,6 +3154,7 @@ impl TopaView {
         let t = self.theme;
         let focused = self.layout.focus() == id;
         let selected = self.selected.get(&id).cloned().unwrap_or_default();
+        let col_w = self.col_widths;
         let (show_modified, show_kind, show_size) =
             visible_columns(self.pane_widths.get(&id).copied().unwrap_or(600.0), self.show_cols);
         range
@@ -3167,7 +3266,7 @@ impl TopaView {
                     .when(show_modified, |d| {
                         d.child(
                             div()
-                                .w(px(COL_MODIFIED))
+                                .w(px(col_w[0]))
                                 .flex_none()
                                 .px(px(8.0))
                                 .truncate()
@@ -3178,7 +3277,7 @@ impl TopaView {
                     .when(show_kind, |d| {
                         d.child(
                             div()
-                                .w(px(COL_KIND))
+                                .w(px(col_w[1]))
                                 .flex_none()
                                 .px(px(8.0))
                                 .truncate()
@@ -3189,7 +3288,7 @@ impl TopaView {
                     .when(show_size, |d| {
                         d.child(
                             div()
-                                .w(px(COL_SIZE))
+                                .w(px(col_w[2]))
                                 .flex_none()
                                 .px(px(8.0))
                                 .flex()
@@ -3563,7 +3662,7 @@ impl TopaView {
 
         // ---- 열 머리: 이름 | 수정한 날짜 | 유형 | 크기 ----
         let (sort_key, ascending) = self.sort.get(&id).copied().unwrap_or((SortKey::Name, true));
-        let head_cell = |key: SortKey, label: &'static str, w: Option<f32>, right: bool, divider: bool| {
+        let head_cell = |key: SortKey, label: &'static str, col: Option<usize>, right: bool, divider: bool| {
             let sorted = sort_key == key;
             let cell = div()
                 .id(("col-head", id as usize * 8 + key as usize))
@@ -3586,8 +3685,36 @@ impl TopaView {
                 .when(sorted, |d| {
                     d.child(widgets::icon(if ascending { Icon::ChevronUp } else { Icon::ChevronDown }, 10.0, t.text2))
                 });
-            match w {
-                Some(w) => cell.w(px(w)).flex_none(),
+            match col {
+                Some(c) => cell
+                    .w(px(self.col_widths[c]))
+                    .flex_none()
+                    .relative()
+                    .child(
+                        // 왼쪽 경계의 끌기 손잡이. 두 번 누르면 기본 너비로.
+                        div()
+                            .id(("col-resize", id as usize * 8 + c))
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(-3.0))
+                            .w(px(6.0))
+                            .cursor_col_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                    if e.click_count >= 2 {
+                                        this.col_widths[c] = topa_platform::settings::DEFAULT_COLUMN_WIDTHS[c];
+                                        this.persist();
+                                    } else {
+                                        this.col_drag = Some((c, e.position.x.into(), this.col_widths[c]));
+                                    }
+                                    this.row_down = true;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
                 None => cell.flex_1().min_w(px(0.0)).pl(px(26.0)),
             }
         };
@@ -3600,9 +3727,9 @@ impl TopaView {
             .border_color(t.line)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.row_down = true))
             .child(head_cell(SortKey::Name, tr("이름"), None, false, false))
-            .when(show_modified, |d| d.child(head_cell(SortKey::Modified, tr("수정한 날짜"), Some(COL_MODIFIED), false, true)))
-            .when(show_kind, |d| d.child(head_cell(SortKey::Kind, tr("유형"), Some(COL_KIND), false, true)))
-            .when(show_size, |d| d.child(head_cell(SortKey::Size, tr("크기"), Some(COL_SIZE), true, true)))
+            .when(show_modified, |d| d.child(head_cell(SortKey::Modified, tr("수정한 날짜"), Some(0), false, true)))
+            .when(show_kind, |d| d.child(head_cell(SortKey::Kind, tr("유형"), Some(1), false, true)))
+            .when(show_size, |d| d.child(head_cell(SortKey::Size, tr("크기"), Some(2), true, true)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -3984,20 +4111,24 @@ impl Render for Tip {
 }
 
 /// 열 너비. 머리와 행이 같은 값을 쓴다.
-const COL_MODIFIED: f32 = 140.0;
-const COL_KIND: f32 = 100.0;
-const COL_SIZE: f32 = 84.0;
+const COL_MIN: f32 = 56.0;
+const COL_MAX: f32 = 360.0;
 
 /// 패널 너비에 따라 (수정한 날짜, 유형) 열을 보일지. 좁으면 유형, 더 좁으면 수정한 날짜도 숨긴다.
 /// 분할 트리를 따라 각 패널의 너비를 어림한다(자식은 같은 비율로 나뉜다).
+fn hash_path(path: &[usize], i: usize) -> usize {
+    path.iter().fold(i + 1, |h, &p| h.wrapping_mul(31).wrapping_add(p + 1))
+}
+
 fn estimate_widths(node: &LayoutNode, width: f32, out: &mut HashMap<PaneId, f32>) {
     match node {
         LayoutNode::Pane(p) => {
             out.insert(p.id, width);
         }
         LayoutNode::Split { axis, children } => {
-            let share = if *axis == Axis::Horizontal { width / children.len().max(1) as f32 } else { width };
+            let sum: f32 = children.iter().map(|c| c.weight).sum::<f32>().max(0.01);
             for c in children {
+                let share = if *axis == Axis::Horizontal { width * c.weight / sum } else { width };
                 estimate_widths(&c.node, share, out);
             }
         }
@@ -4231,7 +4362,8 @@ impl Render for TopaView {
         let avail = (window.viewport_size().width.to_f64() as f32 - side - 12.0).max(200.0);
         self.pane_widths.clear();
         estimate_widths(self.layout.root(), avail, &mut self.pane_widths);
-        let root = self.node(self.layout.root(), cx);
+        let root_node = self.layout.root().clone();
+        let root = self.node(&root_node, &[], cx);
         let dialog = self.form.as_ref().map(|form| {
             div()
                 .absolute()
@@ -4898,7 +5030,7 @@ impl Render for TopaView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     // 끌기가 끝나면 한 번만 저장한다.
-                    if std::mem::take(&mut this.resizing) {
+                    if std::mem::take(&mut this.resizing) | this.split_drag.take().is_some() | this.col_drag.take().is_some() {
                         this.persist();
                     }
                 }),

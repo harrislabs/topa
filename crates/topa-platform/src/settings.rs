@@ -67,7 +67,12 @@ pub struct Settings {
     pub language: String,
     /// 이름이 `.` 으로 시작하는 숨김 항목을 목록에 보일지.
     pub show_hidden: bool,
+    /// 수정한 날짜·유형·크기 열의 너비.
+    pub column_widths: [f32; 3],
 }
+
+/// 열 너비의 기본값(수정한 날짜, 유형, 크기).
+pub const DEFAULT_COLUMN_WIDTHS: [f32; 3] = [140.0, 100.0, 84.0];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -80,6 +85,7 @@ impl Default for Settings {
             hidden_columns: Vec::new(),
             language: "system".into(),
             show_hidden: false,
+            column_widths: DEFAULT_COLUMN_WIDTHS,
         }
     }
 }
@@ -101,6 +107,12 @@ impl Settings {
                         if v.is_finite() {
                             s.sidebar_width = v;
                         }
+                    }
+                }
+                "column_widths" => {
+                    let w: Vec<f32> = value.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                    if w.len() == 3 && w.iter().all(|v| v.is_finite() && *v > 0.0) {
+                        s.column_widths = [w[0], w[1], w[2]];
                     }
                 }
                 "show_hidden" => {
@@ -140,6 +152,10 @@ impl Settings {
         out.push_str(&format!("language={}\n", self.language));
         if self.show_hidden {
             out.push_str("show_hidden=true\n");
+        }
+        if self.column_widths != DEFAULT_COLUMN_WIDTHS {
+            let w = self.column_widths;
+            out.push_str(&format!("column_widths={},{},{}\n", w[0], w[1], w[2]));
         }
         if !self.hidden_columns.is_empty() {
             out.push_str(&format!("hidden_columns={}\n", self.hidden_columns.join(",")));
@@ -199,6 +215,7 @@ mod tests {
             hidden_columns: vec!["kind".into(), "size".into()],
             language: "en".into(),
             show_hidden: true,
+            column_widths: [150.0, 90.0, 70.0],
         };
         assert_eq!(Settings::parse(&s.render()), s);
     }
