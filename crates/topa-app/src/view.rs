@@ -218,6 +218,8 @@ struct Renaming {
     pane: PaneId,
     old: String,
     text: String,
+    /// 처음 열린 상태. 글자를 치면 기본 이름을 지우고 새로 쓰며, 칸에는 선택된 것처럼 칠한다.
+    fresh: bool,
 }
 
 /// 확인을 기다리는 삭제.
@@ -412,6 +414,15 @@ impl TopaView {
         cx.notify();
     }
 
+    /// Tab / Shift+Tab: 다음·이전 패널로 포커스를 옮긴다.
+    fn cycle_focus(&mut self, backward: bool, cx: &mut Context<Self>) {
+        let ids = self.layout.pane_ids();
+        let Some(at) = ids.iter().position(|&p| p == self.layout.focus()) else { return };
+        let next = if backward { (at + ids.len() - 1) % ids.len() } else { (at + 1) % ids.len() };
+        self.layout.set_focus(ids[next]);
+        cx.notify();
+    }
+
     /// Enter: 커서가 가리키는 폴더로 들어간다.
     fn open_cursor(&mut self, cx: &mut Context<Self>) {
         let pane = self.layout.focus();
@@ -445,7 +456,7 @@ impl TopaView {
             return;
         }
         let pane = self.layout.focus();
-        self.renaming = Some(Renaming { create: true, pane, old: String::new(), text: "새 폴더".into() });
+        self.renaming = Some(Renaming { create: true, pane, old: String::new(), text: "새 폴더".into(), fresh: true });
         cx.notify();
     }
 
@@ -494,7 +505,7 @@ impl TopaView {
         match entries.len() {
             1 => {
                 let entry = entries.remove(0);
-                self.renaming = Some(Renaming { create: false, pane, text: entry.name.clone(), old: entry.name });
+                self.renaming = Some(Renaming { create: false, pane, text: entry.name.clone(), old: entry.name, fresh: true });
             }
             0 => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
             _ => self.notice = Some("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다".into()),
@@ -568,19 +579,32 @@ impl TopaView {
             "escape" => self.renaming = None,
             "backspace" => {
                 if let Some(r) = self.renaming.as_mut() {
-                    r.text.pop();
+                    if r.fresh {
+                        r.text.clear();
+                    } else {
+                        r.text.pop();
+                    }
+                    r.fresh = false;
                 }
             }
             "v" if mods.platform || mods.control => {
                 if let (Some(r), Some(text)) =
                     (self.renaming.as_mut(), cx.read_from_clipboard().and_then(|c| c.text()))
                 {
+                    if r.fresh {
+                        r.text.clear();
+                        r.fresh = false;
+                    }
                     r.text.push_str(&text.replace(['\r', '\n'], ""));
                 }
             }
             _ if mods.platform || mods.control => {}
             _ => {
                 if let (Some(r), Some(ch)) = (self.renaming.as_mut(), &event.keystroke.key_char) {
+                    if r.fresh {
+                        r.text.clear();
+                        r.fresh = false;
+                    }
                     r.text.push_str(ch);
                 }
             }
@@ -811,6 +835,7 @@ impl TopaView {
             "pagedown" => self.move_cursor(|c, _| c.map_or(0, |c| c + 10), mods.shift, cx),
             "home" => self.move_cursor(|_, _| 0, mods.shift, cx),
             "end" => self.move_cursor(|_, last| last, mods.shift, cx),
+            "tab" => self.cycle_focus(mods.shift, cx),
             "enter" => self.open_cursor(cx),
             "backspace" => {
                 let pane = self.layout.focus();
@@ -1896,8 +1921,12 @@ impl Render for TopaView {
                                 .border_1()
                                 .border_color(t.accent)
                                 .overflow_hidden()
-                                .child(r.text.clone())
-                                .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent)),
+                                .child(if r.fresh {
+                                    div().bg(t.accent).text_color(rgb(0xffffff)).child(r.text.clone())
+                                } else {
+                                    div().child(r.text.clone())
+                                })
+                                .when(!r.fresh, |d| d.child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))),
                         )
                         .child(div().text_size(px(12.0)).text_color(t.text2).child("Enter 확인 · Esc 취소")),
                 )
