@@ -3594,14 +3594,14 @@ impl TopaView {
             if rail {
                 // 접힌 상태에서는 제목 대신 아이콘 하나만 가운데에 둔다.
                 div()
-                    .mt(px(10.0))
+                    .mt(px(6.0))
                     .mb(px(4.0))
                     .flex()
                     .justify_center()
                     .child(widgets::icon(glyph, 14.0, t.text2))
             } else {
                 div()
-                    .mt(px(12.0))
+                    .mt(px(6.0))
                     .mb(px(4.0))
                     .px(px(8.0))
                     .flex()
@@ -3614,6 +3614,8 @@ impl TopaView {
                     .child(s.to_string())
             }
         };
+        // 구역 사이 구분선.
+        let divider = || div().h(px(1.0)).mx(px(if rail { 6.0 } else { 8.0 })).mt(px(8.0)).bg(t.line);
         // 펼치면 "아이콘 + 이름", 접으면 글자가 든 아이콘만 보인다.
         let item = |id: String, name: String, fallback: Icon, color: Rgba, icon: Option<Arc<Image>>| {
             let base = div()
@@ -3808,8 +3810,10 @@ impl TopaView {
             .border_color(t.line)
             .child(heading(tr("즐겨찾기"), Icon::Star))
             .child(favorites)
+            .children((!self.volumes.is_empty()).then(divider))
             .children((!self.volumes.is_empty()).then(|| heading(tr("기기"), Icon::Folder)))
             .children((!self.volumes.is_empty()).then_some(devices))
+            .child(divider())
             .child(heading(tr("네트워크"), Icon::Network))
             .child(network)
             // 오른쪽 가장자리의 끌기 손잡이.
