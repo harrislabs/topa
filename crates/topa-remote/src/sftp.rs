@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use russh::client;
-use russh::keys::{HashAlg, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::fs::File as RemoteFile;
 use russh_sftp::protocol::FileType;
@@ -35,7 +35,10 @@ pub struct SftpProfile {
     pub host: String,
     pub port: u16,
     pub user: String,
+    /// 비밀번호 로그인이면 비밀번호, 키 파일 로그인이면 키의 암호(없으면 빈 문자열).
     pub password: String,
+    /// 비공개 키 파일 경로. 있으면 키로 로그인한다.
+    pub key_path: Option<String>,
 }
 
 // 비밀번호가 로그에 찍히지 않게 직접 구현한다.
@@ -46,6 +49,7 @@ impl std::fmt::Debug for SftpProfile {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("password", &"***")
+            .field("key_path", &self.key_path)
             .finish()
     }
 }
@@ -143,15 +147,35 @@ impl Session {
             }
         })?;
 
-        let auth = timeout(
-            HANDSHAKE_TIMEOUT,
-            handle.authenticate_password(p.user.clone(), p.password.clone()),
-        )
-        .await
-        .map_err(|_| VfsError::new("로그인 시간이 초과되었습니다"))?
-        .map_err(|e| VfsError::new(format!("로그인 실패: {e}")))?;
+        let login = async {
+            match &p.key_path {
+                None => handle.authenticate_password(p.user.clone(), p.password.clone()).await,
+                Some(path) => {
+                    let passphrase = (!p.password.is_empty()).then_some(p.password.as_str());
+                    let key = russh::keys::load_secret_key(path, passphrase)
+                        .map_err(|e| russh::Error::from(std::io::Error::other(format!("키 파일을 읽지 못했습니다: {e}"))))?;
+                    // RSA 키는 서버가 받는 해시 방식을 물어보고, 그 밖의 키는 해시를 쓰지 않는다.
+                    let hash = if key.algorithm().is_rsa() {
+                        handle.best_supported_rsa_hash().await?.flatten()
+                    } else {
+                        None
+                    };
+                    handle
+                        .authenticate_publickey(p.user.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                        .await
+                }
+            }
+        };
+        let auth = timeout(HANDSHAKE_TIMEOUT, login)
+            .await
+            .map_err(|_| VfsError::new("로그인 시간이 초과되었습니다"))?
+            .map_err(|e| VfsError::new(format!("로그인 실패: {e}")))?;
         if !auth.success() {
-            return Err(VfsError::new("로그인 실패: 사용자 또는 비밀번호가 맞지 않습니다"));
+            return Err(VfsError::new(if p.key_path.is_some() {
+                "로그인 실패: 서버가 이 키를 받아 주지 않습니다"
+            } else {
+                "로그인 실패: 사용자 또는 비밀번호가 맞지 않습니다"
+            }));
         }
 
         let channel = handle

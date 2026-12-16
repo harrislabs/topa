@@ -1,6 +1,6 @@
 //! 개발·테스트용 가짜 SFTP 서버. 목록 조회에 필요한 최소한만 구현한다.
 //!
-//! 계정은 `demo` / `demo`, 시작 폴더는 `/home/demo`. 메모리에 고정된 폴더 트리만 보여 준다.
+//! 계정은 `demo` / `demo`(키 로그인은 `demo` 에게 서명이 맞는 아무 키나 허용), 시작 폴더는 `/home/demo`. 메모리에 고정된 폴더 트리만 보여 준다.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -104,6 +104,19 @@ impl russh::server::Handler for Ssh {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         if user == "demo" && password == "demo" {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject { proceed_with_methods: None, partial_success: false })
+        }
+    }
+
+    /// 키 로그인: 서명이 맞는 키면 `demo` 에게 모두 허용한다(어느 키가 등록됐는지는 따지지 않는다).
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == "demo" {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::Reject { proceed_with_methods: None, partial_success: false })

@@ -138,7 +138,7 @@ enum Target {
 /// 접속 입력 창의 상태.
 struct ConnectForm {
     proto: Proto,
-    fields: [Field; 4],
+    fields: [Field; 5],
     active: usize,
     error: Option<String>,
     busy: bool,
@@ -156,6 +156,7 @@ impl ConnectForm {
                 field("포트", "21", false),
                 field("사용자", "", false),
                 field("비밀번호", "", true),
+                field("키 파일", "", false),
             ],
             active: 0,
             error: None,
@@ -170,6 +171,12 @@ impl ConnectForm {
             self.fields[1].edit = Edit::new(proto.default_port(), false);
         }
         self.proto = proto;
+        self.active = self.active.min(self.visible() - 1);
+    }
+
+    /// 지금 프로토콜에서 보이는 입력 칸 수. 키 파일 칸은 SFTP 에만 있다.
+    fn visible(&self) -> usize {
+        if self.proto == Proto::Sftp { 5 } else { 4 }
     }
 
     /// 저장된 접속 정보로 채운 입력 창. 비밀번호 칸에 커서를 둔다.
@@ -209,7 +216,9 @@ impl ConnectForm {
                 if user.is_empty() {
                     return Err("SFTP 는 사용자를 입력해야 합니다".into());
                 }
-                Target::Sftp(SftpProfile { host, port, user, password })
+                let key = self.fields[4].edit.text.trim();
+                let key_path = (!key.is_empty()).then(|| key.to_string());
+                Target::Sftp(SftpProfile { host, port, user, password, key_path })
             }
         })
     }
@@ -1104,7 +1113,7 @@ impl TopaView {
             "escape" => self.form = None,
             "enter" => self.submit_form(cx),
             "tab" => {
-                let n = form.fields.len();
+                let n = form.visible();
                 form.active = (form.active + if mods.shift { n - 1 } else { 1 }) % n;
             }
             "backspace" | "delete" | "left" | "right" | "home" | "end" => {
@@ -1805,6 +1814,9 @@ impl TopaView {
             .child(self.proto_switch(form, cx));
 
         for (i, f) in form.fields.iter().enumerate() {
+            if i >= form.visible() {
+                break;
+            }
             let active = form.active == i;
             let shown = if f.secret { "•".repeat(f.edit.text.chars().count()) } else { f.edit.text.clone() };
             card = card.child(
@@ -1858,6 +1870,14 @@ impl TopaView {
             );
         }
 
+        if form.proto == Proto::Sftp {
+            card = card.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(t.text2)
+                    .child("키 파일(비공개 키 경로)을 적으면 키로 로그인하며, 비밀번호 칸은 키의 암호입니다(없으면 비워 두세요)."),
+            );
+        }
         let on = form.remember_password;
         card = card.child(
             div()

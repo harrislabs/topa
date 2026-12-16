@@ -33,6 +33,7 @@ fn setup(name: &str) -> Env {
             port: fake_sftp::spawn(),
             user: "demo".into(),
             password: "demo".into(),
+            key_path: None,
         })
         .unwrap();
     let mut registry = VfsRegistry::new();

@@ -7,6 +7,7 @@ fn profile(port: u16, password: &str) -> SftpProfile {
         port,
         user: "demo".into(),
         password: password.into(),
+        key_path: None,
     }
 }
 
@@ -89,4 +90,27 @@ fn host_key_is_remembered_and_a_changed_key_is_refused() {
     let wrong: HashMap<_, _> = known.keys().map(|k| (k.clone(), "SHA256:other".to_string())).collect();
     let err = SftpVfs::with_known_hosts(wrong, |_, _| {}).connect(profile(port, "demo")).unwrap_err();
     assert!(err.to_string().contains("known_hosts"), "{err}");
+}
+
+#[test]
+fn key_file_login_works_and_a_missing_key_is_reported() {
+    use russh::keys::ssh_key::LineEnding;
+    use russh::keys::{Algorithm, PrivateKey};
+
+    let port = fake_sftp::spawn();
+    let dir = std::env::temp_dir().join(format!("topa-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let path = dir.join("id_test");
+    std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+
+    let mut p = profile(port, "");
+    p.key_path = Some(path.to_string_lossy().into_owned());
+    let home = SftpVfs::new().connect(p.clone()).unwrap();
+    assert_eq!(home.remote_path(), "/home/demo");
+
+    p.key_path = Some(dir.join("없는-키").to_string_lossy().into_owned());
+    let err = SftpVfs::new().connect(p).unwrap_err();
+    assert!(err.to_string().contains("키 파일"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
