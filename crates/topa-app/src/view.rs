@@ -915,14 +915,16 @@ impl TopaView {
                 if let Some((label, p)) = p {
                     let (files, skipped) =
                         (p.files.load(Ordering::Relaxed), p.skipped.load(Ordering::Relaxed));
+                    let cancelled = p.cancelled();
                     let message = match &result {
+                        _ if cancelled => format!("{verb} 취소됨: {label}"),
                         Ok(()) if skipped > 0 => format!(
                             "{verb} 완료: {label} · {files}개 {verb}, 이미 있어서 {skipped}개 건너뜀"
                         ),
                         Ok(()) => format!("{verb} 완료: {label} · {files}개 파일"),
                         Err(err) => format!("{verb} 실패: {label} · {err}"),
                     };
-                    if result.is_err() {
+                    if result.is_err() && !cancelled {
                         this.queue_failures.push(message.clone());
                     }
                     this.notice = Some(message);
