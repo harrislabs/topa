@@ -118,6 +118,7 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "대기: {verb} · {label}" => "Queued: {verb} · {label}",
         "모두 취소" => "Cancel all",
         "실행 취소" => "Undo",
+        "기기" => "Devices",
         "빠른 보기" => "Quick Look",
         "원격 항목은 빠른 보기를 지원하지 않습니다" => "Quick Look is not available for remote items",
         "폴더" => "Folder",

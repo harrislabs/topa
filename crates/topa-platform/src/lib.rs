@@ -12,6 +12,7 @@ pub mod saved;
 pub mod secrets;
 pub mod settings;
 pub mod shell_menu;
+pub mod volumes;
 #[cfg(windows)]
 pub mod windows;
 

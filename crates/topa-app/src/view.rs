@@ -379,6 +379,8 @@ pub struct TopaView {
     update_check: UpdateCheck,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
     icons: HashMap<String, Arc<Image>>,
+    /// 사이드바 "기기" 구역의 볼륨들.
+    volumes: Vec<topa_platform::volumes::Volume>,
     /// 타이틀바에 그리는 앱 아이콘.
     app_icon: Arc<Image>,
     /// 파일 형식별 아이콘. `None` 은 가져오지 못했다는 뜻(대체 그림을 쓴다).
@@ -796,6 +798,10 @@ impl TopaView {
         for d in &dirs {
             keep(d.to_string_lossy().into_owned(), topa_platform::icons::file_icon_png(d));
         }
+        let volumes = topa_platform::volumes::list();
+        for v in &volumes {
+            keep(v.path.to_string_lossy().into_owned(), topa_platform::icons::file_icon_png(&v.path));
+        }
         keep(NETWORK_ICON.into(), topa_platform::icons::network_icon_png());
 
         let mut view = Self {
@@ -858,6 +864,7 @@ impl TopaView {
             update: None,
             icons,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/app-icon.png").to_vec())),
+            volumes,
             type_icons: HashMap::new(),
             type_icons_loading: HashSet::new(),
         };
@@ -1633,6 +1640,7 @@ impl TopaView {
     /// 같은 위치를 다시 읽는다. 선택과 스크롤은 그대로 둔다.
     fn refresh(&mut self, id: PaneId, cx: &mut Context<Self>) {
         self.notice = None;
+        self.reload_volumes();
         self.load_with(id, true, cx);
         cx.notify();
     }
@@ -1953,6 +1961,19 @@ impl TopaView {
     fn save_favorites(&self) {
         if let Err(err) = topa_platform::favorites::save(&self.dirs) {
             eprintln!("즐겨찾기를 저장하지 못했습니다: {err}");
+        }
+    }
+
+    /// 연결된 볼륨 목록을 다시 읽는다(새로 고침 때).
+    fn reload_volumes(&mut self) {
+        self.volumes = topa_platform::volumes::list();
+        for v in &self.volumes {
+            let key = v.path.to_string_lossy().into_owned();
+            if !self.icons.contains_key(&key)
+                && let Some(png) = topa_platform::icons::file_icon_png(&v.path)
+            {
+                self.icons.insert(key, Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+            }
         }
     }
 
@@ -3342,6 +3363,26 @@ impl TopaView {
             );
         }
 
+        let mut devices = div().flex().flex_col();
+        for (i, v) in self.volumes.iter().enumerate() {
+            let loc = Location::local(&v.path.to_string_lossy());
+            let middle = loc.clone();
+            devices = devices.child(
+                item(format!("vol-{i}"), v.name.clone(), Icon::Folder, rgb(0x8a8f98), self.icons.get(v.path.to_string_lossy().as_ref()).cloned())
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        let focus = this.layout.focus();
+                        this.open_location(focus, loc.clone(), ev.modifiers(), cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            let focus = this.layout.focus();
+                            this.open_tab_at(focus, middle.clone(), cx);
+                        }),
+                    ),
+            );
+        }
+
         let mut network = div().flex().flex_col();
         for (i, (authority, root)) in self.ftp.connections().into_iter().enumerate() {
             let label = format!("{} · FTP", authority.rsplit('@').next().unwrap_or(&authority));
@@ -3409,6 +3450,8 @@ impl TopaView {
             .border_color(t.line)
             .child(heading(tr("즐겨찾기"), Icon::Star))
             .child(favorites)
+            .children((!self.volumes.is_empty()).then(|| heading(tr("기기"), Icon::Folder)))
+            .children((!self.volumes.is_empty()).then_some(devices))
             .child(heading(tr("네트워크"), Icon::Network))
             .child(network)
             // 오른쪽 가장자리의 끌기 손잡이.
