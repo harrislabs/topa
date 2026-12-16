@@ -5,7 +5,7 @@
 //!
 //! 앱 → 호스트(표준 입력): `PATH<탭>경로` 를 항목마다 한 줄(없으면 `DIR<탭>폴더` 한 줄:
 //! 폴더 빈 곳의 메뉴), `GO`, 그 뒤 `INVOKE<탭>번호` 또는 `QUIT`.
-//! 호스트 → 앱(표준 출력): 항목마다 `M<탭>번호<탭>깊이<탭>플래그<탭>이름` 또는 `S<탭>깊이`,
+//! 호스트 → 앱(표준 출력): 항목마다 `M<탭>번호<탭>깊이<탭>플래그<탭>동사<탭>이름` 또는 `S<탭>깊이`,
 //! 끝은 `END`, 실패는 `ERR<탭>이유`. 하위 메뉴의 항목은 부모 바로 뒤에 깊이를 하나 늘려 나온다.
 //! 플래그: 1 흐림, 2 체크, 4 하위 메뉴 있음.
 
@@ -27,6 +27,8 @@ pub const FLAG_SUBMENU: u32 = 4;
 pub struct ShellItem {
     /// 실행할 때 호스트에 넘기는 번호. 하위 메뉴를 가진 항목이나 구분선은 0.
     pub id: u32,
+    /// 셸이 아는 명령 이름(`open`, `copy`, `properties` …). 모르면 빈 문자열.
+    pub verb: String,
     pub label: String,
     pub disabled: bool,
     pub checked: bool,
@@ -54,10 +56,12 @@ pub fn parse_menu(lines: impl IntoIterator<Item = String>) -> Result<Vec<ShellIt
                 let id = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let depth: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let flags: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let verb = it.next().unwrap_or("").to_string();
                 let label = it.next().unwrap_or("").to_string();
                 close_to(&mut stack, depth);
                 let item = ShellItem {
                     id,
+                    verb,
                     label,
                     disabled: flags & FLAG_DISABLED != 0,
                     checked: flags & FLAG_CHECKED != 0,
@@ -77,6 +81,7 @@ pub fn parse_menu(lines: impl IntoIterator<Item = String>) -> Result<Vec<ShellIt
                 if let Some(v) = stack.last_mut() {
                     v.push(ShellItem {
                         id: 0,
+                        verb: String::new(),
                         label: String::new(),
                         disabled: true,
                         checked: false,
@@ -96,9 +101,44 @@ pub fn parse_menu(lines: impl IntoIterator<Item = String>) -> Result<Vec<ShellIt
     Err("셸 메뉴 호스트가 응답 없이 끝났습니다".into())
 }
 
+/// 앱 자신의 메뉴와 겹치는 항목(`hide` 에 든 동사)을 빼고, 남은 구분선의 중복·앞뒤를 정리한다.
+pub fn prune(items: &[ShellItem], hide: &[&str]) -> Vec<ShellItem> {
+    let mut out: Vec<ShellItem> = Vec::new();
+    for item in items {
+        if !item.separator && hide.iter().any(|h| item.verb.eq_ignore_ascii_case(h)) {
+            continue;
+        }
+        let mut item = item.clone();
+        if !item.children.is_empty() {
+            item.children = prune(&item.children, hide);
+        }
+        if item.separator && out.last().is_none_or(|l| l.separator) {
+            continue;
+        }
+        out.push(item);
+    }
+    while out.last().is_some_and(|l| l.separator) {
+        out.pop();
+    }
+    out
+}
+
 /// 호스트가 한 줄에 쓸 수 있게 탭·줄바꿈을 지운다.
 pub fn clean_label(label: &str) -> String {
     label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// 셸이 받는 형태로 경로를 정리한다: `/` 를 `\` 로 바꾸고, `\\?\` 접두와 `\C:\…` 앞의 군더더기를 걷어 낸다.
+pub fn normalize_path(path: &str) -> String {
+    let mut p = path.replace('/', "\\");
+    if let Some(rest) = p.strip_prefix("\\\\?\\") {
+        p = rest.to_string();
+    }
+    let b = p.as_bytes();
+    if b.len() >= 3 && b[0] == b'\\' && b[2] == b':' {
+        p.remove(0);
+    }
+    p
 }
 
 /// 이 OS 에서 셸 메뉴를 쓸 수 있는지.
@@ -124,7 +164,7 @@ impl ShellMenu {
     pub fn open(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
-        cmd.arg("--shell-host").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.arg("--shell-host").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -133,6 +173,16 @@ impl ShellMenu {
         let mut child = cmd.spawn().map_err(|e| format!("셸 메뉴 호스트를 시작하지 못했습니다: {e}"))?;
         let mut stdin = child.stdin.take().ok_or("호스트 입력을 열지 못했습니다")?;
         let stdout = child.stdout.take().ok_or("호스트 출력을 열지 못했습니다")?;
+        // 호스트가 죽으면서 남긴 말(패닉 메시지 등)을 오류에 덧붙이려고 따로 읽어 둔다.
+        let stderr = child.stderr.take();
+        let (err_tx, err_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut e) = stderr {
+                let _ = std::io::Read::read_to_string(&mut e, &mut text);
+            }
+            let _ = err_tx.send(text);
+        });
 
         let mut request = String::new();
         if paths.is_empty() {
@@ -167,7 +217,9 @@ impl ShellMenu {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    Err(e)
+                    let detail = err_rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+                    let detail = detail.trim();
+                    if detail.is_empty() { Err(e) } else { Err(format!("{e} ({})", clean_label(detail))) }
                 }
             },
             Err(_) => {
@@ -237,7 +289,7 @@ fn run_fake_host() -> i32 {
             break;
         }
     }
-    let menu = "M\t1\t0\t0\t열기\nM\t2\t0\t0\t연결 프로그램 선택…\nS\t0\nM\t0\t0\t4\t보내기\nM\t10\t1\t0\t바탕 화면(바로 가기 만들기)\nM\t11\t1\t1\t압축(zip) 폴더\nS\t1\nM\t12\t1\t0\t메일 받는 사람\nM\t3\t0\t0\t압축 풀기\nM\t4\t0\t2\t항상 이 앱으로 열기\nS\t0\nM\t9\t0\t0\t속성\nEND\n";
+    let menu = "M\t1\t0\t0\topen\t열기\nM\t2\t0\t0\topenas\t연결 프로그램 선택…\nS\t0\nM\t13\t0\t0\tcut\t잘라내기\nM\t14\t0\t0\tcopy\t복사\nS\t0\nM\t0\t0\t4\t\t보내기\nM\t10\t1\t0\t\t바탕 화면(바로 가기 만들기)\nM\t11\t1\t1\t\t압축(zip) 폴더\nS\t1\nM\t12\t1\t0\t\t메일 받는 사람\nM\t3\t0\t0\t\t압축 풀기\nM\t4\t0\t2\t\t항상 이 앱으로 열기\nS\t0\nM\t15\t0\t0\tdelete\t삭제\nM\t9\t0\t0\tproperties\t속성\nEND\n";
     print!("{menu}");
     let _ = std::io::stdout().flush();
     for line in lines.map_while(Result::ok) {
@@ -264,7 +316,7 @@ mod tests {
 
     #[test]
     fn builds_a_tree_with_submenus_and_separators() {
-        let out = "M\t1\t0\t0\t열기\nS\t0\nM\t0\t0\t4\t보내기\nM\t5\t1\t0\t바탕 화면\nM\t6\t1\t1\t압축 폴더\nS\t1\nM\t7\t1\t0\t기타\nM\t9\t0\t2\t속성\nEND\n";
+        let out = "M\t1\t0\t0\topen\t열기\nS\t0\nM\t0\t0\t4\t\t보내기\nM\t5\t1\t0\t\t바탕 화면\nM\t6\t1\t1\t\t압축 폴더\nS\t1\nM\t7\t1\t0\t\t기타\nM\t9\t0\t2\tproperties\t속성\nEND\n";
         let items = parse_menu(lines(out)).unwrap();
         assert_eq!(items.len(), 4);
         assert_eq!(items[0].label, "열기");
@@ -280,7 +332,7 @@ mod tests {
 
     #[test]
     fn nested_submenus_close_back_to_the_right_level() {
-        let out = "M\t0\t0\t4\tA\nM\t0\t1\t4\tB\nM\t3\t2\t0\tC\nM\t4\t1\t0\tD\nM\t5\t0\t0\tE\nEND";
+        let out = "M\t0\t0\t4\t\tA\nM\t0\t1\t4\t\tB\nM\t3\t2\t0\t\tC\nM\t4\t1\t0\t\tD\nM\t5\t0\t0\t\tE\nEND";
         let items = parse_menu(lines(out)).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].children.len(), 2);
@@ -292,7 +344,25 @@ mod tests {
     #[test]
     fn error_and_truncated_output_are_failures() {
         assert_eq!(parse_menu(lines("ERR\t실패")).unwrap_err(), "실패");
-        assert!(parse_menu(lines("M\t1\t0\t0\ta")).is_err());
+        assert!(parse_menu(lines("M\t1\t0\t0\t\ta")).is_err());
+    }
+
+    #[test]
+    fn prune_hides_duplicates_and_tidies_separators() {
+        let out = "M\t1\t0\t0\topen\t열기\nS\t0\nM\t2\t0\t0\tcopy\t복사\nS\t0\nM\t3\t0\t0\t\t7-Zip\nS\t0\nM\t4\t0\t0\tdelete\t삭제\nEND";
+        let items = parse_menu(lines(out)).unwrap();
+        let kept = prune(&items, &["open", "copy", "delete"]);
+        let labels: Vec<&str> = kept.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["7-Zip"]);
+        assert!(!kept.iter().any(|i| i.separator));
+    }
+
+    #[test]
+    fn paths_are_normalized_for_the_shell() {
+        assert_eq!(normalize_path("C:/Users/a b/x.txt"), "C:\\Users\\a b\\x.txt");
+        assert_eq!(normalize_path("\\\\?\\C:\\x"), "C:\\x");
+        assert_eq!(normalize_path("/C:/x"), "C:\\x");
+        assert_eq!(normalize_path("\\\\server\\share"), "\\\\server\\share");
     }
 
     #[test]

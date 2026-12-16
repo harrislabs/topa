@@ -3230,7 +3230,7 @@ impl Render for TopaView {
                 .bg(rgba(0x00000059))
                 .child(
                     div()
-                        .w(px(500.0))
+                        .w(px(440.0))
                         .max_w(gpui::relative(0.92))
                         .p(px(18.0))
                         .flex()
@@ -3253,49 +3253,38 @@ impl Render for TopaView {
                                 .justify_end()
                                 .gap(px(8.0))
                                 .child(
-                                    div()
-                                        .id("delete-cancel")
-                                        .flex_none()
-                                        .px(px(12.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.sel_inactive)
+                                    widgets::dialog_button("delete-cancel", "취소", "Esc", t.sel_inactive, t.text)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_delete = None;
                                             cx.notify();
-                                        }))
-                                        .child("취소 (Esc)"),
+                                        })),
                                 )
                                 .when(trash, |d| {
                                     d.child(
-                                        div()
-                                            .id("delete-permanent")
-                                            .flex_none()
-                                            .px(px(12.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.sel_inactive)
-                                            .text_color(rgb(ERROR_COLOR))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(p) = this.confirm_delete.as_mut() {
-                                                    p.permanent = true;
-                                                }
-                                                this.confirm_delete_now(cx)
-                                            }))
-                                            .child("영구 삭제 (Shift+Enter)"),
+                                        widgets::dialog_button(
+                                            "delete-permanent",
+                                            "영구 삭제",
+                                            "Shift+Enter",
+                                            t.sel_inactive,
+                                            rgb(ERROR_COLOR),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(p) = this.confirm_delete.as_mut() {
+                                                p.permanent = true;
+                                            }
+                                            this.confirm_delete_now(cx)
+                                        })),
                                     )
                                 })
                                 .child(
-                                    div()
-                                        .id("delete-ok")
-                                        .flex_none()
-                                        .px(px(12.0))
-                                        .py(px(5.0))
-                                        .rounded(px(6.0))
-                                        .bg(if trash { t.accent } else { rgb(ERROR_COLOR) })
-                                        .text_color(rgb(0xffffff))
-                                        .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_now(cx)))
-                                        .child(if trash { "휴지통으로 (Enter)" } else { "삭제 (Enter)" }),
+                                    widgets::dialog_button(
+                                        "delete-ok",
+                                        if trash { "휴지통으로" } else { "삭제" },
+                                        "Enter",
+                                        if trash { t.accent } else { rgb(ERROR_COLOR) },
+                                        rgb(0xffffff),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_now(cx))),
                                 ),
                         ),
                 )
@@ -3307,9 +3296,7 @@ impl Render for TopaView {
             if more > 0 {
                 list.push_str(&format!(" 외 {more}개"));
             }
-            let button = |id: &'static str, label: &'static str, fill: Rgba, fg: Rgba| {
-                div().id(id).px(px(12.0)).py(px(5.0)).rounded(px(6.0)).bg(fill).text_color(fg).child(label)
-            };
+            let button = widgets::dialog_button;
             div()
                 .absolute()
                 .top_0()
@@ -3321,7 +3308,7 @@ impl Render for TopaView {
                 .bg(rgba(0x00000059))
                 .child(
                     div()
-                        .w(px(480.0))
+                        .w(px(440.0))
                         .max_w(gpui::relative(0.92))
                         .p(px(18.0))
                         .flex()
@@ -3347,7 +3334,7 @@ impl Render for TopaView {
                                 .justify_end()
                                 .gap(px(8.0))
                                 .child(
-                                    button("ow-cancel", "취소 (Esc)", t.sel_inactive, t.text).on_click(
+                                    button("ow-cancel", "취소", "Esc", t.sel_inactive, t.text).on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.confirm_overwrite = None;
                                             cx.notify();
@@ -3355,11 +3342,11 @@ impl Render for TopaView {
                                     ),
                                 )
                                 .child(
-                                    button("ow-skip", "건너뛰기 (S)", t.sel_inactive, t.text)
+                                    button("ow-skip", "건너뛰기", "S", t.sel_inactive, t.text)
                                         .on_click(cx.listener(|this, _, _, cx| this.answer_overwrite(false, cx))),
                                 )
                                 .child(
-                                    button("ow-ok", "덮어쓰기 (Enter)", t.accent, rgb(0xffffff))
+                                    button("ow-ok", "덮어쓰기", "Enter", t.accent, rgb(0xffffff))
                                         .on_click(cx.listener(|this, _, _, cx| this.answer_overwrite(true, cx))),
                                 ),
                         ),

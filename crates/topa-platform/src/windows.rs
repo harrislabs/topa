@@ -13,7 +13,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTa
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_EXPLORE, CMF_NORMAL, SEE_MASK_UNICODE, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
+    CMF_EXPLORE, CMF_NORMAL, GCS_VERBW, SEE_MASK_UNICODE, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
     IShellFolder, SHBindToObject, SHBindToParent, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -22,9 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, PM_REMOVE, PeekMessageW,
     SW_SHOWNORMAL, TranslateMessage, WM_INITMENUPOPUP,
 };
-use windows::core::{BOOL, Interface, PCSTR, PCWSTR, PWSTR};
+use windows::core::{BOOL, Interface, PCSTR, PCWSTR, PSTR, PWSTR};
 
-use crate::shell_menu::{FLAG_CHECKED, FLAG_DISABLED, FLAG_SUBMENU, clean_label};
+use crate::shell_menu::{FLAG_CHECKED, FLAG_DISABLED, FLAG_SUBMENU, clean_label, normalize_path};
 
 /// 메뉴 명령 번호의 시작과 끝. 확장들이 이 범위 안에서 번호를 나눠 쓴다.
 const ID_FIRST: u32 = 1;
@@ -32,6 +32,12 @@ const ID_LAST: u32 = 0x7FFF;
 
 /// 호스트 프로세스의 진입점. 종료 코드를 돌려준다.
 pub fn run_shell_host() -> i32 {
+    // 확장 쪽에서 패닉이 나도 앱이 이유를 알 수 있게 표준 출력에도 남긴다.
+    std::panic::set_hook(Box::new(|info| {
+        let msg = clean_label(&format!("호스트 패닉: {info}"));
+        println!("ERR\t{msg}");
+        eprintln!("{msg}");
+    }));
     // SAFETY: 이 스레드를 단일 스레드 아파트(STA)로 한 번 초기화한다. 셸 확장이 요구하는 모델이다.
     if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
         println!("ERR\tCOM 을 초기화하지 못했습니다");
@@ -65,7 +71,7 @@ pub fn run_shell_host() -> i32 {
     let cm3: Option<IContextMenu3> = cm.cast().ok();
     let mut out = String::new();
     // SAFETY: `hmenu` 는 위에서 만든 살아 있는 메뉴다.
-    unsafe { read_menu(hmenu, 0, cm2.as_ref(), cm3.as_ref(), &mut out) };
+    unsafe { read_menu(hmenu, 0, &cm, cm2.as_ref(), cm3.as_ref(), &mut out) };
     out.push_str("END\n");
     {
         let stdout = std::io::stdout();
@@ -110,7 +116,7 @@ impl Drop for Pidl {
 }
 
 fn wide(s: &str) -> Vec<u16> {
-    s.replace('/', "\\").encode_utf16().chain(std::iter::once(0)).collect()
+    normalize_path(s).encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 unsafe fn parse(path: &str) -> Result<Pidl, String> {
@@ -118,7 +124,7 @@ unsafe fn parse(path: &str) -> Result<Pidl, String> {
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     // SAFETY: `w` 는 널 종료 문자열이고 `pidl` 은 출력 포인터다.
     unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) }
-        .map_err(|e| format!("경로를 셸 항목으로 바꾸지 못했습니다: {e}"))?;
+        .map_err(|e| format!("경로를 셸 항목으로 바꾸지 못했습니다({}): {e}", normalize_path(path)))?;
     Ok(Pidl(pidl))
 }
 
@@ -129,9 +135,11 @@ unsafe fn build_menu(dir: Option<&str>, paths: &[String]) -> Result<(IContextMen
         let dir = dir.ok_or("폴더가 지정되지 않았습니다")?;
         // SAFETY: PIDL 은 `keep` 이 살려 둔다.
         let pidl = unsafe { parse(dir)? };
-        let folder: IShellFolder = unsafe { SHBindToObject(None, pidl.0, None) }.map_err(|e| e.to_string())?;
+        let folder: IShellFolder =
+            unsafe { SHBindToObject(None, pidl.0, None) }.map_err(|e| format!("폴더를 열지 못했습니다: {e}"))?;
         keep.push(pidl);
-        unsafe { folder.CreateViewObject(HWND::default()) }.map_err(|e| e.to_string())?
+        unsafe { folder.CreateViewObject(HWND::default()) }
+            .map_err(|e| format!("폴더 메뉴를 만들지 못했습니다: {e}"))?
     } else {
         let mut full: Vec<Pidl> = Vec::new();
         for p in paths {
@@ -144,7 +152,7 @@ unsafe fn build_menu(dir: Option<&str>, paths: &[String]) -> Result<(IContextMen
             let mut last: *mut ITEMIDLIST = std::ptr::null_mut();
             // SAFETY: `last` 는 `pidl` 안쪽을 가리키므로 `full` 이 살아 있는 동안 유효하다.
             let folder: IShellFolder =
-                unsafe { SHBindToParent(pidl.0, Some(&mut last)) }.map_err(|e| e.to_string())?;
+                unsafe { SHBindToParent(pidl.0, Some(&mut last)) }.map_err(|e| format!("상위 폴더를 열지 못했습니다: {e}"))?;
             if parent.is_none() {
                 parent = Some(folder);
             }
@@ -153,15 +161,17 @@ unsafe fn build_menu(dir: Option<&str>, paths: &[String]) -> Result<(IContextMen
         let parent = parent.ok_or("항목이 없습니다")?;
         // SAFETY: `children` 은 같은 부모 폴더의 자식 PIDL 이다.
         let cm = unsafe { parent.GetUIObjectOf::<IContextMenu>(HWND::default(), &children, None) }
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("항목 메뉴를 만들지 못했습니다: {e}"))?;
         keep = full;
         cm
     };
     // SAFETY: 빈 팝업 메뉴를 만들고 확장이 항목을 채우게 한다. 화면에는 띄우지 않는다.
-    let hmenu = unsafe { CreatePopupMenu() }.map_err(|e| e.to_string())?;
+    let hmenu = unsafe { CreatePopupMenu() }.map_err(|e| format!("메뉴를 만들지 못했습니다: {e}"))?;
     let shift = false;
     let flags = CMF_NORMAL | CMF_EXPLORE | if shift { 0x100 } else { 0 };
-    unsafe { cm.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, flags) }.ok().map_err(|e| e.to_string())?;
+    unsafe { cm.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, flags) }
+        .ok()
+        .map_err(|e| format!("메뉴 항목을 채우지 못했습니다: {e}"))?;
     Ok((cm, hmenu, keep))
 }
 
@@ -169,6 +179,7 @@ unsafe fn build_menu(dir: Option<&str>, paths: &[String]) -> Result<(IContextMen
 unsafe fn read_menu(
     hmenu: HMENU,
     depth: usize,
+    cm: &IContextMenu,
     cm2: Option<&IContextMenu2>,
     cm3: Option<&IContextMenu3>,
     out: &mut String,
@@ -212,7 +223,9 @@ unsafe fn read_menu(
         }
         let sub = info.hSubMenu;
         if sub.0.is_null() {
-            out.push_str(&format!("M\t{}\t{depth}\t{flags}\t{}\n", info.wID, clean_label(&label)));
+            // SAFETY: `info.wID` 는 이 메뉴 객체가 방금 알려 준 명령 번호다.
+            let verb = unsafe { verb_of(cm, info.wID) };
+            out.push_str(&format!("M\t{}\t{depth}\t{flags}\t{}\t{}\n", info.wID, clean_label(&verb), clean_label(&label)));
         } else {
             let init = LPARAM(pos as isize);
             let wp = WPARAM(sub.0 as usize);
@@ -226,11 +239,28 @@ unsafe fn read_menu(
                     let _ = cm2.HandleMenuMsg(WM_INITMENUPOPUP, wp, init);
                 }
             }
-            out.push_str(&format!("M\t0\t{depth}\t{}\t{}\n", flags | FLAG_SUBMENU, clean_label(&label)));
+            out.push_str(&format!("M\t0\t{depth}\t{}\t\t{}\n", flags | FLAG_SUBMENU, clean_label(&label)));
             // SAFETY: `sub` 는 부모 메뉴가 소유한 하위 메뉴다.
-            unsafe { read_menu(sub, depth + 1, cm2, cm3, out) };
+            unsafe { read_menu(sub, depth + 1, cm, cm2, cm3, out) };
         }
     }
+}
+
+/// 명령의 동사 이름(`open`, `copy` …). 알려 주지 않는 항목은 빈 문자열.
+unsafe fn verb_of(cm: &IContextMenu, id: u32) -> String {
+    if !(ID_FIRST..=ID_LAST).contains(&id) {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    // SAFETY: `GCS_VERBW` 는 넓은 글자 버퍼를 기대하며, 버퍼 크기를 글자 수로 알려 준다.
+    let ok = unsafe {
+        cm.GetCommandString((id - ID_FIRST) as usize, GCS_VERBW, None, PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32)
+    };
+    if ok.is_err() {
+        return String::new();
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
 }
 
 /// 단축 글자 표시(`&`)와 탭 뒤의 단축키 안내를 지운다.
