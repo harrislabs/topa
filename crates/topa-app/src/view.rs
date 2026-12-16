@@ -237,6 +237,8 @@ struct PendingOverwrite {
 
 /// 확인을 기다리는 삭제.
 struct PendingDelete {
+    /// true 면 휴지통을 거치지 않고 바로 지운다.
+    permanent: bool,
     pane: PaneId,
     entries: Vec<Entry>,
 }
@@ -494,7 +496,7 @@ impl TopaView {
             MenuAction::Copy => self.start_transfer(TransferOp::Copy, None, cx),
             MenuAction::Move => self.start_transfer(TransferOp::Move, None, cx),
             MenuAction::Rename => self.ask_rename(cx),
-            MenuAction::Delete => self.ask_delete(cx),
+            MenuAction::Delete => self.ask_delete(false, cx),
             MenuAction::SelectAll => self.select_all(cx),
         }
         cx.notify();
@@ -640,7 +642,7 @@ impl TopaView {
     }
 
     /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
-    fn ask_delete(&mut self, cx: &mut Context<Self>) {
+    fn ask_delete(&mut self, permanent: bool, cx: &mut Context<Self>) {
         if self.transfer.is_some() {
             return;
         }
@@ -649,7 +651,7 @@ impl TopaView {
         if entries.is_empty() {
             self.notice = Some("삭제할 항목을 먼저 선택하세요".into());
         } else {
-            self.confirm_delete = Some(PendingDelete { pane, entries });
+            self.confirm_delete = Some(PendingDelete { permanent, pane, entries });
         }
         cx.notify();
     }
@@ -686,6 +688,7 @@ impl TopaView {
             };
             Some(to)
         };
+        let permanent = pending.as_ref().is_some_and(|p| p.permanent);
         let entries = pending.map_or_else(|| self.selected_entries(from), |p| p.entries);
         let (false, Some(src_dir)) = (entries.is_empty(), self.pane_location(from)) else {
             self.notice = Some(format!("{verb}할 항목을 먼저 선택하세요"));
@@ -741,6 +744,8 @@ impl TopaView {
 
         // 작업은 백그라운드 스레드에서 하고, 화면은 0.1초마다 진행 상황을 읽어 그린다.
         let registry = self.registry.clone();
+        // 로컬 폴더의 삭제는 기본적으로 휴지통으로 보낸다. 원격은 휴지통이 없어 바로 지운다.
+        let to_trash = op == TransferOp::Delete && !permanent && src_dir.scheme() == "local";
         let done = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(Mutex::new(None));
         {
@@ -757,6 +762,8 @@ impl TopaView {
                         let one = match (op, &dst_dir) {
                             (TransferOp::Copy, Some(dst)) => copy_into(&registry, &src, kind, dst, &progress),
                             (TransferOp::Move, Some(dst)) => move_into(&registry, &src, kind, dst, &progress),
+                            _ if to_trash => topa_platform::move_to_trash(&PathBuf::from(src.path()))
+                                .map_err(topa_core::VfsError::new),
                             _ => delete_tree(&registry, &src, kind, &progress),
                         };
                         if result.is_ok() {
@@ -887,7 +894,12 @@ impl TopaView {
         }
         if self.confirm_delete.is_some() {
             match event.keystroke.key.as_str() {
-                "enter" => self.confirm_delete_now(cx),
+                "enter" => {
+                    if mods.shift && let Some(p) = self.confirm_delete.as_mut() {
+                        p.permanent = true;
+                    }
+                    self.confirm_delete_now(cx)
+                }
                 "escape" => {
                     self.confirm_delete = None;
                     cx.notify();
@@ -915,7 +927,7 @@ impl TopaView {
             "f6" => self.start_transfer(TransferOp::Move, None, cx),
             "f2" => self.ask_rename(cx),
             "f7" => self.ask_new_folder(cx),
-            "f8" | "delete" => self.ask_delete(cx),
+            "f8" | "delete" => self.ask_delete(mods.shift, cx),
             "escape" => self.cancel_copy(cx),
             _ => {}
         }
@@ -1905,6 +1917,8 @@ impl Render for TopaView {
                 .child(self.connect_dialog(form, cx))
         });
         let confirm = self.confirm_delete.as_ref().map(|p| {
+            let trash = !p.permanent
+                && self.pane_location(p.pane).is_some_and(|l| l.scheme() == "local");
             let (title, what) = match p.entries.as_slice() {
                 [e] => (
                     format!("'{}' 삭제", e.name),
@@ -1933,7 +1947,11 @@ impl Render for TopaView {
                         .border_1()
                         .border_color(t.line)
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                        .child(div().text_color(t.text2).child(format!("{what} 지웁니다. 되돌릴 수 없습니다.")))
+                        .child(div().text_color(t.text2).child(if trash {
+                            format!("{what} 휴지통으로 보냅니다. 휴지통에서 되돌릴 수 있습니다.")
+                        } else {
+                            format!("{what} 지웁니다. 되돌릴 수 없습니다.")
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -1952,16 +1970,34 @@ impl Render for TopaView {
                                         }))
                                         .child("취소 (Esc)"),
                                 )
+                                .when(trash, |d| {
+                                    d.child(
+                                        div()
+                                            .id("delete-permanent")
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.sel_inactive)
+                                            .text_color(rgb(ERROR_COLOR))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(p) = this.confirm_delete.as_mut() {
+                                                    p.permanent = true;
+                                                }
+                                                this.confirm_delete_now(cx)
+                                            }))
+                                            .child("영구 삭제 (Shift+Enter)"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("delete-ok")
                                         .px(px(12.0))
                                         .py(px(5.0))
                                         .rounded(px(6.0))
-                                        .bg(rgb(ERROR_COLOR))
+                                        .bg(if trash { t.accent } else { rgb(ERROR_COLOR) })
                                         .text_color(rgb(0xffffff))
                                         .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_now(cx)))
-                                        .child("삭제 (Enter)"),
+                                        .child(if trash { "휴지통으로 (Enter)" } else { "삭제 (Enter)" }),
                                 ),
                         ),
                 )

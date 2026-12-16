@@ -37,6 +37,41 @@ pub fn open_with_default(path: &std::path::Path) -> std::io::Result<()> {
     })
 }
 
+/// 파일이나 폴더를 OS 휴지통으로 보낸다. 되돌릴 수 있는 삭제.
+///
+/// macOS 는 시스템 API, Windows 는 PowerShell 의 휴지통 삭제, 그 밖에는 `gio trash` 를 쓴다.
+pub fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+        let path = path.to_str().ok_or("경로를 문자열로 바꿀 수 없습니다")?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|e| e.localizedDescription().to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::process::Command;
+        let output = if cfg!(windows) {
+            let p = path.to_string_lossy().replace('\'', "''");
+            let method = if path.is_dir() { "DeleteDirectory" } else { "DeleteFile" };
+            let script = format!(
+                "Add-Type -AssemblyName Microsoft.VisualBasic; \
+                 [Microsoft.VisualBasic.FileIO.FileSystem]::{method}('{p}', 'OnlyErrorDialogs', 'SendToRecycleBin')"
+            );
+            Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output()
+        } else {
+            Command::new("gio").arg("trash").arg(path).output()
+        };
+        match output {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 /// 현재 빌드 대상 OS 이름.
 pub fn os_name() -> &'static str {
     if cfg!(windows) {
