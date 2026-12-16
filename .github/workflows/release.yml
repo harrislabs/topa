@@ -55,6 +55,30 @@ jobs:
       - name: Package
         shell: pwsh
         run: scripts/package-windows.ps1
+      - name: Check the exe carries the app icon
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class IconProbe {
+            [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+            public static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+          }
+          "@
+          $exe = (Resolve-Path target/release/topa.exe).Path
+          $n = [IconProbe]::ExtractIconEx($exe, -1, $null, $null, 0)
+          Write-Host "embedded icon groups: $n"
+          if ($n -lt 1) { throw "topa.exe has no embedded icon" }
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+          New-Item -ItemType Directory -Force -Path dist/probe | Out-Null
+          $icon.ToBitmap().Save("dist/probe/exe-icon.png")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-icon-probe
+          path: dist/probe/*.png
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: windows
