@@ -56,16 +56,22 @@ actions.
 
 ## Install
 
-Prebuilt macOS (Apple silicon) disk images are attached to the
-[GitHub releases](../../releases). They are ad-hoc signed but not notarized,
-so macOS will warn on first launch. Open the app with right click → *Open*,
-or run:
+Prebuilt packages are attached to the [GitHub releases](../../releases):
 
-```sh
-xattr -dr com.apple.quarantine /Applications/Topa.app
-```
+- **macOS (Apple silicon):** `topa-<version>-macos-arm64.dmg`. The app is
+  ad-hoc signed but not notarized, so macOS will warn on first launch. Open
+  it with right click → *Open*, or run:
 
-For other platforms, build from source.
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/Topa.app
+  ```
+
+- **Windows (x64):** `topa-<version>-windows-x64.zip`. Unzip it and run
+  `topa.exe`. The executable is not code-signed, so SmartScreen may warn on
+  first launch: choose *More info* → *Run anyway*.
+
+Each file has a matching `.sha256`. Packages are built by GitHub Actions
+from the tagged commit. For other platforms, build from source.
 
 ## Build from source
 

@@ -1,5 +1,8 @@
 //! topa 실행 파일.
 
+// 릴리즈 빌드는 Windows 에서 콘솔 창을 띄우지 않는다.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod preset;
 mod theme;
 mod view;
