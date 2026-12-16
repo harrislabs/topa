@@ -3,6 +3,7 @@
 //! Windows 구현(휴지통, 아이콘·썸네일, 드래그앤드롭, 셸 메뉴 등)을 먼저 채우고,
 //! 다른 OS 는 같은 인터페이스로 뒤따른다.
 
+pub mod icons;
 pub mod local;
 pub mod settings;
 #[cfg(windows)]

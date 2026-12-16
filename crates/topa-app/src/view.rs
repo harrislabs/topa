@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, prelude::*,
+    AnyElement, ClickEvent, Image, ImageFormat, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, MouseMoveEvent, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
     px, rgb, rgba, uniform_list,
 };
 use topa_core::{
@@ -144,7 +144,11 @@ pub struct TopaView {
     sidebar_width: f32,
     /// 사이드바 가장자리를 끌고 있는 중.
     resizing: bool,
+    /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
+    icons: HashMap<String, Arc<Image>>,
 }
+
+const NETWORK_ICON: &str = "<network>";
 
 const SIDEBAR_MIN: f32 = 160.0;
 const SIDEBAR_MAX: f32 = 420.0;
@@ -175,6 +179,17 @@ impl TopaView {
         let sftp = Arc::new(SftpVfs::new());
         registry.register(sftp.clone());
 
+        let mut icons = HashMap::new();
+        let mut keep = |key: String, png: Option<Vec<u8>>| {
+            if let Some(png) = png {
+                icons.insert(key, Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+            }
+        };
+        for d in &dirs {
+            keep(d.to_string_lossy().into_owned(), topa_platform::icons::file_icon_png(d));
+        }
+        keep(NETWORK_ICON.into(), topa_platform::icons::network_icon_png());
+
         let mut view = Self {
             theme,
             preset,
@@ -192,6 +207,7 @@ impl TopaView {
             sidebar_collapsed: saved.sidebar_collapsed,
             sidebar_width: saved.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resizing: false,
+            icons,
         };
         view.apply_preset(preset, cx);
         view
@@ -575,31 +591,38 @@ impl TopaView {
             }
         };
         // 펼치면 "아이콘 + 이름", 접으면 글자가 든 아이콘만 보인다.
-        let item = |id: String, name: String, glyph: String, color: Rgba| {
+        let item = |id: String, name: String, glyph: String, color: Rgba, icon: Option<Arc<Image>>| {
             let base = div().id(id).flex().items_center().rounded(px(6.0)).hover(|d| d.bg(t.sel_inactive));
             if rail {
-                base.justify_center().py(px(4.0)).tooltip({
+                let base = base.justify_center().py(px(4.0)).tooltip({
                     let name = name.clone();
                     move |_, cx| cx.new(|_| Tip(name.clone())).into()
-                }).child(
-                    div()
-                        .w(px(28.0))
-                        .h(px(28.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.0))
-                        .bg(color)
-                        .text_color(rgb(0xffffff))
-                        .text_size(px(if glyph.chars().count() > 1 { 10.0 } else { 13.0 }))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(glyph),
-                )
+                });
+                match icon {
+                    Some(icon) => base.child(img(icon).w(px(30.0)).h(px(30.0))),
+                    None => base.child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.0))
+                            .bg(color)
+                            .text_color(rgb(0xffffff))
+                            .text_size(px(if glyph.chars().count() > 1 { 10.0 } else { 13.0 }))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(glyph),
+                    ),
+                }
             } else {
-                base.gap(px(8.0))
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .child(div().w(px(12.0)).h(px(12.0)).flex_none().rounded(px(3.0)).bg(color))
+                let base = base.gap(px(8.0)).px(px(8.0)).py(px(4.0));
+                let base = match icon {
+                    Some(icon) => base.child(img(icon).w(px(18.0)).h(px(18.0)).flex_none()),
+                    None => base
+                        .child(div().w(px(12.0)).h(px(12.0)).flex_none().rounded(px(3.0)).bg(color)),
+                };
+                base
                     .child(div().flex_1().truncate().child(name))
             }
         };
@@ -612,7 +635,13 @@ impl TopaView {
                 d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             };
             let loc = Location::local(&d.to_string_lossy());
-            favorites = favorites.child(item(format!("fav-{i}"), name.clone(), glyph_of(&name), t.accent).on_click(
+            favorites = favorites.child(item(
+                format!("fav-{i}"),
+                name.clone(),
+                glyph_of(&name),
+                t.accent,
+                self.icons.get(d.to_string_lossy().as_ref()).cloned(),
+            ).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, loc.clone(), cx);
@@ -623,7 +652,7 @@ impl TopaView {
         let mut network = div().flex().flex_col();
         for (i, (authority, root)) in self.ftp.connections().into_iter().enumerate() {
             let label = format!("{} · FTP", authority.rsplit('@').next().unwrap_or(&authority));
-            network = network.child(item(format!("ftp-{i}"), label, "F".into(), rgb(0x2fa84f)).on_click(
+            network = network.child(item(format!("ftp-{i}"), label, "F".into(), rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, root.clone(), cx);
@@ -632,7 +661,7 @@ impl TopaView {
         }
         for (i, (authority, root)) in self.sftp.connections().into_iter().enumerate() {
             let label = format!("{} · SFTP", authority.rsplit('@').next().unwrap_or(&authority));
-            network = network.child(item(format!("sftp-{i}"), label, "S".into(), rgb(0x2fa84f)).on_click(
+            network = network.child(item(format!("sftp-{i}"), label, "S".into(), rgb(0x2fa84f), self.icons.get(NETWORK_ICON).cloned()).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let focus = this.layout.focus();
                     this.navigate(focus, root.clone(), cx);
@@ -640,7 +669,7 @@ impl TopaView {
             ));
         }
         network = network.child(
-            item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), "+".into(), rgb(0xe08a00))
+            item("ftp-new".into(), "새 연결… (FTP·SFTP)".into(), "+".into(), rgb(0xe08a00), None)
                 .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
         );
 
