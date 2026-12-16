@@ -4,15 +4,18 @@
 //! 별도 프로세스(`topa --shell-host`)에서만 부르고, 앱과는 줄 단위 텍스트로 대화한다.
 //!
 //! 앱 → 호스트(표준 입력): `PATH<탭>경로` 를 항목마다 한 줄(없으면 `DIR<탭>폴더` 한 줄:
-//! 폴더 빈 곳의 메뉴), `GO`, 그 뒤 `INVOKE<탭>번호` 또는 `QUIT`.
+//! 폴더 빈 곳의 메뉴), `GO`, 그 뒤 `EXPAND<탭>번호`(하위 메뉴 펼치기, 여러 번 가능)와
+//! `INVOKE<탭>번호` 또는 `QUIT`. `GO` 전에 입력이 닫히면 호스트는 아무 일 없이 끝난다(미리 띄운 호스트).
 //! 호스트 → 앱(표준 출력): 항목마다 `M<탭>번호<탭>깊이<탭>플래그<탭>동사<탭>이름` 또는 `S<탭>깊이`,
-//! 끝은 `END`, 실패는 `ERR<탭>이유`. 하위 메뉴의 항목은 부모 바로 뒤에 깊이를 하나 늘려 나온다.
+//! 소요 시간 기록 `T<탭>이름<탭>밀리초`, 끝은 `END`, 실패는 `ERR<탭>이유`.
+//! 하위 메뉴 줄의 번호는 `EXPAND` 에 쓰는 번호이고, 내용은 `EXPAND` 의 응답(깊이 0 부터)으로 온다.
+//! 하위 메뉴의 항목이 부모 바로 뒤에 깊이를 하나 늘려 나오는 형태도 파서가 받는다.
 //! 플래그: 1 흐림, 2 체크, 4 하위 메뉴 있음.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 /// 메뉴를 읽는 데 기다리는 최대 시간. 넘으면 호스트를 죽이고 포기한다.
@@ -33,6 +36,8 @@ pub struct ShellItem {
     pub disabled: bool,
     pub checked: bool,
     pub separator: bool,
+    /// 하위 메뉴가 있는 항목. `children` 은 펼치기 전에는 비어 있고, 이때 `id` 가 `expand` 에 쓰는 번호다.
+    pub submenu: bool,
     pub children: Vec<ShellItem>,
 }
 
@@ -66,6 +71,7 @@ pub fn parse_menu(lines: impl IntoIterator<Item = String>) -> Result<Vec<ShellIt
                     disabled: flags & FLAG_DISABLED != 0,
                     checked: flags & FLAG_CHECKED != 0,
                     separator: false,
+                    submenu: flags & FLAG_SUBMENU != 0,
                     children: Vec::new(),
                 };
                 if let Some(v) = stack.last_mut() {
@@ -86,6 +92,7 @@ pub fn parse_menu(lines: impl IntoIterator<Item = String>) -> Result<Vec<ShellIt
                         disabled: true,
                         checked: false,
                         separator: true,
+                        submenu: false,
                         children: Vec::new(),
                     });
                 }
@@ -163,17 +170,17 @@ fn fake_host() -> bool {
     cfg!(debug_assertions) && std::env::var_os("TOPA_FAKE_SHELL").is_some()
 }
 
-/// 읽어 둔 셸 메뉴. 호스트 프로세스가 같은 메뉴 객체를 쥐고 기다리므로, 항목을 고르거나 버릴 때까지 산다.
-pub struct ShellMenu {
-    pub items: Vec<ShellItem>,
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
+/// 호스트 프로세스 하나. 입력은 줄 단위로 보내고, 출력은 읽기 스레드가 줄마다 채널에 넣는다.
+struct Host {
+    child: Mutex<Option<Child>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    /// 응답 한 건을 읽는 동안 잡고 있어, 요청이 서로 섞이지 않는다.
+    lines: Mutex<mpsc::Receiver<String>>,
+    stderr: Mutex<mpsc::Receiver<String>>,
 }
 
-impl ShellMenu {
-    /// 호스트를 띄워 `paths` 의 메뉴를 읽는다. `paths` 가 비면 `dir` 폴더의 빈 곳 메뉴.
-    /// 블로킹이므로 백그라운드에서 부른다.
-    pub fn open(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
+impl Host {
+    fn spawn() -> Result<Arc<Self>, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
         cmd.arg("--shell-host").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -183,7 +190,7 @@ impl ShellMenu {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let mut child = cmd.spawn().map_err(|e| format!("셸 메뉴 호스트를 시작하지 못했습니다: {e}"))?;
-        let mut stdin = child.stdin.take().ok_or("호스트 입력을 열지 못했습니다")?;
+        let stdin = child.stdin.take().ok_or("호스트 입력을 열지 못했습니다")?;
         let stdout = child.stdout.take().ok_or("호스트 출력을 열지 못했습니다")?;
         // 호스트가 죽으면서 남긴 말(패닉 메시지 등)을 오류에 덧붙이려고 따로 읽어 둔다.
         let stderr = child.stderr.take();
@@ -195,7 +202,160 @@ impl ShellMenu {
             }
             let _ = err_tx.send(text);
         });
+        // 확장이 멈추면 읽기가 영영 끝나지 않으므로, 읽는 일은 다른 스레드에서 하고 기다리는 쪽이 시간을 잰다.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Arc::new(Self {
+            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(Some(stdin)),
+            lines: Mutex::new(rx),
+            stderr: Mutex::new(err_rx),
+        }))
+    }
 
+    fn alive(&self) -> bool {
+        self.child.lock().ok().and_then(|mut c| c.as_mut().map(|c| matches!(c.try_wait(), Ok(None)))).unwrap_or(false)
+    }
+
+    fn send(&self, text: &str) -> Result<(), String> {
+        let mut guard = self.stdin.lock().map_err(|_| "호스트 입력이 잠겼습니다")?;
+        let stdin = guard.as_mut().ok_or("호스트가 이미 끝났습니다")?;
+        stdin.write_all(text.as_bytes()).and_then(|_| stdin.flush()).map_err(|_| "셸 메뉴 호스트에 요청을 보내지 못했습니다".to_string())
+    }
+
+    fn kill(&self) {
+        if let Some(mut child) = self.child.lock().ok().and_then(|mut c| c.take()) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// `request` 를 보내고 `END`/`ERR` 까지의 응답 줄을 모아 트리로 만든다. 소요 시간 줄(`T`)은 로그에 남긴다.
+    fn query(&self, request: &str, what: &str) -> Result<Vec<ShellItem>, String> {
+        let rx = self.lines.lock().map_err(|_| "호스트 출력이 잠겼습니다")?;
+        let started = std::time::Instant::now();
+        self.send(request)?;
+        let mut lines = Vec::new();
+        loop {
+            let left = QUERY_TIMEOUT.saturating_sub(started.elapsed());
+            match rx.recv_timeout(left) {
+                Ok(line) => {
+                    if let Some(rest) = line.strip_prefix("T\t") {
+                        crate::append_log("shell.log", &format!("{what}: {}", rest.replace('\t', " ")));
+                        continue;
+                    }
+                    let end = line == "END" || line.starts_with("ERR");
+                    lines.push(line);
+                    if end {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    drop(rx);
+                    self.kill();
+                    return Err("셸 메뉴가 10초 안에 준비되지 않아 취소했습니다".into());
+                }
+            }
+        }
+        crate::append_log("shell.log", &format!("{what}: 전체 {}ms", started.elapsed().as_millis()));
+        match parse_menu(lines) {
+            Ok(items) => Ok(items),
+            Err(e) => {
+                drop(rx);
+                self.kill();
+                let detail = self.stderr.lock().ok().and_then(|r| r.recv_timeout(Duration::from_millis(500)).ok()).unwrap_or_default();
+                let detail = detail.trim();
+                if detail.is_empty() { Err(e) } else { Err(format!("{e} ({})", clean_label(detail))) }
+            }
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // 고르지 않고 닫은 경우: 호스트에게 그만두라고 하고 거둔다.
+        let stdin = self.stdin.get_mut().ok().and_then(|s| s.take());
+        let child = self.child.get_mut().ok().and_then(|c| c.take());
+        if let Some(mut stdin) = stdin {
+            let _ = writeln!(stdin, "QUIT");
+            let _ = stdin.flush();
+        }
+        if let Some(mut child) = child {
+            std::thread::spawn(move || {
+                // 말을 안 듣는 호스트는 잠깐 뒤 죽인다.
+                std::thread::sleep(Duration::from_secs(2));
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+/// 요청을 기다리며 미리 띄워 둔 호스트. 우클릭 때 프로세스를 띄우는 시간을 없애려는 것이다.
+static WARM: Mutex<Option<Arc<Host>>> = Mutex::new(None);
+
+/// 호스트를 하나 미리 띄워 둔다(이미 있으면 그대로). 셸 메뉴를 못 쓰는 곳에서는 아무 일도 하지 않는다.
+/// 프로세스를 띄우는 동안 막히지 않게 별도 스레드에서 한다.
+pub fn prewarm() {
+    if !supported() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let Ok(mut warm) = WARM.lock() else { return };
+        if warm.as_ref().is_some_and(|h| h.alive()) {
+            return;
+        }
+        *warm = Host::spawn().ok();
+    });
+}
+
+/// 앱을 끝낼 때: 미리 띄운 호스트를 거둔다(떨어지면서 `QUIT` 을 보낸다).
+pub fn shutdown() {
+    if let Ok(mut warm) = WARM.lock() {
+        *warm = None;
+    }
+}
+
+fn take_host() -> Result<Arc<Host>, String> {
+    let warm = WARM.lock().ok().and_then(|mut w| w.take()).filter(|h| h.alive());
+    // 하나 쓰면 다음 것을 미리 준비한다.
+    prewarm();
+    match warm {
+        Some(h) => Ok(h),
+        None => Host::spawn(),
+    }
+}
+
+/// 읽어 둔 셸 메뉴. 호스트 프로세스가 같은 메뉴 객체를 쥐고 기다리므로, 항목을 고르거나 버릴 때까지 산다.
+pub struct ShellMenu {
+    pub items: Vec<ShellItem>,
+    host: Arc<Host>,
+}
+
+/// 하위 메뉴를 백그라운드에서 펼치려고 `ShellMenu` 의 호스트를 빌려 쓰는 손잡이.
+#[derive(Clone)]
+pub struct ShellHandle(Arc<Host>);
+
+impl ShellHandle {
+    /// 하위 메뉴 줄의 번호(`ShellItem::id`)로 그 하위 메뉴의 항목을 읽는다. 블로킹이므로 백그라운드에서 부른다.
+    pub fn expand(&self, token: u32) -> Result<Vec<ShellItem>, String> {
+        self.0.query(&format!("EXPAND\t{token}\n"), &format!("하위 메뉴 {token}"))
+    }
+}
+
+impl ShellMenu {
+    /// 호스트에 `paths` 의 메뉴를 묻는다(최상위 항목만, 하위 메뉴는 `expand` 로).
+    /// `paths` 가 비면 `dir` 폴더의 빈 곳 메뉴. 블로킹이므로 백그라운드에서 부른다.
+    pub fn open(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
+        let host = take_host()?;
         let mut request = String::new();
         if paths.is_empty() {
             request.push_str(&format!("DIR\t{}\n", clean_label(dir)));
@@ -204,71 +364,23 @@ impl ShellMenu {
             request.push_str(&format!("PATH\t{}\n", clean_label(&p.to_string_lossy())));
         }
         request.push_str("GO\n");
-        if stdin.write_all(request.as_bytes()).and_then(|_| stdin.flush()).is_err() {
-            let _ = child.kill();
-            return Err("셸 메뉴 호스트에 요청을 보내지 못했습니다".into());
-        }
+        let items = host.query(&request, "메뉴 열기")?;
+        Ok(Self { items, host })
+    }
 
-        // 확장이 멈추면 읽기가 영영 끝나지 않으므로 다른 스레드에서 읽고 시간을 잰다.
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut lines = Vec::new();
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let end = line == "END" || line.starts_with("ERR");
-                lines.push(line);
-                if end {
-                    break;
-                }
-            }
-            let _ = tx.send(lines);
-        });
-        match rx.recv_timeout(QUERY_TIMEOUT) {
-            Ok(lines) => match parse_menu(lines) {
-                Ok(items) => Ok(Self { items, child: Some(child), stdin: Some(stdin) }),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let detail = err_rx.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
-                    let detail = detail.trim();
-                    if detail.is_empty() { Err(e) } else { Err(format!("{e} ({})", clean_label(detail))) }
-                }
-            },
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err("셸 메뉴가 10초 안에 준비되지 않아 취소했습니다".into())
-            }
-        }
+    pub fn handle(&self) -> ShellHandle {
+        ShellHandle(self.host.clone())
     }
 
     /// 항목을 실행한다. 호스트는 명령이 끝날 때까지 스스로 살아 있다가 끝난다.
-    pub fn invoke(mut self, id: u32) {
-        if let Some(mut stdin) = self.stdin.take() {
-            let _ = writeln!(stdin, "INVOKE\t{id}");
-            let _ = stdin.flush();
-        }
-        if let Some(mut child) = self.child.take() {
+    pub fn invoke(self, id: u32) {
+        let _ = self.host.send(&format!("INVOKE\t{id}\n"));
+        let stdin = self.host.stdin.lock().ok().and_then(|mut s| s.take());
+        let child = self.host.child.lock().ok().and_then(|mut c| c.take());
+        drop(stdin);
+        if let Some(mut child) = child {
             // 종료 상태만 거둔다. 확장이 오래 걸려도 앱은 기다리지 않는다.
             std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-    }
-}
-
-impl Drop for ShellMenu {
-    fn drop(&mut self) {
-        // 고르지 않고 닫은 경우: 호스트에게 그만두라고 하고 거둔다.
-        if let Some(mut stdin) = self.stdin.take() {
-            let _ = writeln!(stdin, "QUIT");
-            let _ = stdin.flush();
-        }
-        if let Some(mut child) = self.child.take() {
-            std::thread::spawn(move || {
-                // 말을 안 듣는 호스트는 잠깐 뒤 죽인다.
-                std::thread::sleep(Duration::from_secs(2));
-                let _ = child.kill();
                 let _ = child.wait();
             });
         }
@@ -291,17 +403,27 @@ pub fn run_host() -> i32 {
     }
 }
 
-/// 개발용 가짜 호스트: 정해진 메뉴를 내보내고 `INVOKE` 를 받으면 번호를 파일에 남긴다.
+/// 개발용 가짜 호스트: 정해진 메뉴를 내보내고 `EXPAND` 에 하위 메뉴를 주며 `INVOKE` 를 받으면 번호를 파일에 남긴다.
 #[cfg(not(windows))]
 fn run_fake_host() -> i32 {
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
+    let mut got_go = false;
     for line in lines.by_ref() {
-        if line.is_ok_and(|l| l == "GO") {
-            break;
+        match line {
+            Ok(l) if l == "GO" => {
+                got_go = true;
+                break;
+            }
+            Ok(l) if l == "QUIT" => return 0,
+            Ok(_) => {}
+            Err(_) => return 0,
         }
     }
-    let menu = "M\t1\t0\t0\topen\t열기\nM\t2\t0\t0\topenas\t연결 프로그램 선택…\nS\t0\nM\t13\t0\t0\tcut\t잘라내기\nM\t14\t0\t0\tcopy\t복사\nS\t0\nM\t0\t0\t4\t\t보내기\nM\t10\t1\t0\t\t바탕 화면(바로 가기 만들기)\nM\t11\t1\t1\t\t압축(zip) 폴더\nS\t1\nM\t12\t1\t0\t\t메일 받는 사람\nM\t3\t0\t0\t\t압축 풀기\nM\t4\t0\t2\t\t항상 이 앱으로 열기\nS\t0\nM\t15\t0\t0\tdelete\t삭제\nM\t9\t0\t0\tproperties\t속성\nEND\n";
+    if !got_go {
+        return 0;
+    }
+    let menu = "M\t1\t0\t0\topen\t열기\nM\t2\t0\t0\topenas\t연결 프로그램 선택…\nS\t0\nM\t13\t0\t0\tcut\t잘라내기\nM\t14\t0\t0\tcopy\t복사\nS\t0\nM\t0\t0\t4\t\t보내기\nM\t3\t0\t0\t\t압축 풀기\nM\t4\t0\t2\t\t항상 이 앱으로 열기\nS\t0\nM\t15\t0\t0\tdelete\t삭제\nM\t9\t0\t0\tproperties\t속성\nEND\n";
     // 항목이 아주 많을 때의 모양을 시험하려고 늘릴 수 있다.
     let extra: usize = std::env::var("TOPA_FAKE_SHELL_ITEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let menu = if extra == 0 {
@@ -313,14 +435,20 @@ fn run_fake_host() -> i32 {
     print!("{menu}");
     let _ = std::io::stdout().flush();
     for line in lines.map_while(Result::ok) {
-        if let Some(("INVOKE", id)) = line.split_once('\t') {
-            if let Some(path) = std::env::var_os("TOPA_FAKE_SHELL_LOG") {
-                let _ = std::fs::write(path, id);
+        match line.split_once('\t') {
+            Some(("INVOKE", id)) => {
+                if let Some(path) = std::env::var_os("TOPA_FAKE_SHELL_LOG") {
+                    let _ = std::fs::write(path, id);
+                }
+                break;
             }
-            break;
-        }
-        if line == "QUIT" {
-            break;
+            Some(("EXPAND", _)) => {
+                std::thread::sleep(Duration::from_millis(300));
+                print!("M\t10\t0\t0\t\t바탕 화면(바로 가기 만들기)\nM\t11\t0\t1\t\t압축(zip) 폴더\nS\t0\nM\t12\t0\t0\t\t메일 받는 사람\nEND\n");
+                let _ = std::io::stdout().flush();
+            }
+            _ if line == "QUIT" => break,
+            _ => {}
         }
     }
     0
@@ -360,6 +488,17 @@ mod tests {
         assert!(send.children[2].separator);
         assert_eq!(items[3].id, 9);
         assert!(items[3].checked);
+    }
+
+    #[test]
+    fn lazy_submenu_rows_stay_empty_but_marked() {
+        let out = "M\t1\t0\t0\topen\t열기\nM\t0\t0\t4\t\t보내기\nM\t1\t0\t4\t\t연결\nM\t9\t0\t0\t\t속성\nEND";
+        let items = parse_menu(lines(out)).unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(items[1].submenu && items[1].children.is_empty());
+        assert!(items[2].submenu && items[2].id == 1);
+        assert_eq!(items[3].label, "속성");
+        assert!(!items[3].submenu);
     }
 
     #[test]

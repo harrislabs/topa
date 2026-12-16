@@ -46,19 +46,28 @@ pub fn run_shell_host() -> i32 {
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
 
+    // 미리 띄워 둔 호스트는 요청을 기다리다가 앱이 끝나면 `GO` 없이 입력이 닫힌다. 그때는 조용히 끝낸다.
     let mut dir: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
+    let mut got_go = false;
     for line in lines.by_ref() {
-        let Ok(line) = line else { return 1 };
+        let Ok(line) = line else { return 0 };
         match line.split_once('\t') {
             Some(("PATH", p)) => paths.push(p.to_string()),
             Some(("DIR", d)) => dir = Some(d.to_string()),
-            _ if line == "GO" => break,
+            _ if line == "GO" => {
+                got_go = true;
+                break;
+            }
+            _ if line == "QUIT" => return 0,
             _ => {}
         }
     }
+    if !got_go {
+        return 0;
+    }
 
-    eprintln!("셸 호스트 입력: dir={dir:?} paths={paths:?}");
+    let t0 = Instant::now();
     // SAFETY: 아래 함수들은 셸 COM 객체를 다루며, 포인터는 이 호출 안에서만 쓰고 짝을 맞춰 해제한다.
     let query = unsafe { build_menu(dir.as_deref(), &paths) };
     let (cm, hmenu, _pidls) = match query {
@@ -68,11 +77,17 @@ pub fn run_shell_host() -> i32 {
             return 1;
         }
     };
+    let t_query = t0.elapsed();
     let cm2: Option<IContextMenu2> = cm.cast().ok();
     let cm3: Option<IContextMenu3> = cm.cast().ok();
+    // 하위 메뉴는 처음에 펼치지 않는다. 앱이 열 때(`EXPAND`) 그 메뉴만 채운다.
+    let mut subs: Vec<(HMENU, i32)> = Vec::new();
     let mut out = String::new();
     // SAFETY: `hmenu` 는 위에서 만든 살아 있는 메뉴다.
-    unsafe { read_menu(hmenu, 0, &cm, cm2.as_ref(), cm3.as_ref(), &mut out) };
+    unsafe { read_menu(hmenu, &cm, &mut subs, &mut out) };
+    let t_read = t0.elapsed() - t_query;
+    out.push_str(&format!("T\t메뉴 만들기(확장 로드 포함)\t{}\n", t_query.as_millis()));
+    out.push_str(&format!("T\t최상위 항목 읽기\t{}\n", t_read.as_millis()));
     out.push_str("END\n");
     {
         let stdout = std::io::stdout();
@@ -86,12 +101,39 @@ pub fn run_shell_host() -> i32 {
     let mut chosen: Option<u32> = None;
     for line in lines.by_ref() {
         let Ok(line) = line else { break };
-        if let Some(("INVOKE", id)) = line.split_once('\t') {
-            chosen = id.trim().parse().ok();
-            break;
-        }
-        if line == "QUIT" {
-            break;
+        match line.split_once('\t') {
+            Some(("INVOKE", id)) => {
+                chosen = id.trim().parse().ok();
+                break;
+            }
+            Some(("EXPAND", token)) => {
+                let started = Instant::now();
+                let mut out = String::new();
+                if let Some(&(sub, pos)) = token.trim().parse::<usize>().ok().and_then(|t| subs.get(t)) {
+                    // 보내기·연결 프로그램 같은 메뉴는 이 알림을 받아야 내용을 채운다.
+                    // SAFETY: 확장이 구현한 `HandleMenuMsg` 를 부른다. 실패해도 무시한다. `sub` 는 부모 메뉴가 소유한다.
+                    unsafe {
+                        let wp = WPARAM(sub.0 as usize);
+                        let init = LPARAM(pos as isize);
+                        if let Some(cm3) = cm3.as_ref() {
+                            let mut result = windows::Win32::Foundation::LRESULT(0);
+                            let _ = cm3.HandleMenuMsg2(WM_INITMENUPOPUP, wp, init, Some(&mut result));
+                        } else if let Some(cm2) = cm2.as_ref() {
+                            let _ = cm2.HandleMenuMsg(WM_INITMENUPOPUP, wp, init);
+                        }
+                        read_menu(sub, &cm, &mut subs, &mut out);
+                    }
+                }
+                out.push_str(&format!("T\t하위 메뉴 {token} 펼치기\t{}\n", started.elapsed().as_millis()));
+                out.push_str("END\n");
+                let stdout = std::io::stdout();
+                let mut w = stdout.lock();
+                if w.write_all(out.as_bytes()).and_then(|_| w.flush()).is_err() {
+                    break;
+                }
+            }
+            _ if line == "QUIT" => break,
+            _ => {}
         }
     }
     if let Some(id) = chosen {
@@ -188,15 +230,9 @@ unsafe fn build_menu(dir: Option<&str>, paths: &[String]) -> Result<(IContextMen
     Ok((cm, hmenu, keep))
 }
 
-/// 메뉴 항목을 읽어 한 줄씩 `out` 에 적는다. 하위 메뉴는 열릴 때 채워지므로 먼저 열림 알림을 보낸다.
-unsafe fn read_menu(
-    hmenu: HMENU,
-    depth: usize,
-    cm: &IContextMenu,
-    cm2: Option<&IContextMenu2>,
-    cm3: Option<&IContextMenu3>,
-    out: &mut String,
-) {
+/// 메뉴 항목을 읽어 한 줄씩 `out` 에 적는다(깊이는 늘 0). 하위 메뉴 줄은 내용을 펼치지 않고,
+/// `subs` 에 등록한 번호를 id 자리에 적는다. 앱이 `EXPAND<탭>번호` 로 열 때 채운다.
+unsafe fn read_menu(hmenu: HMENU, cm: &IContextMenu, subs: &mut Vec<(HMENU, i32)>, out: &mut String) {
     // SAFETY: `hmenu` 는 살아 있는 메뉴다.
     let count = unsafe { GetMenuItemCount(Some(hmenu)) };
     for pos in 0..count.max(0) {
@@ -211,7 +247,7 @@ unsafe fn read_menu(
             continue;
         }
         if info.fType.0 & MFT_SEPARATOR.0 != 0 {
-            out.push_str(&format!("S\t{depth}\n"));
+            out.push_str("S\t0\n");
             continue;
         }
         let mut buf = vec![0u16; info.cch as usize + 1];
@@ -238,23 +274,11 @@ unsafe fn read_menu(
         if sub.0.is_null() {
             // SAFETY: `info.wID` 는 이 메뉴 객체가 방금 알려 준 명령 번호다.
             let verb = unsafe { verb_of(cm, info.wID) };
-            out.push_str(&format!("M\t{}\t{depth}\t{flags}\t{}\t{}\n", info.wID, clean_label(&verb), clean_label(&label)));
+            out.push_str(&format!("M\t{}\t0\t{flags}\t{}\t{}\n", info.wID, clean_label(&verb), clean_label(&label)));
         } else {
-            let init = LPARAM(pos as isize);
-            let wp = WPARAM(sub.0 as usize);
-            // 보내기·연결 프로그램 같은 메뉴는 이 알림을 받아야 내용을 채운다.
-            // SAFETY: 확장이 구현한 `HandleMenuMsg` 를 부른다. 실패해도 무시한다.
-            unsafe {
-                if let Some(cm3) = cm3 {
-                    let mut result = windows::Win32::Foundation::LRESULT(0);
-                    let _ = cm3.HandleMenuMsg2(WM_INITMENUPOPUP, wp, init, Some(&mut result));
-                } else if let Some(cm2) = cm2 {
-                    let _ = cm2.HandleMenuMsg(WM_INITMENUPOPUP, wp, init);
-                }
-            }
-            out.push_str(&format!("M\t0\t{depth}\t{}\t\t{}\n", flags | FLAG_SUBMENU, clean_label(&label)));
-            // SAFETY: `sub` 는 부모 메뉴가 소유한 하위 메뉴다.
-            unsafe { read_menu(sub, depth + 1, cm, cm2, cm3, out) };
+            let token = subs.len();
+            subs.push((sub, pos));
+            out.push_str(&format!("M\t{token}\t0\t{}\t\t{}\n", flags | FLAG_SUBMENU, clean_label(&label)));
         }
     }
 }

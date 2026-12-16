@@ -473,9 +473,23 @@ struct ShellState {
     error: Option<String>,
     /// 최상위부터 하위 메뉴로 들어간 항목 번호(자식 목록 안의 위치).
     trail: Vec<usize>,
+    /// 하위 메뉴를 호스트에서 읽어 오는 데 쓰는 손잡이.
+    handle: Option<topa_platform::shell_menu::ShellHandle>,
+    /// 읽는 중인 하위 메뉴의 경로(`trail` 과 같은 형태).
+    loading: Option<Vec<usize>>,
 }
 
 impl ShellState {
+    /// `trail` 이 가리키는 항목(하위 메뉴 줄)을 가변으로 찾는다.
+    fn item_at_mut(&mut self, path: &[usize]) -> Option<&mut topa_platform::shell_menu::ShellItem> {
+        let mut items = &mut self.menu.as_mut()?.items;
+        let (last, rest) = path.split_last()?;
+        for &i in rest {
+            items = &mut items.get_mut(i)?.children;
+        }
+        items.get_mut(*last)
+    }
+
     /// 지금 보여 줄 항목들.
     fn current(&self) -> Option<&[topa_platform::shell_menu::ShellItem]> {
         let mut items = self.menu.as_ref()?.items.as_slice();
@@ -839,6 +853,8 @@ const SIDEBAR_COLLAPSE_BELOW: f32 = (SIDEBAR_RAIL + SIDEBAR_MIN) / 2.0;
 
 impl TopaView {
     pub fn new(theme: Theme, cx: &mut Context<Self>) -> Self {
+        // 첫 우클릭이 호스트 프로세스를 띄우느라 느리지 않게 미리 하나 준비해 둔다.
+        topa_platform::shell_menu::prewarm();
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
@@ -1996,6 +2012,7 @@ impl TopaView {
                         Ok(mut menu) => {
                             // 우리 메뉴와 겹치는 항목은 뺀다.
                             menu.items = topa_platform::shell_menu::prune(&menu.items, SHELL_HIDE_VERBS);
+                            state.handle = Some(menu.handle());
                             state.menu = Some(menu);
                         }
                         Err(e) => state.error = Some(e),
@@ -2144,8 +2161,50 @@ impl TopaView {
 
     /// 탐색기 하위 메뉴로 들어간다(`n` 은 지금 보이는 항목들 안의 번호).
     fn drill_shell(&mut self, n: usize, cx: &mut Context<Self>) {
+        let mut expand = None;
         if let Some(s) = self.shell.as_mut() {
             s.trail.push(n);
+            // 아직 펼치지 않은 하위 메뉴면 호스트에 내용을 묻는다.
+            let path = s.trail.clone();
+            if let (Some(handle), Some(item)) = (s.handle.clone(), s.item_at_mut(&path))
+                && item.submenu
+                && item.children.is_empty()
+            {
+                expand = Some((handle, item.id, path));
+            }
+            if let Some((_, _, path)) = &expand {
+                s.loading = Some(path.clone());
+            }
+        }
+        if let Some((handle, token, path)) = expand {
+            let generation = self.shell_gen;
+            cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move { handle.expand(token) }).await;
+                this.update(cx, |this, cx| {
+                    if this.shell_gen != generation {
+                        return;
+                    }
+                    if let Some(s) = this.shell.as_mut() {
+                        if s.loading.as_ref() == Some(&path) {
+                            s.loading = None;
+                        }
+                        match result {
+                            Ok(children) => {
+                                let children = topa_platform::shell_menu::prune(&children, SHELL_HIDE_VERBS);
+                                if let Some(item) = s.item_at_mut(&path) {
+                                    item.children = children;
+                                    // 비어 있으면 다시 묻지 않게 하위 메뉴 표시를 거둔다.
+                                    item.submenu = !item.children.is_empty();
+                                }
+                            }
+                            Err(e) => s.error = Some(e),
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
         }
         if let Some(m) = self.menu.as_mut() {
             m.hover = None;
@@ -2173,7 +2232,7 @@ impl TopaView {
         }
         if let Some(items) = self.shell.as_ref().and_then(|s| s.current()) {
             nav.extend(items.iter().map(|i| {
-                (!i.separator && !i.disabled).then_some(NavItem::Shell { id: i.id, has_sub: !i.children.is_empty() })
+                (!i.separator && !i.disabled).then_some(NavItem::Shell { id: i.id, has_sub: i.submenu })
             }));
         }
         nav
@@ -6053,13 +6112,16 @@ impl Render for TopaView {
                                 .into_any_element(),
                         );
                     }
+                    if items.is_empty() && state.loading.is_some() {
+                        shell_rows.push(note(tr("불러오는 중…").into()).into_any_element());
+                    }
                     let any_checked = items.iter().any(|i| i.checked);
                     for (n, item) in items.iter().enumerate() {
                         if item.separator {
                             shell_rows.push(div().h(px(1.0)).flex_none().mx(px(6.0)).my(px(4.0)).bg(t.line).into_any_element());
                             continue;
                         }
-                        let (id, has_sub, enabled) = (item.id, !item.children.is_empty(), !item.disabled);
+                        let (id, has_sub, enabled) = (item.id, item.submenu, !item.disabled);
                         let pos = shell_base + n;
                         let hl = enabled && m.hover == Some(pos);
                         shell_rows.push(
