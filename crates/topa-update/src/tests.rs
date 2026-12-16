@@ -80,3 +80,22 @@ fn verify_accepts_only_the_signed_bytes_and_key() {
 fn embedded_public_key_is_valid() {
     assert!(PublicKey::decode(PUBLIC_KEY).is_ok());
 }
+
+#[test]
+fn feed_picks_the_newest_release_that_has_a_signature() {
+    let feed = r#"<feed>
+      <entry><link rel="alternate" href="https://github.com/o/r/releases/tag/v0.4.3"/></entry>
+      <entry><link rel="alternate" href="https://github.com/o/r/releases/tag/v0.4.2"/></entry>
+      <entry><link rel="alternate" href="https://github.com/o/r/releases/tag/v0.1.0"/></entry>
+      <entry><link rel="alternate" href="https://github.com/o/r/releases/tag/not-a-version"/></entry>
+    </feed>"#;
+    // 0.4.3 은 서명이 아직 없다 → 0.4.2.
+    let mut signed = |url: &str| !url.contains("v0.4.3");
+    let u = newest_from_feed(feed, &v("0.3.0"), "windows-x64-setup.exe", &mut signed).unwrap();
+    assert_eq!(u.version.to_string(), "0.4.2");
+    assert!(u.file_url.ends_with("/v0.4.2/topa-0.4.2-windows-x64-setup.exe"));
+    assert!(u.sig_url.ends_with(".minisig"));
+    // 이미 최신이면 없음.
+    let mut any = |_: &str| true;
+    assert!(newest_from_feed(feed, &v("0.4.3"), "windows-x64-setup.exe", &mut any).is_none());
+}

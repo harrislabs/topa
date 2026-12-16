@@ -19,7 +19,10 @@ pub use install::{install, relaunch};
 pub use install::install_to;
 pub use version::Version;
 
-/// 릴리즈 목록을 받아 올 주소.
+/// 릴리즈 피드. API 가 아니라 웹 주소라 호출 횟수 제한(403)에 덜 걸리고, 사내망에서도 대개 통한다.
+const FEED_URL: &str = "https://github.com/harrislabs/topa/releases.atom";
+const DOWNLOAD_BASE: &str = "https://github.com/harrislabs/topa/releases/download";
+/// 피드가 막혔을 때 쓰는 릴리즈 목록 API.
 const RELEASES_URL: &str = "https://api.github.com/repos/harrislabs/topa/releases?per_page=10";
 /// 릴리즈 파일 서명을 검증하는 공개키(minisign 형식).
 const PUBLIC_KEY: &str = include_str!("../minisign.pub");
@@ -127,21 +130,74 @@ pub fn newest(json: &str, current: &Version, suffix: &str) -> Result<Option<Upda
     Ok(best)
 }
 
-/// 새 버전이 있는지 확인한다. 이 플랫폼용 파일이 없으면 `None`.
-pub fn check(current: &str) -> Result<Option<Update>, String> {
-    let Some(suffix) = platform_suffix() else { return Ok(None) };
-    let current = Version::parse(current).ok_or("현재 버전을 해석할 수 없음")?;
-    let url = override_var("TOPA_UPDATE_URL").unwrap_or_else(|| RELEASES_URL.to_string());
-    let text = with_agent(|agent| {
+/// 피드에서 `current` 보다 높은 가장 새 버전을 고른다. 서명 파일(`signed(주소)`)이 아직 없는 릴리즈는 건너뛴다.
+pub fn newest_from_feed(
+    feed: &str,
+    current: &Version,
+    suffix: &str,
+    signed: &mut dyn FnMut(&str) -> bool,
+) -> Option<Update> {
+    let mut found: Vec<(Version, String)> = Vec::new();
+    for part in feed.split("/releases/tag/").skip(1) {
+        let tag: String = part.chars().take_while(|c| !matches!(c, '"' | '\'' | '<' | '&' | ' ')).collect();
+        if let Some(v) = Version::parse(&tag)
+            && v > *current
+            && !found.iter().any(|(f, _)| *f == v)
+        {
+            found.push((v, tag));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    for (version, tag) in found {
+        let file_name = format!("topa-{version}-{suffix}");
+        let file_url = format!("{DOWNLOAD_BASE}/{tag}/{file_name}");
+        let sig_url = format!("{file_url}.minisig");
+        if signed(&sig_url) {
+            return Some(Update {
+                version,
+                page_url: format!("https://github.com/harrislabs/topa/releases/tag/{tag}"),
+                file_name,
+                file_url,
+                file_size: 0,
+                sig_url,
+            });
+        }
+    }
+    None
+}
+
+fn get_text(url: &str, accept: &str) -> Result<String, String> {
+    with_agent(|agent| {
         let mut body = agent
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
+            .get(url)
+            .header("Accept", accept)
             .call()
             .map_err(|e| format!("업데이트 확인 실패: {e}"))?
             .into_body();
         body.read_to_string().map_err(|e| format!("업데이트 확인 실패: {e}"))
-    })?;
-    newest(&text, &current, suffix)
+    })
+}
+
+/// 새 버전이 있는지 확인한다. 이 플랫폼용 파일이 없으면 `None`.
+///
+/// 먼저 릴리즈 피드(웹 주소)를 보고, 안 되면 GitHub API 로 다시 시도한다.
+pub fn check(current: &str) -> Result<Option<Update>, String> {
+    let Some(suffix) = platform_suffix() else { return Ok(None) };
+    let current = Version::parse(current).ok_or("현재 버전을 해석할 수 없음")?;
+    if let Some(url) = override_var("TOPA_UPDATE_URL") {
+        return newest(&get_text(&url, "application/vnd.github+json")?, &current, suffix);
+    }
+    let feed_error = match get_text(FEED_URL, "application/atom+xml") {
+        Ok(feed) => {
+            let mut signed = |url: &str| get_text(url, "*/*").is_ok();
+            return Ok(newest_from_feed(&feed, &current, suffix, &mut signed));
+        }
+        Err(e) => e,
+    };
+    match get_text(RELEASES_URL, "application/vnd.github+json") {
+        Ok(json) => newest(&json, &current, suffix),
+        Err(api_error) => Err(format!("{feed_error} / API: {api_error}")),
+    }
 }
 
 /// 파일 내용이 서명과 맞는지 확인한다.
