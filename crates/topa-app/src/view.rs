@@ -301,6 +301,8 @@ pub struct TopaView {
     update: Option<UpdateState>,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
     icons: HashMap<String, Arc<Image>>,
+    /// 타이틀바에 그리는 앱 아이콘.
+    app_icon: Arc<Image>,
     /// 파일 형식별 아이콘. `None` 은 가져오지 못했다는 뜻(대체 그림을 쓴다).
     type_icons: HashMap<String, Option<Arc<Image>>>,
     /// 지금 백그라운드에서 가져오는 중인 형식.
@@ -425,6 +427,12 @@ struct TabCache {
     selection: Selection,
     /// 목록 맨 위에 보이던 행 번호.
     top: usize,
+}
+
+/// 사이드바에서 끌고 있는 즐겨찾기.
+struct DraggedFavorite {
+    index: usize,
+    label: String,
 }
 
 /// 탭 막대에서 끌고 있는 탭.
@@ -552,6 +560,7 @@ impl TopaView {
             check_updates: saved.check_updates,
             update: None,
             icons,
+            app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/app-icon.png").to_vec())),
             type_icons: HashMap::new(),
             type_icons_loading: HashSet::new(),
         };
@@ -1162,6 +1171,16 @@ impl TopaView {
     fn remove_favorite(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.dirs.len() {
             self.dirs.remove(i);
+            self.save_favorites();
+            cx.notify();
+        }
+    }
+
+    /// 끌어다 놓아서 `from` 번 즐겨찾기를 `to` 자리로 옮긴다.
+    fn move_favorite_to(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from < self.dirs.len() && to < self.dirs.len() && from != to {
+            let d = self.dirs.remove(from);
+            self.dirs.insert(to, d);
             self.save_favorites();
             cx.notify();
         }
@@ -1846,7 +1865,7 @@ impl TopaView {
                     .flex()
                     .items_center()
                     .pl(px(left_pad))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("topa")),
+                    .child(img(self.app_icon.clone()).w(px(20.0)).h(px(20.0)).flex_none()),
             );
         #[cfg(not(target_os = "macos"))]
         let bar = {
@@ -2014,6 +2033,7 @@ impl TopaView {
             }
         };
 
+        let accent_soft = t.accent_soft;
         let mut favorites = div().flex().flex_col();
         for (i, d) in self.dirs.iter().enumerate() {
             let name = if *d == self.home {
@@ -2034,6 +2054,11 @@ impl TopaView {
                     let focus = this.layout.focus();
                     this.navigate(focus, loc.clone(), cx);
                 }))
+                .on_drag(DraggedFavorite { index: i, label: name.clone() }, |d, _, _, cx| {
+                    cx.new(|_| TabGhost(d.label.clone()))
+                })
+                .drag_over::<DraggedFavorite>(move |style, _, _, _| style.bg(accent_soft))
+                .on_drop(cx.listener(move |this, d: &DraggedFavorite, _, cx| this.move_favorite_to(d.index, i, cx)))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {

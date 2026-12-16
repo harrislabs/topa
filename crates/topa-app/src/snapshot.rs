@@ -3,7 +3,7 @@
 //!   cargo run -p topa-app --features snapshot   (TOPA_SNAPSHOT=/경로/화면.png)
 //!
 //! `TOPA_SNAPSHOT_KEYS` 에 쉼표로 키 이름을 적으면 찍기 전에 그 키들을 차례로 누른다
-//! (`cmd-l` 처럼 `-` 로 수식키를 붙인다). `TOPA_SNAPSHOT_CLICKS="r:x:y,l:x:y"` 는 그 자리를 우클릭(r)·클릭(l)한다.
+//! (`cmd-l` 처럼 `-` 로 수식키를 붙인다). `TOPA_SNAPSHOT_CLICKS="r:x:y,l:x:y,d:x1:y1:x2:y2"` 는 그 자리를 우클릭(r)·클릭(l)·끌어 놓기(d)한다.
 
 use std::time::Duration;
 
@@ -39,7 +39,42 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
             .unwrap_or_default();
         for click in clicks {
             let mut it = click.split(':');
-            let button = match it.next() {
+            let kind = it.next();
+            if kind == Some("d") {
+                // d:x1:y1:x2:y2 — (x1,y1) 에서 눌러 (x2,y2) 까지 끌어 놓는다.
+                let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+                if let [x1, y1, x2, y2] = n[..] {
+                    let (a, b) = (point(px(x1), px(y1)), point(px(x2), px(y2)));
+                    let mods = Modifiers::default();
+                    let steps: Vec<PlatformInput> = vec![
+                        PlatformInput::MouseMove(MouseMoveEvent { position: a, pressed_button: None, modifiers: mods }),
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: a,
+                            modifiers: mods,
+                            click_count: 1,
+                            first_mouse: false,
+                        }),
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: point(px(x1 + 4.0), px(y1 + 4.0)),
+                            pressed_button: Some(MouseButton::Left),
+                            modifiers: mods,
+                        }),
+                        PlatformInput::MouseMove(MouseMoveEvent { position: b, pressed_button: Some(MouseButton::Left), modifiers: mods }),
+                        PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: b, modifiers: mods, click_count: 1 }),
+                    ];
+                    for ev in steps {
+                        cx.update_window(handle.into(), |_, window, cx| {
+                            window.dispatch_event(ev, cx);
+                            window.draw(cx).clear(cx);
+                        })
+                        .ok();
+                        cx.background_executor().timer(Duration::from_millis(120)).await;
+                    }
+                }
+                continue;
+            }
+            let button = match kind {
                 Some("r") => MouseButton::Right,
                 _ => MouseButton::Left,
             };
