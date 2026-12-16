@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, ClickEvent, Image, ImageFormat, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
     px, rgb, rgba, uniform_list, ScrollStrategy, UniformListScrollHandle,
 };
 use topa_core::{
@@ -155,6 +155,8 @@ pub struct TopaView {
     confirm_delete: Option<PendingDelete>,
     /// 이름 바꾸기 입력 창.
     renaming: Option<Renaming>,
+    /// 우클릭 메뉴.
+    menu: Option<ContextMenu>,
     /// 상태 표시줄에 남기는 마지막 작업 결과.
     notice: Option<String>,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
@@ -191,6 +193,21 @@ struct Selection {
     /// 키보드로 움직이는 쪽 끝. Shift+방향키는 `anchor` 와 `cursor` 사이를 선택한다.
     cursor: usize,
     items: BTreeSet<usize>,
+}
+
+/// 우클릭 메뉴가 열린 위치.
+struct ContextMenu {
+    pos: Point<Pixels>,
+}
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Open,
+    Copy,
+    Move,
+    Rename,
+    Delete,
+    SelectAll,
 }
 
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
@@ -277,6 +294,7 @@ impl TopaView {
             transfer: None,
             confirm_delete: None,
             renaming: None,
+            menu: None,
             notice: None,
             icons,
             type_icons: HashMap::new(),
@@ -400,6 +418,19 @@ impl TopaView {
         {
             self.navigate(pane, loc.join(&entry.name), cx);
         }
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        self.menu = None;
+        match action {
+            MenuAction::Open => self.open_cursor(cx),
+            MenuAction::Copy => self.start_transfer(TransferOp::Copy, None, cx),
+            MenuAction::Move => self.start_transfer(TransferOp::Move, None, cx),
+            MenuAction::Rename => self.ask_rename(cx),
+            MenuAction::Delete => self.ask_delete(cx),
+            MenuAction::SelectAll => self.select_all(cx),
+        }
+        cx.notify();
     }
 
     /// 패널의 모든 항목을 선택한다.
@@ -686,6 +717,13 @@ impl TopaView {
         if self.form.is_some() {
             return;
         }
+        if self.menu.is_some() {
+            if event.keystroke.key == "escape" {
+                self.menu = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.renaming.is_some() {
             self.on_rename_key(event, cx);
             return;
@@ -962,7 +1000,7 @@ impl TopaView {
                     )
                     .child(div().px(px(10.0)).py(px(3.0)).child("아이콘")),
             )
-            .child(div().w(px(1.0)).h(px(18.0)).bg(t.line))
+            .child(div().flex_1())
             .child(icons)
     }
 
@@ -1192,6 +1230,25 @@ impl TopaView {
                     .py(px(3.0))
                     .text_color(row_fg)
                     .when_some(row_bg, |d, bg| d.bg(bg))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.layout.set_focus(id);
+                            let sel = this.selected.entry(id).or_default();
+                            if !sel.items.contains(&i) {
+                                *sel = Selection { anchor: i, cursor: i, items: BTreeSet::from([i]) };
+                            }
+                            // 화면 가장자리에서 메뉴가 잘리지 않게 안쪽으로 당긴다.
+                            let size = window.viewport_size();
+                            let x: f32 = ev.position.x.into();
+                            let y: f32 = ev.position.y.into();
+                            let (w, h): (f32, f32) = (size.width.into(), size.height.into());
+                            this.menu = Some(ContextMenu {
+                                pos: gpui::point(px(x.min(w - 236.0).max(0.0)), px(y.min(h - 210.0).max(0.0))),
+                            });
+                            cx.notify();
+                        }),
+                    )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.layout.set_focus(id);
                         let m = ev.modifiers();
@@ -1653,6 +1710,85 @@ impl Render for TopaView {
                         ),
                 )
         });
+        let menu = self.menu.as_ref().map(|m| {
+            let entries = self.selected_entries(self.layout.focus());
+            let one = entries.len() == 1;
+            let any = !entries.is_empty();
+            let open_ok = one && entries[0].kind == EntryKind::Dir;
+            let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
+            let rows: [Option<(&'static str, &'static str, bool, MenuAction)>; 8] = [
+                Some(("열기", "Enter", open_ok, MenuAction::Open)),
+                None,
+                Some(("복사", "F5", any, MenuAction::Copy)),
+                Some(("이동", "F6", any, MenuAction::Move)),
+                Some(("이름 바꾸기", "F2", one, MenuAction::Rename)),
+                Some(("삭제", "F8", any, MenuAction::Delete)),
+                None,
+                Some(("모두 선택", all_key, true, MenuAction::SelectAll)),
+            ];
+            let mut card = div()
+                .absolute()
+                .left(m.pos.x)
+                .top(m.pos.y)
+                .w(px(220.0))
+                .py(px(5.0))
+                .flex()
+                .flex_col()
+                .rounded(px(8.0))
+                .bg(t.bg)
+                .border_1()
+                .border_color(t.line)
+                .shadow_lg()
+                .text_size(px(13.0))
+                // 메뉴 안쪽 클릭이 바깥 배경으로 새어 닫히지 않게 한다.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+            for (n, row) in rows.into_iter().enumerate() {
+                card = match row {
+                    None => card.child(div().h(px(1.0)).my(px(4.0)).bg(t.line)),
+                    Some((label, key, enabled, action)) => card.child(
+                        div()
+                            .id(("menu-item", n))
+                            .mx(px(4.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(5.0))
+                            .text_color(if enabled { t.text } else { t.text2 })
+                            .when(enabled, |d| {
+                                d.hover(|d| d.bg(t.accent).text_color(rgb(0xffffff)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_menu_action(action, cx)
+                                    }))
+                            })
+                            .child(label)
+                            .child(div().text_size(px(12.0)).opacity(0.7).child(key)),
+                    ),
+                };
+            }
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
+        });
         let rename = self.renaming.as_ref().map(|r| {
             div()
                 .absolute()
@@ -1740,5 +1876,6 @@ impl Render for TopaView {
             .children(dialog)
             .children(confirm)
             .children(rename)
+            .children(menu)
     }
 }
