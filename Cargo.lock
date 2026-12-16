@@ -6486,7 +6486,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "topa-app"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "chrono",
  "embed-resource",
@@ -6502,11 +6502,11 @@ dependencies = [
 
 [[package]]
 name = "topa-core"
-version = "0.4.2"
+version = "0.4.3"
 
 [[package]]
 name = "topa-platform"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "keyring",
  "objc2 0.6.5",
@@ -6518,7 +6518,7 @@ dependencies = [
 
 [[package]]
 name = "topa-remote"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "rand 0.10.5",
  "russh",
@@ -6531,7 +6531,7 @@ dependencies = [
 
 [[package]]
 name = "topa-update"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "minisign",
  "minisign-verify",
