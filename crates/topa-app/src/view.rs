@@ -3322,8 +3322,16 @@ impl TopaView {
         let focused = self.layout.focus() == id;
         let selected = self.selected.get(&id).cloned().unwrap_or_default();
         let col_w = self.col_widths;
-        let (show_modified, show_kind, show_size) =
-            visible_columns(self.pane_widths.get(&id).copied().unwrap_or(600.0), self.show_cols);
+        let pane_w = self.pane_widths.get(&id).copied().unwrap_or(600.0);
+        let (show_modified, show_kind, show_size) = visible_columns(pane_w, self.show_cols);
+        // 이름 칸에 쓸 수 있는 너비의 어림값(아이콘·여백·다른 열을 뺀 값).
+        let name_w = pane_w
+            - 76.0
+            - [(show_modified, 0), (show_kind, 1), (show_size, 2)]
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, i)| self.col_widths[*i])
+                .sum::<f32>();
         range
             .map(|i| {
                 let e = &entries[i];
@@ -3429,7 +3437,7 @@ impl TopaView {
                             .bg(if is_dir { t.folder } else { t.file })
                             .into_any_element(),
                     })
-                    .child(div().flex_1().min_w(px(0.0)).truncate().child(e.name.clone()))
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(middle_ellipsis(&e.name, name_w)))
                     .when(show_modified, |d| {
                         d.child(
                             div()
@@ -4334,6 +4342,42 @@ impl ShowCols {
             Column::Size => self.size = !self.size,
         }
     }
+}
+
+/// 이름이 `width`(px) 안에 안 들어갈 것 같으면 가운데를 `…` 로 줄이고 끝(확장자)을 남긴다.
+/// 글자 폭은 어림값(영문 7px, 한글 등 13px)이라 실제보다 조금 일찍 줄일 수 있다.
+fn middle_ellipsis(name: &str, width: f32) -> String {
+    let w = |c: char| if c.is_ascii() { 7.0 } else { 13.0 };
+    let total: f32 = name.chars().map(w).sum();
+    if total <= width || width < 80.0 {
+        return name.to_string();
+    }
+    let budget = width - 12.0;
+    let chars: Vec<char> = name.chars().collect();
+    // 끝에서 확장자와 앞 몇 글자(전체의 약 1/3, 최소 확장자+3)를 남긴다.
+    let mut tail = 0.0;
+    let mut tail_n = 0;
+    let want = (budget / 3.0).max(60.0);
+    for &c in chars.iter().rev() {
+        if tail + w(c) > want {
+            break;
+        }
+        tail += w(c);
+        tail_n += 1;
+    }
+    let mut head = 0.0;
+    let mut head_n = 0;
+    for &c in &chars {
+        if head + w(c) + tail + 10.0 > budget || head_n + tail_n >= chars.len() {
+            break;
+        }
+        head += w(c);
+        head_n += 1;
+    }
+    if head_n + tail_n >= chars.len() {
+        return name.to_string();
+    }
+    format!("{}…{}", chars[..head_n].iter().collect::<String>(), chars[chars.len() - tail_n..].iter().collect::<String>())
 }
 
 fn human_size(bytes: u64) -> String {
@@ -5357,6 +5401,16 @@ impl Render for TopaView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn middle_ellipsis_keeps_both_ends() {
+        let long = "quarterly-financial-report-final-v2-reviewed.tar.gz";
+        let out = middle_ellipsis(long, 220.0);
+        assert!(out.contains('…') && out.starts_with("quarterly") && out.ends_with(".tar.gz"), "{out}");
+        assert!(out.chars().count() < long.chars().count());
+        assert_eq!(middle_ellipsis("a.txt", 220.0), "a.txt");
+        assert_eq!(middle_ellipsis(long, 40.0), long);
+    }
 
     fn file(name: &str) -> Entry {
         Entry { name: name.into(), kind: EntryKind::File, size: 1, modified: None }
