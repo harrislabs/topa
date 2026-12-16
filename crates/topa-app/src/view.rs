@@ -285,6 +285,8 @@ pub struct TopaView {
     renaming: Option<Renaming>,
     /// 우클릭 메뉴.
     menu: Option<ContextMenu>,
+    /// "추가 옵션 보기"로 읽어 온 셸 메뉴.
+    shell: Option<ShellState>,
     /// 사용자가 켜 둔 열(이름은 항상 보임). 좁은 패널에서는 이와 별개로 더 숨긴다.
     show_cols: ShowCols,
     /// 상태 표시줄에 남기는 마지막 작업 결과.
@@ -349,9 +351,31 @@ enum MenuKind {
     Items,
     /// 열 머리: 열 표시를 켜고 끈다.
     Columns,
+    /// "추가 옵션 보기": OS 셸이 주는 메뉴.
+    Shell,
 }
 
-#[derive(Clone, Copy)]
+/// 읽어 온(또는 읽는 중인) 셸 메뉴와 지금 들어가 있는 하위 메뉴 경로.
+#[derive(Default)]
+struct ShellState {
+    menu: Option<topa_platform::shell_menu::ShellMenu>,
+    error: Option<String>,
+    /// 최상위부터 하위 메뉴로 들어간 항목 번호(자식 목록 안의 위치).
+    trail: Vec<usize>,
+}
+
+impl ShellState {
+    /// 지금 보여 줄 항목들.
+    fn current(&self) -> Option<&[topa_platform::shell_menu::ShellItem]> {
+        let mut items = self.menu.as_ref()?.items.as_slice();
+        for &i in &self.trail {
+            items = items.get(i)?.children.as_slice();
+        }
+        Some(items)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum MenuAction {
     Open,
     NewFolder,
@@ -361,6 +385,7 @@ enum MenuAction {
     Delete,
     SelectAll,
     ToggleColumn(Column),
+    MoreOptions,
 }
 
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
@@ -513,6 +538,7 @@ impl TopaView {
             confirm_overwrite: None,
             overwrite_choice: None,
             menu: None,
+            shell: None,
             show_cols: ShowCols::from_hidden(&saved.hidden_columns),
             notice: None,
             path_edit: None,
@@ -1036,6 +1062,64 @@ impl TopaView {
         });
     }
 
+    /// 우클릭 메뉴를 닫는다. 읽어 둔 셸 메뉴가 있으면 호스트 프로세스도 함께 정리된다.
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.shell = None;
+    }
+
+    /// "추가 옵션 보기": 선택한 항목(없으면 폴더의 빈 곳)의 탐색기 메뉴를 백그라운드에서 읽어 온다.
+    fn open_shell_menu(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let Some(dir) = self.pane_location(pane) else { return };
+        if dir.scheme() != "local" {
+            return;
+        }
+        let paths: Vec<PathBuf> =
+            self.selected_entries(pane).iter().map(|e| PathBuf::from(dir.join(&e.name).path())).collect();
+        let dir = dir.path().to_string();
+        // 메뉴는 그대로 두고 안쪽만 셸 메뉴로 바꾼다.
+        if let Some(m) = self.menu.as_mut() {
+            m.kind = MenuKind::Shell;
+        }
+        self.shell = Some(ShellState::default());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { topa_platform::shell_menu::ShellMenu::open(&dir, &paths) })
+                .await;
+            this.update(cx, |this, cx| {
+                // 기다리는 사이 메뉴가 닫혔으면 결과(와 호스트)를 버린다.
+                if let Some(state) = this.shell.as_mut() {
+                    match result {
+                        Ok(menu) => state.menu = Some(menu),
+                        Err(e) => state.error = Some(e),
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 셸 메뉴의 항목을 실행하고 메뉴를 닫는다. 폴더 내용이 바뀌었을 수 있어 잠시 뒤 다시 읽는다.
+    fn invoke_shell_item(&mut self, id: u32, cx: &mut Context<Self>) {
+        let menu = self.shell.take().and_then(|s| s.menu);
+        self.close_menu();
+        if let Some(menu) = menu {
+            menu.invoke(id);
+            let pane = self.layout.focus();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                this.update(cx, |this, cx| this.load_with(pane, true, cx)).ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     fn hidden_columns(&self) -> Vec<String> {
         let c = self.show_cols;
         [("modified", c.modified), ("kind", c.kind), ("size", c.size)]
@@ -1047,13 +1131,17 @@ impl TopaView {
 
     fn toggle_column(&mut self, col: Column, cx: &mut Context<Self>) {
         self.show_cols.toggle(col);
-        self.menu = None;
+        self.close_menu();
         self.persist();
         cx.notify();
     }
 
     fn run_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
-        self.menu = None;
+        if action == MenuAction::MoreOptions {
+            self.open_shell_menu(cx);
+            return;
+        }
+        self.close_menu();
         match action {
             MenuAction::Open => self.open_cursor(cx),
             MenuAction::NewFolder => self.ask_new_folder(cx),
@@ -1063,6 +1151,7 @@ impl TopaView {
             MenuAction::Delete => self.ask_delete(false, cx),
             MenuAction::SelectAll => self.select_all(cx),
             MenuAction::ToggleColumn(col) => self.toggle_column(col, cx),
+            MenuAction::MoreOptions => {}
         }
         cx.notify();
     }
@@ -1473,7 +1562,7 @@ impl TopaView {
         }
         if self.menu.is_some() {
             if event.keystroke.key == "escape" {
-                self.menu = None;
+                self.close_menu();
                 cx.notify();
             }
             return;
@@ -2791,7 +2880,7 @@ struct ShowCols {
     size: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Column {
     Modified,
     Kind,
@@ -3162,60 +3251,169 @@ impl Render for TopaView {
                     None,
                     Some(("모두 선택", all_key, true, MenuAction::SelectAll, None)),
                 ]);
+                if topa_platform::shell_menu::supported() {
+                    let local = self.pane_location(self.layout.focus()).is_some_and(|l| l.scheme() == "local");
+                    rows.push(None);
+                    rows.push(Some(("추가 옵션 보기", "", local, MenuAction::MoreOptions, None)));
+                }
             }
-            let mut card = div()
-                .absolute()
-                .left(m.pos.x)
-                .top(m.pos.y)
-                .w(px(220.0))
-                .py(px(5.0))
-                .flex()
-                .flex_col()
-                .rounded(px(8.0))
-                .bg(t.bg)
-                .border_1()
-                .border_color(t.line)
-                .shadow_lg()
-                .text_size(px(13.0))
-                // 메뉴 안쪽 클릭이 바깥 배경으로 새어 닫히지 않게 한다.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-            for (n, row) in rows.into_iter().enumerate() {
-                card = match row {
-                    None => card.child(div().h(px(1.0)).my(px(4.0)).bg(t.line)),
-                    Some((label, key, enabled, action, check)) => card.child(
-                        div()
-                            .id(("menu-item", n))
-                            .mx(px(4.0))
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .rounded(px(5.0))
-                            .text_color(if enabled { t.text } else { t.text2 })
-                            .when(enabled, |d| {
-                                d.hover(|d| d.bg(t.accent).text_color(rgb(0xffffff)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_menu_action(action, cx)
-                                    }))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .when_some(check, |d, on| {
-                                        d.child(div().w(px(14.0)).h(px(14.0)).flex_none().when(on, |d| {
-                                            d.child(widgets::icon(Icon::Check, 14.0, if enabled { t.text } else { t.text2 }))
+            let vh: f32 = window.viewport_size().height.into();
+            let card: AnyElement = if m.kind == MenuKind::Shell {
+                let top = f32::from(m.pos.y).min((vh - 500.0).max(8.0));
+                let mut list = div()
+                    .id("shell-menu")
+                    .absolute()
+                    .left(m.pos.x)
+                    .top(px(top))
+                    .w(px(260.0))
+                    .max_h(px(490.0))
+                    .overflow_y_scroll()
+                    .py(px(5.0))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(8.0))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .shadow_lg()
+                    .text_size(px(13.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                let note = |text: String| div().px(px(14.0)).py(px(8.0)).text_color(t.text2).child(text);
+                match self.shell.as_ref() {
+                    None => list = list.child(note("준비되지 않았습니다".into())),
+                    Some(state) if state.error.is_some() => {
+                        list = list.child(note(state.error.clone().unwrap_or_default()));
+                    }
+                    Some(state) => match state.current() {
+                        None => list = list.child(note("탐색기 메뉴를 불러오는 중…".into())),
+                        Some(items) => {
+                            if !state.trail.is_empty() {
+                                list = list.child(
+                                    div()
+                                        .id("shell-back")
+                                        .mx(px(4.0))
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .rounded(px(5.0))
+                                        .hover(|d| d.bg(t.sel_inactive))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(s) = this.shell.as_mut() {
+                                                s.trail.pop();
+                                            }
+                                            cx.notify();
                                         }))
-                                    })
-                                    .child(label),
-                            )
-                            .child(div().text_size(px(12.0)).opacity(0.7).child(key)),
-                    ),
-                };
-            }
+                                        .child(widgets::icon(Icon::ArrowLeft, 12.0, t.text2))
+                                        .child("뒤로"),
+                                );
+                            }
+                            for (n, item) in items.iter().enumerate() {
+                                if item.separator {
+                                    list = list.child(div().h(px(1.0)).my(px(4.0)).bg(t.line));
+                                    continue;
+                                }
+                                let (id, has_sub, enabled) = (item.id, !item.children.is_empty(), !item.disabled);
+                                list = list.child(
+                                    div()
+                                        .id(("shell-item", n))
+                                        .mx(px(4.0))
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(px(5.0))
+                                        .text_color(if enabled { t.text } else { t.text2 })
+                                        .when(enabled, |d| {
+                                            d.hover(|d| d.bg(t.accent).text_color(rgb(0xffffff))).on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if has_sub {
+                                                        if let Some(s) = this.shell.as_mut() {
+                                                            s.trail.push(n);
+                                                        }
+                                                        cx.notify();
+                                                    } else {
+                                                        this.invoke_shell_item(id, cx);
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(div().w(px(14.0)).h(px(14.0)).flex_none().when(item.checked, |d| {
+                                                    d.child(widgets::icon(Icon::Check, 14.0, if enabled { t.text } else { t.text2 }))
+                                                }))
+                                                .child(div().truncate().child(item.label.clone())),
+                                        )
+                                        .when(has_sub, |d| d.child(widgets::icon(Icon::ChevronRight, 12.0, t.text2))),
+                                );
+                            }
+                        }
+                    },
+                }
+                list.into_any_element()
+            } else {
+            let mut card = div()
+                    .absolute()
+                    .left(m.pos.x)
+                    .top(m.pos.y)
+                    .w(px(220.0))
+                    .py(px(5.0))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(8.0))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .shadow_lg()
+                    .text_size(px(13.0))
+                    // 메뉴 안쪽 클릭이 바깥 배경으로 새어 닫히지 않게 한다.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+                for (n, row) in rows.into_iter().enumerate() {
+                    card = match row {
+                        None => card.child(div().h(px(1.0)).my(px(4.0)).bg(t.line)),
+                        Some((label, key, enabled, action, check)) => card.child(
+                            div()
+                                .id(("menu-item", n))
+                                .mx(px(4.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(5.0))
+                                .text_color(if enabled { t.text } else { t.text2 })
+                                .when(enabled, |d| {
+                                    d.hover(|d| d.bg(t.accent).text_color(rgb(0xffffff)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_menu_action(action, cx)
+                                        }))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when_some(check, |d, on| {
+                                            d.child(div().w(px(14.0)).h(px(14.0)).flex_none().when(on, |d| {
+                                                d.child(widgets::icon(Icon::Check, 14.0, if enabled { t.text } else { t.text2 }))
+                                            }))
+                                        })
+                                        .child(label),
+                                )
+                                .child(div().text_size(px(12.0)).opacity(0.7).child(key)),
+                        ),
+                    };
+                }
+                card.into_any_element()
+            };
             div()
                 .absolute()
                 .top_0()
@@ -3224,14 +3422,14 @@ impl Render for TopaView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.menu = None;
+                        this.close_menu();
                         cx.notify();
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, _, _, cx| {
-                        this.menu = None;
+                        this.close_menu();
                         cx.notify();
                     }),
                 )

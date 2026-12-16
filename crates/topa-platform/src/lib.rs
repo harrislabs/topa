@@ -9,6 +9,7 @@ pub mod known_hosts;
 pub mod saved;
 pub mod secrets;
 pub mod settings;
+pub mod shell_menu;
 #[cfg(windows)]
 pub mod windows;
 
