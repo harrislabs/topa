@@ -11,6 +11,12 @@ pub fn file_icon_png(path: &Path) -> Option<Vec<u8>> {
     imp::file_icon_png(path)
 }
 
+/// 파일 형식의 시스템 아이콘 PNG. `file_type` 은 확장자(`txt`, 점 없이)나 형식 식별자
+/// (`public.folder` 같은 UTI) 다. 파일이 실제로 없어도 형식만으로 그린다.
+pub fn type_icon_png(file_type: &str) -> Option<Vec<u8>> {
+    imp::type_icon_png(file_type)
+}
+
 /// 네트워크(서버) 를 나타내는 시스템 아이콘 PNG.
 pub fn network_icon_png() -> Option<Vec<u8>> {
     imp::network_icon_png()
@@ -33,6 +39,12 @@ mod imp {
         let path = NSString::from_str(path.to_str()?);
         let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
         png(&icon)
+    }
+
+    #[allow(deprecated)] // 확장자 문자열로 바로 묻는 API 는 이것뿐이다.
+    pub fn type_icon_png(file_type: &str) -> Option<Vec<u8>> {
+        let ty = NSString::from_str(file_type);
+        png(&NSWorkspace::sharedWorkspace().iconForFileType(&ty))
     }
 
     pub fn network_icon_png() -> Option<Vec<u8>> {
@@ -62,6 +74,10 @@ mod imp {
         None
     }
 
+    pub fn type_icon_png(_: &str) -> Option<Vec<u8>> {
+        None
+    }
+
     pub fn network_icon_png() -> Option<Vec<u8>> {
         None
     }
@@ -76,6 +92,14 @@ mod tests {
         let home = std::env::var_os("HOME").unwrap();
         let png = file_icon_png(Path::new(&home)).expect("아이콘");
         assert_eq!(&png[..4], b"\x89PNG");
+    }
+
+    #[test]
+    fn type_icons_are_pngs() {
+        for ty in ["public.folder", "txt", "public.data"] {
+            let png = type_icon_png(ty).expect(ty);
+            assert_eq!(&png[..4], b"\x89PNG", "{ty}");
+        }
     }
 
     #[test]

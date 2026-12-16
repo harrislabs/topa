@@ -1,6 +1,6 @@
 //! 메인 화면. `topa_core::Layout` 트리를 그대로 GPUI 요소로 그린다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -146,6 +146,10 @@ pub struct TopaView {
     resizing: bool,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
     icons: HashMap<String, Arc<Image>>,
+    /// 파일 형식별 아이콘. `None` 은 가져오지 못했다는 뜻(대체 그림을 쓴다).
+    type_icons: HashMap<String, Option<Arc<Image>>>,
+    /// 지금 백그라운드에서 가져오는 중인 형식.
+    type_icons_loading: HashSet<String>,
 }
 
 const NETWORK_ICON: &str = "<network>";
@@ -208,6 +212,8 @@ impl TopaView {
             sidebar_width: saved.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resizing: false,
             icons,
+            type_icons: HashMap::new(),
+            type_icons_loading: HashSet::new(),
         };
         view.apply_preset(preset, cx);
         view
@@ -735,9 +741,36 @@ impl TopaView {
         }
     }
 
+    /// 형식의 아이콘. 아직 없으면 백그라운드에서 가져오도록 걸어 두고 `None` 을 돌려준다.
+    /// 가져오면 화면을 다시 그리므로, 그동안은 대체 그림이 보인다.
+    fn type_icon(&mut self, key: &str, cx: &mut Context<Self>) -> Option<Arc<Image>> {
+        if let Some(icon) = self.type_icons.get(key) {
+            return icon.clone();
+        }
+        if self.type_icons_loading.insert(key.to_string()) {
+            let key = key.to_string();
+            cx.spawn(async move |this, cx| {
+                let k = key.clone();
+                let png = cx
+                    .background_executor()
+                    .spawn(async move { topa_platform::icons::type_icon_png(&k) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    let icon = png.map(|p| Arc::new(Image::from_bytes(ImageFormat::Png, p)));
+                    this.type_icons_loading.remove(&key);
+                    this.type_icons.insert(key, icon);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        None
+    }
+
     /// 목록의 보이는 범위(`range`)에 해당하는 행들.
     fn rows(
-        &self,
+        &mut self,
         id: PaneId,
         entries: &[Entry],
         range: Range<usize>,
@@ -750,6 +783,7 @@ impl TopaView {
             .map(|i| {
                 let e = &entries[i];
                 let is_dir = e.kind == EntryKind::Dir;
+                let icon = self.type_icon(&type_key(e), cx);
                 let sel = selected == Some(i);
                 let (row_bg, row_fg, meta_fg) = match (sel, focused) {
                     (true, true) => (Some(t.accent), rgb(0xffffff), rgba(0xffffffcc)),
@@ -778,14 +812,17 @@ impl TopaView {
                         }
                         cx.notify();
                     }))
-                    .child(
-                        div()
+                    .child(match icon {
+                        Some(icon) => img(icon).w(px(18.0)).h(px(18.0)).flex_none().into_any_element(),
+                        None => div()
                             .w(px(if is_dir { 14.0 } else { 11.0 }))
                             .h(px(if is_dir { 11.0 } else { 14.0 }))
+                            .mx(px(2.0))
                             .flex_none()
                             .rounded(px(2.0))
-                            .bg(if is_dir { t.folder } else { t.file }),
-                    )
+                            .bg(if is_dir { t.folder } else { t.file })
+                            .into_any_element(),
+                    })
                     .child(div().flex_1().truncate().child(e.name.clone()))
                     .child(
                         div()
@@ -1057,6 +1094,17 @@ impl TopaView {
                         .on_click(cx.listener(|this, _, _, cx| this.submit_form(cx))),
                 ),
         )
+    }
+}
+
+/// 항목의 아이콘 종류. 폴더는 하나, 파일은 확장자별이다.
+fn type_key(e: &Entry) -> String {
+    if e.kind == EntryKind::Dir {
+        return "public.folder".into();
+    }
+    match e.name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_lowercase(),
+        _ => "public.data".into(),
     }
 }
 
