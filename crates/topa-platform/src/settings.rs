@@ -65,6 +65,8 @@ pub struct Settings {
     pub hidden_columns: Vec<String>,
     /// 화면 언어. `system`(OS 설정을 따름), `ko`, `en` 중 하나.
     pub language: String,
+    /// 이름이 `.` 으로 시작하는 숨김 항목을 목록에 보일지.
+    pub show_hidden: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             check_updates: true,
             hidden_columns: Vec::new(),
             language: "system".into(),
+            show_hidden: false,
         }
     }
 }
@@ -98,6 +101,11 @@ impl Settings {
                         if v.is_finite() {
                             s.sidebar_width = v;
                         }
+                    }
+                }
+                "show_hidden" => {
+                    if let Ok(v) = value.parse() {
+                        s.show_hidden = v;
                     }
                 }
                 "check_updates" => {
@@ -130,6 +138,9 @@ impl Settings {
             self.sidebar_collapsed, self.sidebar_width, self.preset, self.check_updates
         );
         out.push_str(&format!("language={}\n", self.language));
+        if self.show_hidden {
+            out.push_str("show_hidden=true\n");
+        }
         if !self.hidden_columns.is_empty() {
             out.push_str(&format!("hidden_columns={}\n", self.hidden_columns.join(",")));
         }
@@ -187,6 +198,7 @@ mod tests {
             check_updates: false,
             hidden_columns: vec!["kind".into(), "size".into()],
             language: "en".into(),
+            show_hidden: true,
         };
         assert_eq!(Settings::parse(&s.render()), s);
     }

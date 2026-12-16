@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClickEvent, Image, ImageFormat, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
@@ -259,6 +259,32 @@ struct PathEdit {
     ed: Edit,
 }
 
+/// 패널 아래 필터 칸에 입력 중인 상태. 이름에 글자가 들어 있는 항목만 남긴다.
+struct FilterEdit {
+    pane: PaneId,
+    ed: Edit,
+}
+
+/// 이름 앞부분을 이어 쳐서 항목을 고르는 입력. 마지막 입력 뒤 1초가 지나면 새로 시작한다.
+struct TypeSelect {
+    text: String,
+    at: Instant,
+}
+
+const TYPE_SELECT_RESET: Duration = Duration::from_millis(1000);
+
+/// 이름에 `query`(대소문자 무시)가 들어 있는 항목만 남긴다.
+fn filter_entries(list: &[Entry], query: &str) -> Vec<Entry> {
+    let q = query.to_lowercase();
+    list.iter().filter(|e| e.name.to_lowercase().contains(&q)).cloned().collect()
+}
+
+/// 이름이 `prefix`(대소문자 무시)로 시작하는 첫 항목의 번호.
+fn find_prefix(list: &[Entry], prefix: &str) -> Option<usize> {
+    let p = prefix.to_lowercase();
+    list.iter().position(|e| e.name.to_lowercase().starts_with(&p))
+}
+
 pub struct TopaView {
     theme: Theme,
     preset: Preset,
@@ -310,6 +336,14 @@ pub struct TopaView {
     /// 상태 표시줄에 남기는 마지막 작업 결과.
     notice: Option<String>,
     path_edit: Option<PathEdit>,
+    /// 패널 아래 필터 칸. 켜져 있는 동안 `data` 에는 걸러진 목록이, `unfiltered` 에는 전체가 있다.
+    filter: Option<FilterEdit>,
+    unfiltered: HashMap<PaneId, Arc<Vec<Entry>>>,
+    type_select: Option<TypeSelect>,
+    /// 이름이 `.` 으로 시작하는 숨김 항목을 보일지.
+    show_hidden: bool,
+    /// 패널별 현재 폴더가 놓인 볼륨의 남은 공간(로컬만).
+    free_space: HashMap<PaneId, u64>,
     /// 패널별 정렬 기준과 방향(true 가 오름차순). 없으면 이름 오름차순.
     sort: HashMap<PaneId, (SortKey, bool)>,
     /// 패널 너비 추정치(화면 폭을 균등 분할). 좁으면 열을 숨기는 데 쓴다.
@@ -427,6 +461,10 @@ enum MenuAction {
     MoveFavorite(usize, i8),
     /// 선택한 항목(없으면 현재 폴더)의 경로를 복사한다.
     CopyPath,
+    /// 포커스 패널 아래에 이름 필터 칸을 연다.
+    Filter,
+    /// 숨김 항목 보기를 켜고 끈다.
+    ToggleHidden,
     /// 경로 상자에 보이는 현재 폴더 경로를 복사한다.
     CopyBarPath,
 }
@@ -593,6 +631,11 @@ impl TopaView {
             show_cols: ShowCols::from_hidden(&saved.hidden_columns),
             notice: None,
             path_edit: None,
+            filter: None,
+            unfiltered: HashMap::new(),
+            type_select: None,
+            show_hidden: saved.show_hidden,
+            free_space: HashMap::new(),
             sort: HashMap::new(),
             pane_widths: HashMap::new(),
             check_updates: saved.check_updates,
@@ -702,6 +745,9 @@ impl TopaView {
         };
         self.preset = preset;
         self.layout = preset.build(Location::local("."));
+        self.filter = None;
+        self.unfiltered.clear();
+        self.free_space.clear();
         self.data.clear();
         self.selected.clear();
         self.tab_cache.clear();
@@ -757,6 +803,7 @@ impl TopaView {
     fn load_with(&mut self, id: PaneId, keep: bool, cx: &mut Context<Self>) {
         let Some(loc) = self.pane_location(id) else { return };
         if !keep {
+            self.clear_filter(id);
             self.selected.remove(&id);
             let handle = self.scrolls.entry(id).or_default().clone();
             handle.scroll_to_item_strict(0, ScrollStrategy::Top);
@@ -769,6 +816,7 @@ impl TopaView {
             self.data.insert(id, PaneData::Loading);
         }
         let (sort_key, ascending) = self.sort.get(&id).copied().unwrap_or((SortKey::Name, true));
+        let show_hidden = self.show_hidden;
         cx.spawn(async move |this, cx| {
             let requested = loc.clone();
             // 목록 조회와 정렬은 백그라운드에서 끝내서, 항목이 많아도 화면 스레드는 막지 않는다.
@@ -776,9 +824,14 @@ impl TopaView {
                 .background_executor()
                 .spawn(async move {
                     let mut list = vfs.list(&requested)?;
-                    list.retain(|e| !e.name.starts_with('.'));
+                    if !show_hidden {
+                        list.retain(|e| !e.name.starts_with('.'));
+                    }
                     listing::sort_entries(&mut list, sort_key, ascending);
-                    Ok::<_, topa_core::VfsError>(list)
+                    let free = (requested.scheme() == "local")
+                        .then(|| topa_platform::free_space(Path::new(requested.path())))
+                        .flatten();
+                    Ok::<_, topa_core::VfsError>((list, free))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -787,7 +840,20 @@ impl TopaView {
                     return;
                 }
                 let state = match result {
-                    Ok(list) => {
+                    Ok((list, free)) => {
+                        match free {
+                            Some(n) => this.free_space.insert(id, n),
+                            None => this.free_space.remove(&id),
+                        };
+                        // 필터가 켜져 있으면 전체 목록은 따로 두고 걸러서 보여 준다.
+                        let list = match this.filter.as_ref().filter(|f| f.pane == id) {
+                            Some(f) => {
+                                let shown = filter_entries(&list, &f.ed.text);
+                                this.unfiltered.insert(id, Arc::new(list));
+                                shown
+                            }
+                            None => list,
+                        };
                         // 선택해 둔 행이 목록 끝을 넘으면 걷어 낸다.
                         if let Some(sel) = this.selected.get_mut(&id) {
                             sel.items.retain(|&i| i < list.len());
@@ -804,6 +870,139 @@ impl TopaView {
             .ok();
         })
         .detach();
+    }
+
+    // ---- 필터 · 타이핑 선택 · 숨김 항목 ----
+
+    /// Cmd/Ctrl+F: 포커스 패널 아래에 필터 칸을 연다. 이미 열려 있으면 그 패널로 옮긴다.
+    fn open_filter(&mut self, cx: &mut Context<Self>) {
+        let id = self.layout.focus();
+        if self.filter.as_ref().is_some_and(|f| f.pane == id) {
+            return;
+        }
+        if let Some(old) = self.filter.as_ref().map(|f| f.pane) {
+            self.clear_filter(old);
+        }
+        let Some(PaneData::Ready(list)) = self.data.get(&id) else { return };
+        self.unfiltered.insert(id, list.clone());
+        self.filter = Some(FilterEdit { pane: id, ed: Edit::new("", false) });
+        self.path_edit = None;
+        self.type_select = None;
+        cx.notify();
+    }
+
+    /// 필터를 닫고 전체 목록을 되살린다. 고른 항목은 이름으로 따라간다. 알림은 부르는 쪽이 한다.
+    fn clear_filter(&mut self, id: PaneId) {
+        if self.filter.as_ref().is_some_and(|f| f.pane == id) {
+            self.filter = None;
+        }
+        let Some(full) = self.unfiltered.remove(&id) else { return };
+        let Some(PaneData::Ready(shown)) = self.data.get(&id) else { return };
+        let chosen: Vec<&str> = self
+            .selected
+            .get(&id)
+            .map(|s| s.items.iter().filter_map(|&i| shown.get(i).map(|e| e.name.as_str())).collect())
+            .unwrap_or_default();
+        let items: BTreeSet<usize> =
+            full.iter().enumerate().filter(|(_, e)| chosen.contains(&e.name.as_str())).map(|(i, _)| i).collect();
+        let cursor = items.iter().next().copied().unwrap_or(0);
+        self.selected.insert(id, Selection { anchor: cursor, cursor, items });
+        if let Some(h) = self.scrolls.get(&id) {
+            h.scroll_to_item(cursor, ScrollStrategy::Nearest);
+        }
+        self.data.insert(id, PaneData::Ready(full));
+    }
+
+    /// 필터 글자가 바뀌었다: 전체 목록에서 다시 걸러 첫 항목을 고른다.
+    fn refilter(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = self.filter.as_ref() else { return };
+        let (id, query) = (f.pane, f.ed.text.clone());
+        let Some(full) = self.unfiltered.get(&id) else { return };
+        let shown = filter_entries(full, &query);
+        let sel = if shown.is_empty() {
+            Selection::default()
+        } else {
+            Selection { anchor: 0, cursor: 0, items: BTreeSet::from([0]) }
+        };
+        self.selected.insert(id, sel);
+        if let Some(h) = self.scrolls.get(&id) {
+            h.scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
+        self.data.insert(id, PaneData::Ready(Arc::new(shown)));
+        cx.notify();
+    }
+
+    /// 필터 칸이 떠 있을 때의 키. 처리했으면 true, 아니면 일반 단축키(방향키·F 키 등)로 넘긴다.
+    fn on_filter_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let mods = &event.keystroke.modifiers;
+        let command = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
+        let key = event.keystroke.key.as_str();
+        match key {
+            "escape" => {
+                if let Some(id) = self.filter.as_ref().map(|f| f.pane) {
+                    self.clear_filter(id);
+                }
+            }
+            "backspace" | "delete" | "left" | "right" | "home" | "end" if !command && !mods.shift => {
+                let Some(f) = self.filter.as_mut() else { return false };
+                if !f.ed.edit_key(key) {
+                    return false;
+                }
+                self.refilter(cx);
+            }
+            "v" if command => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                    && let Some(f) = self.filter.as_mut()
+                {
+                    f.ed.insert(&text.replace(['\r', '\n'], ""), None);
+                }
+                self.refilter(cx);
+            }
+            "f" if command => {}
+            "a" | "c" | "x" if command => return false,
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// 글자를 치면 이름이 그 글자로 시작하는 항목으로 선택을 옮긴다(이어 치면 이어서 찾는다).
+    fn type_select(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = &event.keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt {
+            return;
+        }
+        let Some(ch) = event.keystroke.key_char.as_deref().filter(|c| !c.chars().any(char::is_control)) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut text = match self.type_select.take() {
+            Some(t) if now.duration_since(t.at) < TYPE_SELECT_RESET => t.text,
+            _ => String::new(),
+        };
+        if ch == " " && text.is_empty() {
+            return;
+        }
+        text.push_str(ch);
+        let pane = self.layout.focus();
+        let hit = match self.data.get(&pane) {
+            Some(PaneData::Ready(list)) => find_prefix(list, &text),
+            _ => None,
+        };
+        self.type_select = Some(TypeSelect { text, at: now });
+        if let Some(i) = hit {
+            self.move_cursor(|_, _| i, false, cx);
+        }
+    }
+
+    /// 숨김 항목을 보일지 바꾸고 모든 패널을 다시 읽는다.
+    fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        self.show_hidden = !self.show_hidden;
+        for id in self.layout.pane_ids() {
+            self.load_with(id, true, cx);
+        }
+        self.persist();
+        cx.notify();
     }
 
     /// 활성 탭의 위치를 복제한 새 탭을 만들어 연다.
@@ -869,6 +1068,7 @@ impl TopaView {
 
     /// 보고 있던 탭의 목록·선택·스크롤을 기억해 둔다. 활성 탭을 바꾸기 직전에 부른다.
     fn stash_tab(&mut self, id: PaneId) {
+        self.clear_filter(id);
         let (Some(pane), Some(PaneData::Ready(list))) = (self.layout.pane(id), self.data.get(&id)) else {
             return;
         };
@@ -924,6 +1124,7 @@ impl TopaView {
     fn after_location_change(&mut self, id: PaneId, cx: &mut Context<Self>) {
         self.notice = None;
         self.path_edit = None;
+        self.clear_filter(id);
         self.load(id, cx);
         self.persist();
         cx.notify();
@@ -982,6 +1183,11 @@ impl TopaView {
                 }
             }
             self.data.insert(id, PaneData::Ready(Arc::new(sorted)));
+        }
+        if let Some(full) = self.unfiltered.get_mut(&id) {
+            let mut all = (**full).clone();
+            listing::sort_entries(&mut all, key, ascending);
+            *full = Arc::new(all);
         }
         cx.notify();
     }
@@ -1341,6 +1547,8 @@ impl TopaView {
             MenuAction::ToggleFavorite => self.toggle_favorite(cx),
             MenuAction::RemoveFavorite(i) => self.remove_favorite(i, cx),
             MenuAction::MoveFavorite(i, by) => self.move_favorite(i, by, cx),
+            MenuAction::Filter => self.open_filter(cx),
+            MenuAction::ToggleHidden => self.toggle_hidden(cx),
             MenuAction::CopyPath => self.copy_paths(false, cx),
             MenuAction::CopyBarPath => self.copy_paths(true, cx),
         }
@@ -1501,8 +1709,20 @@ impl TopaView {
         if let Some(r) = self.renaming.as_mut() {
             return Some(&mut r.ed);
         }
+        if self.form.is_none()
+            && let Some(f) = self.filter.as_mut()
+        {
+            return Some(&mut f.ed);
+        }
         let form = self.form.as_mut()?;
         Some(&mut form.fields[form.active].edit)
+    }
+
+    /// 글자를 받는 칸이 필터 칸이면 목록을 다시 거른다.
+    fn refilter_if_editing(&mut self, cx: &mut Context<Self>) {
+        if self.filter.is_some() && self.path_edit.is_none() && self.renaming.is_none() && self.form.is_none() {
+            self.refilter(cx);
+        }
     }
 
     /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
@@ -1766,6 +1986,7 @@ impl TopaView {
             check_updates: self.check_updates,
             language: self.language.clone(),
             hidden_columns: self.hidden_columns(),
+            show_hidden: self.show_hidden,
         };
         if let Err(err) = settings.save() {
             eprintln!("설정을 저장하지 못했습니다: {err}");
@@ -1816,6 +2037,9 @@ impl TopaView {
             self.on_path_key(event, cx);
             return;
         }
+        if self.filter.is_some() && self.confirm_overwrite.is_none() && self.confirm_delete.is_none() && self.on_filter_key(event, cx) {
+            return;
+        }
         if self.confirm_overwrite.is_some() {
             match event.keystroke.key.as_str() {
                 "enter" => self.answer_overwrite(true, cx),
@@ -1856,6 +2080,9 @@ impl TopaView {
                 }
             }
             "l" if command => self.start_path_edit(self.layout.focus(), cx),
+            "f" if command => self.open_filter(cx),
+            "." if command && mods.shift => self.toggle_hidden(cx),
+            "h" if command && !cfg!(target_os = "macos") => self.toggle_hidden(cx),
             "left" if mods.alt => self.go_back(self.layout.focus(), cx),
             "right" if mods.alt => self.go_forward(self.layout.focus(), cx),
             "r" if command => self.refresh(self.layout.focus(), cx),
@@ -1889,7 +2116,7 @@ impl TopaView {
             "f7" => self.ask_new_folder(cx),
             "f8" | "delete" => self.ask_delete(mods.shift, cx),
             "escape" => self.cancel_copy(cx),
-            _ => {}
+            _ => self.type_select(event, cx),
         }
     }
 
@@ -2864,7 +3091,9 @@ impl TopaView {
                 list = list.child(notice(msg.clone(), rgb(ERROR_COLOR)));
             }
             Some(PaneData::Ready(entries)) if entries.is_empty() => {
-                list = list.child(notice(tr("비어 있음").into(), t.text2));
+                // 비어 있음·일치 없음은 목록 한가운데에 옅게 한 줄로 보여 준다.
+                let text = if self.filter.as_ref().is_some_and(|f| f.pane == id) { tr("일치하는 항목 없음") } else { tr("비어 있음") };
+                list = list.child(div().flex_1().flex().items_center().justify_center().text_color(t.text2).child(text));
             }
             Some(PaneData::Ready(entries)) => {
                 // 화면에 보이는 행만 만든다. 10만 개짜리 폴더도 한 화면 분량만 그린다.
@@ -2917,6 +3146,58 @@ impl TopaView {
             .child(tabs)
             .child(nav)
             .child(list)
+            .children(self.filter.as_ref().filter(|f| f.pane == id).map(|f| {
+                let (focus, entity) = (self.main_focus.clone(), cx.entity());
+                let b = utf16_to_byte(&f.ed.text, f.ed.cursor);
+                let shown = match self.data.get(&id) {
+                    Some(PaneData::Ready(l)) => l.len(),
+                    _ => 0,
+                };
+                let total = self.unfiltered.get(&id).map_or(shown, |l| l.len());
+                div()
+                    .id(("filter-bar", id as usize))
+                    .h(px(34.0))
+                    .flex_none()
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .text_size(px(12.0))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, cx| {
+                                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(widgets::icon(Icon::Search, 13.0, t.accent))
+                    .child(if f.ed.text.is_empty() {
+                        div().flex_1().flex().items_center().child(div().w(px(1.0)).h(px(14.0)).bg(t.accent)).child(div().ml(px(2.0)).text_color(t.text2).child(tr("이름 필터")))
+                    } else {
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .child(f.ed.text[..b].to_string())
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
+                            .child(f.ed.text[b..].to_string())
+                    })
+                    .child(div().text_color(t.text2).child(crate::trf!("{shown}/{total}개", shown = shown, total = total)))
+                    .child(
+                        widgets::tool_button(("filter-close", id as usize), t, true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.clear_filter(id);
+                                cx.notify();
+                            }))
+                            .child(widgets::icon(Icon::Close, 12.0, t.text2)),
+                    )
+            }))
             .when(target, |d| {
                 d.child(
                     div()
@@ -3222,6 +3503,11 @@ impl EntityInputHandler for TopaView {
         if let Some(r) = self.renaming.as_ref() {
             return r.ed.marked.clone();
         }
+        if self.form.is_none()
+            && let Some(f) = self.filter.as_ref()
+        {
+            return f.ed.marked.clone();
+        }
         let form = self.form.as_ref()?;
         form.fields[form.active].edit.marked.clone()
     }
@@ -3243,6 +3529,7 @@ impl EntityInputHandler for TopaView {
             e.insert(&text.replace(['\r', '\n'], ""), range);
             e.marked = None;
         }
+        self.refilter_if_editing(cx);
         cx.notify();
     }
 
@@ -3258,6 +3545,7 @@ impl EntityInputHandler for TopaView {
             let placed = e.insert(new_text, range);
             e.marked = (!new_text.is_empty()).then_some(placed);
         }
+        self.refilter_if_editing(cx);
         cx.notify();
     }
 
@@ -3303,7 +3591,29 @@ impl Render for TopaView {
         }
         let focus = self.layout.focus();
         let count = match self.data.get(&focus) {
-            Some(PaneData::Ready(list)) => crate::trf!("{n}개 항목", n = list.len()),
+            Some(PaneData::Ready(list)) => {
+                let mut text = match self.unfiltered.get(&focus) {
+                    Some(full) => crate::trf!("{shown}/{total}개 항목", shown = list.len(), total = full.len()),
+                    None => crate::trf!("{n}개 항목", n = list.len()),
+                };
+                // 선택한 항목 수와 파일 크기 합계(폴더는 크기를 모르므로 합치지 않는다).
+                let chosen = self.selected_entries(focus);
+                if !chosen.is_empty() {
+                    let bytes: u64 = chosen.iter().filter(|e| e.kind != EntryKind::Dir).map(|e| e.size).sum();
+                    let files = chosen.iter().filter(|e| e.kind != EntryKind::Dir).count();
+                    text.push_str(" · ");
+                    text.push_str(&if files > 0 {
+                        crate::trf!("{n}개 선택 ({size})", n = chosen.len(), size = human_size(bytes))
+                    } else {
+                        crate::trf!("{n}개 선택", n = chosen.len())
+                    });
+                }
+                if let Some(free) = self.free_space.get(&focus) {
+                    text.push_str(" · ");
+                    text.push_str(&crate::trf!("여유 {size}", size = human_size(*free)));
+                }
+                text
+            }
             Some(PaneData::Failed(_)) => tr("오류").to_string(),
             _ => tr("불러오는 중").to_string(),
         };
@@ -3322,7 +3632,7 @@ impl Render for TopaView {
         } else if let Some(notice) = &self.notice {
             notice.clone()
         } else {
-            crate::trf!("패널 {panes}개 · 포커스 {focus} · {count}", panes = self.layout.pane_count(), focus = focus + 1, count = count)
+            count
         };
         let update_chip = self.update.as_ref().map(|state| match state {
             UpdateState::Available(u) => div()
@@ -3682,6 +3992,8 @@ impl Render for TopaView {
             let open_ok = one;
             let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
             let copy_path_key = if cfg!(target_os = "macos") { "⇧⌘C" } else { "Ctrl+Shift+C" };
+            let filter_key = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
+            let hidden_key = if cfg!(target_os = "macos") { "⇧⌘." } else { "Ctrl+H" };
             let mut rows: Vec<Option<MenuRow>> = Vec::new();
             if let MenuKind::Favorite(i) = m.kind {
                 let last = self.dirs.len().saturating_sub(1);
@@ -3710,6 +4022,15 @@ impl Render for TopaView {
                     None,
                     Some((tr("모두 선택"), all_key, true, MenuAction::SelectAll, None)),
                     Some((tr("경로 복사"), copy_path_key, true, MenuAction::CopyPath, None)),
+                    None,
+                    Some((tr("이름으로 거르기"), filter_key, true, MenuAction::Filter, None)),
+                    Some((
+                        if self.show_hidden { tr("숨김 파일 숨기기") } else { tr("숨김 파일 보기") },
+                        hidden_key,
+                        true,
+                        MenuAction::ToggleHidden,
+                        None,
+                    )),
                 ]);
                 if let Some(target) = self.favorite_target() {
                     let already = self.dirs.contains(&target);
@@ -4025,5 +4346,31 @@ impl Render for TopaView {
             .children(settings_dialog)
             .children(rename)
             .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str) -> Entry {
+        Entry { name: name.into(), kind: EntryKind::File, size: 1, modified: None }
+    }
+
+    #[test]
+    fn filter_matches_anywhere_ignoring_case() {
+        let list = [file("Report.pdf"), file("notes.txt"), file("REPORT-final.doc")];
+        let names: Vec<_> = filter_entries(&list, "report").into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["Report.pdf", "REPORT-final.doc"]);
+        assert_eq!(filter_entries(&list, "").len(), 3);
+        assert!(filter_entries(&list, "zzz").is_empty());
+    }
+
+    #[test]
+    fn type_select_finds_first_prefix_match() {
+        let list = [file("alpha"), file("Beta"), file("bravo")];
+        assert_eq!(find_prefix(&list, "b"), Some(1));
+        assert_eq!(find_prefix(&list, "br"), Some(2));
+        assert_eq!(find_prefix(&list, "x"), None);
     }
 }

@@ -79,6 +79,27 @@ pub fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// 로컬 경로가 놓인 볼륨의 남은 공간(바이트). 알 수 없으면 `None`.
+/// 지금은 macOS·Linux 만 지원하고 Windows 는 `None` 을 돌려준다.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` 는 NUL 로 끝나는 유효한 문자열이고 `st` 는 쓸 수 있는 구조체다.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        Some(st.f_bavail as u64 * st.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// 현재 빌드 대상 OS 이름.
 pub fn os_name() -> &'static str {
     if cfg!(windows) {
@@ -93,6 +114,13 @@ pub fn os_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn free_space_of_temp_dir_is_known() {
+        assert!(free_space(&std::env::temp_dir()).is_some_and(|n| n > 0));
+        assert!(free_space(std::path::Path::new("/no/such/place")).is_none());
+    }
 
     #[test]
     fn os_name_is_known() {

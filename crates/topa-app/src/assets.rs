@@ -40,6 +40,7 @@ icons! {
     Check => "check",
     Trash => "trash",
     Gear => "gear",
+    Search => "search",
     Sidebar => "sidebar",
     WinMin => "win-min",
     WinMax => "win-max",

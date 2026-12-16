@@ -9,6 +9,9 @@ license.workspace = true
 [dependencies]
 topa-core.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSDictionary", "NSGeometry", "NSFileManager", "NSURL", "NSError", "NSArray"] }
