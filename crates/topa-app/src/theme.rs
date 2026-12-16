@@ -50,11 +50,11 @@ impl Theme {
 
     pub fn dark() -> Self {
         Self {
-            bg: rgb(0x1e1e20),
-            bg_alt: rgb(0x252528),
-            toolbar: rgb(0x2b2b2e),
+            bg: rgb(0x2a2a2e),
+            bg_alt: rgb(0x303034),
+            toolbar: rgb(0x323236),
             sidebar: rgb(0x262628),
-            gap: rgb(0x262628),
+            gap: rgb(0x161618),
             text: rgb(0xf2f2f4),
             text2: rgb(0x9a9aa1),
             line: rgb(0x38383c),
@@ -64,9 +64,9 @@ impl Theme {
             press: rgb(0x4c4c52),
             folder: rgb(0x4d97e6),
             file: rgb(0x5a5a60),
-            bg_dim: rgb(0x19191b),
-            bg_alt_dim: rgb(0x202023),
-            toolbar_dim: rgb(0x232326),
+            bg_dim: rgb(0x1e1e21),
+            bg_alt_dim: rgb(0x242427),
+            toolbar_dim: rgb(0x28282b),
         }
     }
 

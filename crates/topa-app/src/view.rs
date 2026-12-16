@@ -4659,7 +4659,7 @@ impl TopaView {
             .shadow_sm()
             .bg(t.bg)
             .border_1()
-            .border_color(if active_pane { t.accent } else { t.line })
+            .border_color(t.line)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
