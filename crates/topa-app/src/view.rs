@@ -315,6 +315,7 @@ pub struct TopaView {
     /// 패널 분할선을 끄는 중.
     split_drag: Option<SplitDrag>,
     palette: Option<Palette>,
+    undo: Vec<UndoOp>,
     /// 상태 표시줄 위에 전송 작업 목록을 펼쳐 둔 상태.
     transfer_panel: bool,
     /// 열 너비(수정한 날짜·유형·크기)와 열 경계를 끄는 중인 상태 `(열, 시작 x, 시작 너비)`.
@@ -516,7 +517,21 @@ enum MenuAction {
     Palette,
     Help,
     ToggleTransfers,
+    Undo,
 }
+
+/// 되돌릴 수 있는 작업. 되돌릴 방법이 없는 것(휴지통 삭제, 영구 삭제, 덮어쓴 항목)은 담지 않는다.
+enum UndoOp {
+    Rename { dir: Location, from: String, to: String },
+    NewFolder { path: Location },
+    /// 복사로 새로 생긴 항목들.
+    Copy { created: Vec<(Location, EntryKind)> },
+    /// 옮긴 항목들: (옮겨진 위치, 원래 폴더, 종류).
+    Move { moved: Vec<(Location, Location, EntryKind)> },
+}
+
+/// 되돌리기 목록에 남겨 두는 작업 수.
+const UNDO_KEPT: usize = 20;
 
 /// 명령 팔레트·단축키 도움말에 나오는 명령. 이름은 문구 표의 키이고 단축키는 OS 에 맞춰 둘 중 하나를 쓴다.
 struct Command {
@@ -562,6 +577,7 @@ fn commands() -> Vec<Command> {
         c("삭제", "⌘⌫", "Delete", Delete),
         c("경로 복사", "⇧⌘C", "Ctrl+Shift+C", CopyPath),
         c("사이드바 접기/펼치기", "⌘B", "Ctrl+B", ToggleSidebar),
+        c("실행 취소", "⌘Z", "Ctrl+Z", Undo),
         c("전송 작업 보기/숨기기", "", "", ToggleTransfers),
         c("명령 팔레트", "⇧⌘P", "Ctrl+Shift+P", Palette),
         c("단축키 도움말", "⌘/", "Ctrl+/", Help),
@@ -767,6 +783,7 @@ impl TopaView {
             resizing: false,
             split_drag: None,
             palette: None,
+            undo: Vec::new(),
             transfer_panel: false,
             col_widths: saved.column_widths.map(|w| w.clamp(COL_MIN, COL_MAX)),
             col_drag: None,
@@ -1979,6 +1996,7 @@ impl TopaView {
             MenuAction::MirrorPane => self.mirror_to_other_pane(cx),
             MenuAction::ToggleSidebar => self.toggle_sidebar(cx),
             MenuAction::EditPath => self.start_path_edit(self.layout.focus(), cx),
+            MenuAction::Undo => self.undo(cx),
             MenuAction::ToggleTransfers => {
                 self.transfer_panel = !self.transfer_panel;
                 cx.notify();
@@ -2083,6 +2101,7 @@ impl TopaView {
         let (from, to) = (dir.join(&r.old), dir.join(&new_name));
         let Some(vfs) = self.registry.get(&dir) else { return };
         let pane = r.pane;
+        let made = to.clone();
         if r.create {
             cx.spawn(async move |this, cx| {
                 let result = cx
@@ -2091,7 +2110,10 @@ impl TopaView {
                     .await;
                 this.update(cx, |this, cx| {
                     this.notice = Some(match result {
-                        Ok(()) => crate::trf!("새 폴더: {name}", name = new_name),
+                        Ok(()) => {
+                            this.push_undo(UndoOp::NewFolder { path: made });
+                            crate::trf!("새 폴더: {name}", name = new_name)
+                        }
                         Err(err) => crate::trf!("새 폴더 만들기 실패: {err}", err = err),
                     });
                     if this.pane_location(pane).as_ref() == Some(&dir) {
@@ -2112,7 +2134,10 @@ impl TopaView {
                 .await;
             this.update(cx, |this, cx| {
                 this.notice = Some(match result {
-                    Ok(()) => crate::trf!("이름 바꿈: {old} → {new}", old = r.old, new = new_name),
+                    Ok(()) => {
+                        this.push_undo(UndoOp::Rename { dir: dir.clone(), from: r.old.clone(), to: new_name.clone() });
+                        crate::trf!("이름 바꿈: {old} → {new}", old = r.old, new = new_name)
+                    }
                     Err(err) => crate::trf!("이름 바꾸기 실패: {err}", err = err),
                 });
                 if this.pane_location(pane).as_ref() == Some(&dir) {
@@ -2417,7 +2442,9 @@ impl TopaView {
         let to_trash = op == TransferOp::Delete && !permanent && src_dir.scheme() == "local";
         let done = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(Mutex::new(None));
+        let undo_slot: Arc<Mutex<Option<UndoOp>>> = Arc::new(Mutex::new(None));
         {
+            let undo_slot = undo_slot.clone();
             let (progress, done, outcome) = (progress.clone(), done.clone(), outcome.clone());
             let dst_dir = dst_dir.clone();
             let src_dir = src_dir.clone();
@@ -2426,6 +2453,10 @@ impl TopaView {
                     // 항목을 차례로 처리한다. 하나가 실패해도 나머지는 계속하고(취소 제외),
                     // 처음 만난 오류를 결과로 남긴다.
                     let mut result = Ok(());
+                    // 되돌릴 수 있게, 시작 전에 대상 폴더에 이미 있던 이름을 알아 둔다.
+                    let existing: Option<HashSet<String>> = dst_dir.as_ref().and_then(|d| {
+                        registry.get(d)?.list(d).ok().map(|l| l.into_iter().map(|e| e.name).collect())
+                    });
                     for entry in &entries {
                         let (src, kind) = (src_dir.join(&entry.name), entry.kind);
                         let one = match (op, &dst_dir) {
@@ -2442,6 +2473,19 @@ impl TopaView {
                             break;
                         }
                     }
+                    if let (Ok(()), false, Some(existing), Some(dst)) = (&result, progress.cancelled(), existing, dst_dir.as_ref()) {
+                        let fresh: Vec<&Entry> = entries.iter().filter(|e| !existing.contains(&e.name)).collect();
+                        let op_undo = match op {
+                            TransferOp::Copy if !fresh.is_empty() => {
+                                Some(UndoOp::Copy { created: fresh.iter().map(|e| (dst.join(&e.name), e.kind)).collect() })
+                            }
+                            TransferOp::Move if !fresh.is_empty() => Some(UndoOp::Move {
+                                moved: fresh.iter().map(|e| (dst.join(&e.name), src_dir.clone(), e.kind)).collect(),
+                            }),
+                            _ => None,
+                        };
+                        *undo_slot.lock().expect("되돌리기 잠금") = op_undo;
+                    }
                     *outcome.lock().expect("결과 잠금") = Some(result);
                     done.store(true, Ordering::Release);
                 })
@@ -2455,7 +2499,11 @@ impl TopaView {
                 }
             }
             let result = outcome.lock().expect("결과 잠금").take().expect("결과");
+            let recorded = undo_slot.lock().expect("되돌리기 잠금").take();
             this.update(cx, |this, cx| {
+                if let Some(op) = recorded {
+                    this.push_undo(op);
+                }
                 let p = this.transfer.take().map(|t| (t.label, t.progress));
                 if let Some((label, p)) = p {
                     let (files, skipped) =
@@ -2497,6 +2545,79 @@ impl TopaView {
         })
         .detach();
         cx.notify();
+    }
+
+    fn push_undo(&mut self, op: UndoOp) {
+        self.undo.push(op);
+        if self.undo.len() > UNDO_KEPT {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Cmd/Ctrl+Z: 가장 최근에 한 이름 바꾸기·새 폴더·복사·이동을 되돌린다.
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.transfer.is_some() {
+            self.notice = Some(tr("전송이 끝난 뒤에 되돌릴 수 있습니다").into());
+            cx.notify();
+            return;
+        }
+        let Some(op) = self.undo.pop() else {
+            self.notice = Some(tr("되돌릴 작업이 없습니다").into());
+            cx.notify();
+            return;
+        };
+        let registry = self.registry.clone();
+        let what = match &op {
+            UndoOp::Rename { .. } => tr("이름 바꾸기"),
+            UndoOp::NewFolder { .. } => tr("새 폴더"),
+            UndoOp::Copy { .. } => tr("복사"),
+            UndoOp::Move { .. } => tr("이동"),
+        };
+        self.notice = Some(crate::trf!("되돌리는 중: {what}", what = what));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let progress = Progress::default();
+                    match op {
+                        UndoOp::Rename { dir, from, to } => {
+                            let vfs = registry.get(&dir).ok_or_else(|| topa_core::VfsError::new("저장소를 찾을 수 없습니다"))?;
+                            vfs.rename(&dir.join(&to), &dir.join(&from))
+                        }
+                        UndoOp::NewFolder { path } => {
+                            let vfs = registry.get(&path).ok_or_else(|| topa_core::VfsError::new("저장소를 찾을 수 없습니다"))?;
+                            // 비어 있을 때만 지운다. 그 사이 안에 넣은 것은 건드리지 않는다.
+                            vfs.remove_dir(&path)
+                        }
+                        UndoOp::Copy { created } => {
+                            for (loc, kind) in &created {
+                                delete_tree(&registry, loc, *kind, &progress)?;
+                            }
+                            Ok(())
+                        }
+                        UndoOp::Move { moved } => {
+                            for (loc, back_to, kind) in &moved {
+                                move_into(&registry, loc, *kind, back_to, &progress)?;
+                            }
+                            Ok(())
+                        }
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.notice = Some(match result {
+                    Ok(()) => crate::trf!("되돌림: {what}", what = what),
+                    Err(err) => crate::trf!("되돌리지 못했습니다: {err}", err = err),
+                });
+                for pane in this.layout.pane_ids() {
+                    this.load(pane, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn cancel_copy(&mut self, cx: &mut Context<Self>) {
@@ -2674,6 +2795,7 @@ impl TopaView {
                 self.focus_pane(Err(key.parse::<usize>().unwrap_or(1) - 1), cx)
             }
             "u" if command => self.swap_panes(cx),
+            "z" if command => self.undo(cx),
             "p" if command && mods.shift => self.open_palette(false, cx),
             "/" if command => self.open_palette(true, cx),
             "f1" => self.open_palette(true, cx),
