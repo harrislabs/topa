@@ -828,6 +828,9 @@ struct ActiveTransfer {
     total: Option<u64>,
 }
 
+/// 분할된 패널 사이 구분선 두께. 크기 조절 손잡이(`SPLIT_HANDLE`)는 이 선 위에 걸친다.
+const SPLIT_GAP: f32 = 1.0;
+const SPLIT_HANDLE: f32 = 6.0;
 const SIDEBAR_MIN: f32 = 160.0;
 const SIDEBAR_MAX: f32 = 420.0;
 const SIDEBAR_RAIL: f32 = 52.0;
@@ -3844,7 +3847,7 @@ impl TopaView {
             LayoutNode::Split { axis, children } => {
                 let t = self.theme;
                 let axis = *axis;
-                let mut d = div().relative().flex().size_full().gap(px(6.0)).bg(t.gap);
+                let mut d = div().relative().flex().size_full().gap(px(SPLIT_GAP)).bg(t.line);
                 d = match axis {
                     Axis::Horizontal => d.flex_row(),
                     Axis::Vertical => d.flex_col(),
@@ -3875,8 +3878,8 @@ impl TopaView {
                         let (path, weights) = (path.to_vec(), weights.clone());
                         let handle = div().id(("split", hash_path(&path, i))).absolute();
                         let handle = match axis {
-                            Axis::Horizontal => handle.top_0().bottom_0().right(px(-6.0)).w(px(6.0)).cursor_col_resize(),
-                            Axis::Vertical => handle.left_0().right_0().bottom(px(-6.0)).h(px(6.0)).cursor_row_resize(),
+                            Axis::Horizontal => handle.top_0().bottom_0().right(px(-(SPLIT_HANDLE + SPLIT_GAP) / 2.0)).w(px(SPLIT_HANDLE)).cursor_col_resize(),
+                            Axis::Vertical => handle.left_0().right_0().bottom(px(-(SPLIT_HANDLE + SPLIT_GAP) / 2.0)).h(px(SPLIT_HANDLE)).cursor_row_resize(),
                         };
                         item = item.child(
                             handle
@@ -3888,7 +3891,7 @@ impl TopaView {
                                         let total = if axis == Axis::Horizontal { w } else { h };
                                         let sum: f32 = weights.iter().sum::<f32>().max(0.01);
                                         let pair = weights[i] + weights[i + 1];
-                                        let avail = total - 6.0 * (weights.len() as f32 - 1.0);
+                                        let avail = total - SPLIT_GAP * (weights.len() as f32 - 1.0);
                                         let pos = if axis == Axis::Horizontal { e.position.x } else { e.position.y };
                                         if e.click_count >= 2 {
                                             this.layout.set_split_weights(&path, &vec![1.0; weights.len()]);
@@ -4242,7 +4245,6 @@ impl TopaView {
                 .pl(px(10.0))
                 // 닫기 버튼이 없을 때(탭이 하나)는 왼쪽과 같은 여백을 둔다.
                 .pr(px(if many { 4.0 } else { 10.0 }))
-                .rounded_t(px(8.0))
                 .cursor_pointer()
                 .when(active, |d| {
                     d.bg(t.bg).text_color(t.text).when(active_pane, |d| d.font_weight(FontWeight::SEMIBOLD).border_t_2().border_color(t.accent))
@@ -4684,19 +4686,17 @@ impl TopaView {
             }
         }
 
-        // 패널은 배경에서 살짝 떠 있는 둥근 카드다. 포커스는 테두리 색으로만 알려서 크기가 흔들리지 않는다.
+        // 패널은 플랫하다(모서리·그림자 없음). 테두리는 파일을 끌어 올렸을 때만 accent 로 보이고, 평소엔 면색과 같다.
         div()
             .id(("pane", id as usize))
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .rounded(px(10.0))
             .overflow_hidden()
-            .shadow_sm()
             .bg(t.bg)
             .border_1()
-            .border_color(t.line)
+            .border_color(t.bg)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -6280,7 +6280,7 @@ impl Render for TopaView {
                     .min_h(px(0.0))
                     .flex()
                     .child(self.sidebar(cx))
-                    .child(div().flex_1().min_w(px(0.0)).p(px(6.0)).bg(t.gap).child(root)),
+                    .child(div().flex_1().min_w(px(0.0)).bg(t.bg).child(root)),
             )
             .child(
                 div()
