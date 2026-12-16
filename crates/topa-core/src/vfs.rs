@@ -215,11 +215,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn local_join_and_parent() {
         let loc = Location::local("/Users/a");
         assert_eq!(loc.join("b").path(), "/Users/a/b");
         assert_eq!(loc.parent().unwrap().path(), "/Users");
         assert_eq!(Location::local("/").parent(), None);
+        assert_eq!(loc.display_name(), "a");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn local_join_and_parent() {
+        let loc = Location::local("C:\\Users\\a");
+        assert_eq!(loc.join("b").path(), "C:\\Users\\a\\b");
+        assert_eq!(loc.parent().unwrap().path(), "C:\\Users");
+        assert_eq!(Location::local("C:\\").parent(), None);
         assert_eq!(loc.display_name(), "a");
     }
 
