@@ -3976,7 +3976,7 @@ impl TopaView {
                 let sel = selected.items.contains(&i);
                 let (row_bg, row_fg, meta_fg) = match (sel, active) {
                     (true, true) => (Some(t.accent), rgb(0xffffff), rgba(0xffffffcc)),
-                    (true, false) => (Some(t.sel_inactive), t.text, t.text2),
+                    (true, false) => (Some(t.sel_dim), t.text, t.text2),
                     _ if i % 2 == 1 => (Some(t.bg_alt), t.text, t.text2),
                     _ => (None, t.text, t.text2),
                 };
