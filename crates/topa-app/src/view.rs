@@ -632,6 +632,18 @@ impl TopaView {
         }
     }
 
+    /// 폴더를 새 탭에서 연다. 폴더가 아니면 아무것도 하지 않는다.
+    fn open_in_new_tab(&mut self, pane: PaneId, dir: &Location, entry: &Entry, cx: &mut Context<Self>) {
+        if entry.kind != EntryKind::Dir {
+            return;
+        }
+        let target = dir.join(&entry.name);
+        if let Some(p) = self.layout.pane_mut(pane) {
+            p.add_tab(target);
+        }
+        self.tab_changed(pane, cx);
+    }
+
     /// F7: 새 폴더 이름을 묻는다.
     fn ask_new_folder(&mut self, cx: &mut Context<Self>) {
         if self.transfer.is_some() {
@@ -1114,6 +1126,12 @@ impl TopaView {
             "home" => self.move_cursor(|_, _| 0, mods.shift, cx),
             "end" => self.move_cursor(|_, last| last, mods.shift, cx),
             "tab" => self.cycle_focus(mods.shift, cx),
+            "enter" if command => {
+                let pane = self.layout.focus();
+                if let ([entry], Some(loc)) = (self.selected_entries(pane).as_slice(), self.pane_location(pane)) {
+                    self.open_in_new_tab(pane, &loc, entry, cx);
+                }
+            }
             "enter" => self.open_cursor(cx),
             "backspace" => {
                 let pane = self.layout.focus();
@@ -1664,6 +1682,19 @@ impl TopaView {
                             }
                             this.open_menu(ev, window);
                             cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.layout.set_focus(id);
+                            if let Some(loc) = this.pane_location(id)
+                                && let Some(PaneData::Ready(list)) = this.data.get(&id)
+                                && let Some(entry) = list.get(i).cloned()
+                            {
+                                this.open_in_new_tab(id, &loc, &entry, cx);
+                            }
                         }),
                     )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
