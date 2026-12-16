@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, ClickEvent, Image, ImageFormat, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
+    Bounds, ElementInputHandler, EntityInputHandler, MouseButton, MouseDownEvent, UTF16Selection, canvas, MouseMoveEvent, Pixels, Point, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
     px, rgb, rgba, uniform_list, ScrollStrategy, UniformListScrollHandle,
 };
 use topa_core::{
@@ -222,6 +222,8 @@ struct Renaming {
     pane: PaneId,
     old: String,
     text: String,
+    /// 입력기가 조합 중인 글자의 범위(UTF-16 단위). 한글처럼 글자를 조합해 쓰는 입력기용.
+    marked: Option<Range<usize>>,
     /// 처음 열린 상태. 글자를 치면 기본 이름을 지우고 새로 쓰며, 칸에는 선택된 것처럼 칠한다.
     fresh: bool,
 }
@@ -469,7 +471,7 @@ impl TopaView {
             return;
         }
         let pane = self.layout.focus();
-        self.renaming = Some(Renaming { create: true, pane, old: String::new(), text: "새 폴더".into(), fresh: true });
+        self.renaming = Some(Renaming { create: true, pane, old: String::new(), text: "새 폴더".into(), marked: None, fresh: true });
         cx.notify();
     }
 
@@ -518,7 +520,7 @@ impl TopaView {
         match entries.len() {
             1 => {
                 let entry = entries.remove(0);
-                self.renaming = Some(Renaming { create: false, pane, text: entry.name.clone(), old: entry.name, fresh: true });
+                self.renaming = Some(Renaming { create: false, pane, text: entry.name.clone(), old: entry.name, marked: None, fresh: true });
             }
             0 => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
             _ => self.notice = Some("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다".into()),
@@ -587,10 +589,19 @@ impl TopaView {
 
     fn on_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let mods = &event.keystroke.modifiers;
+        // 글자 입력은 OS 입력기를 거쳐 `EntityInputHandler` 로 들어온다(한글 조합 포함).
+        // 여기서는 그 밖의 키만 처리하고, 처리한 키는 입력기로 새지 않게 막는다.
         match event.keystroke.key.as_str() {
-            "enter" => return self.confirm_rename(cx),
-            "escape" => self.renaming = None,
+            "enter" => {
+                cx.stop_propagation();
+                return self.confirm_rename(cx);
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.renaming = None;
+            }
             "backspace" => {
+                cx.stop_propagation();
                 if let Some(r) = self.renaming.as_mut() {
                     if r.fresh {
                         r.text.clear();
@@ -601,28 +612,31 @@ impl TopaView {
                 }
             }
             "v" if mods.platform || mods.control => {
-                if let (Some(r), Some(text)) =
-                    (self.renaming.as_mut(), cx.read_from_clipboard().and_then(|c| c.text()))
-                {
-                    if r.fresh {
-                        r.text.clear();
-                        r.fresh = false;
-                    }
-                    r.text.push_str(&text.replace(['\r', '\n'], ""));
+                cx.stop_propagation();
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    self.insert_text(&text.replace(['\r', '\n'], ""), None);
                 }
             }
-            _ if mods.platform || mods.control => {}
-            _ => {
-                if let (Some(r), Some(ch)) = (self.renaming.as_mut(), &event.keystroke.key_char) {
-                    if r.fresh {
-                        r.text.clear();
-                        r.fresh = false;
-                    }
-                    r.text.push_str(ch);
-                }
-            }
+            _ => return,
         }
         cx.notify();
+    }
+
+    /// 입력창의 `range`(없으면 조합 중인 글자, 그것도 없으면 맨 끝)를 `text` 로 바꾼다.
+    /// 바꾼 자리의 UTF-16 범위를 돌려준다.
+    fn insert_text(&mut self, text: &str, range: Option<Range<usize>>) -> Range<usize> {
+        let Some(r) = self.renaming.as_mut() else { return 0..0 };
+        if r.fresh {
+            r.text.clear();
+            r.marked = None;
+            r.fresh = false;
+        }
+        let total = r.text.encode_utf16().count();
+        let range = range.or_else(|| r.marked.clone()).unwrap_or(total..total);
+        let (start, end) = (utf16_to_byte(&r.text, range.start), utf16_to_byte(&r.text, range.end));
+        r.text.replace_range(start..end, text);
+        let first = range.start.min(total);
+        first..first + text.encode_utf16().count()
     }
 
     /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
@@ -1756,6 +1770,98 @@ fn human_size(bytes: u64) -> String {
     if i == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[i]) }
 }
 
+impl EntityInputHandler for TopaView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let r = self.renaming.as_ref()?;
+        let total = r.text.encode_utf16().count();
+        let range = range.start.min(total)..range.end.min(total);
+        *adjusted = Some(range.clone());
+        Some(r.text[utf16_to_byte(&r.text, range.start)..utf16_to_byte(&r.text, range.end)].to_string())
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let end = self.renaming.as_ref()?.text.encode_utf16().count();
+        Some(UTF16Selection { range: end..end, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.renaming.as_ref()?.marked.clone()
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(r) = self.renaming.as_mut() {
+            r.marked = None;
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_text(&text.replace(['\r', '\n'], ""), range);
+        if let Some(r) = self.renaming.as_mut() {
+            r.marked = None;
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placed = self.insert_text(new_text, range);
+        if let Some(r) = self.renaming.as_mut() {
+            r.marked = (!new_text.is_empty()).then_some(placed);
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // 후보 창을 입력 칸 근처에 띄우는 데만 쓰인다.
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// UTF-16 위치를 문자열의 바이트 위치로 바꾼다. 범위를 넘으면 끝으로 본다.
+fn utf16_to_byte(text: &str, utf16: usize) -> usize {
+    let mut units = 0;
+    for (byte, ch) in text.char_indices() {
+        if units >= utf16 {
+            return byte;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
 impl Render for TopaView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
@@ -2040,6 +2146,21 @@ impl Render for TopaView {
                                 .border_1()
                                 .border_color(t.accent)
                                 .overflow_hidden()
+                                .child({
+                                    let (focus, entity) = (self.main_focus.clone(), cx.entity());
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, window, cx| {
+                                            window.handle_input(
+                                                &focus,
+                                                ElementInputHandler::new(bounds, entity.clone()),
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                    .absolute()
+                                    .size_full()
+                                })
                                 .child(if r.fresh {
                                     div().bg(t.accent).text_color(rgb(0xffffff)).child(r.text.clone())
                                 } else {
