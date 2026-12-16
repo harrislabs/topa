@@ -6,11 +6,12 @@
 //! `Vfs` 는 동기 trait 이라, 내부에 작은 tokio 런타임을 두고 `block_on` 으로 호출한다.
 //! 호출하는 쪽(UI 의 백그라운드 스레드)은 그냥 블로킹 함수로 보면 된다.
 //!
-//! 호스트 키: 같은 실행 중에는 처음 본 지문을 기억해 두고, 이후 재연결에서 지문이 달라지면
-//! 거부한다. 파일에 저장하는 known_hosts 는 아직 없다.
+//! 호스트 키: 처음 본 지문을 믿고 기억해 두며(처음 접속 때 한 번), 이후 접속에서 지문이 달라지면
+//! 거부한다. 지문을 파일에 남기는 일은 호출하는 쪽이 `SftpVfs::with_known_hosts` 의 콜백으로 맡는다.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -60,10 +61,21 @@ impl SftpProfile {
     }
 }
 
+/// 새 호스트의 지문을 알리는 콜백(`호스트:포트`, 지문).
+type NewHostFn = Box<dyn Fn(&str, &str) + Send + Sync>;
+
+/// 믿고 있는 호스트 키 지문 목록.
+struct HostKeys {
+    known: StdMutex<HashMap<String, String>>,
+    on_new: Option<NewHostFn>,
+}
+
 /// 서버가 보여 준 호스트 키 지문을 확인하는 핸들러.
 struct Client {
     host_id: String,
-    pins: Arc<StdMutex<HashMap<String, String>>>,
+    pins: Arc<HostKeys>,
+    /// 저장된 지문과 달라서 거부했으면 켠다.
+    changed: Arc<AtomicBool>,
 }
 
 impl client::Handler for Client {
@@ -74,11 +86,18 @@ impl client::Handler for Client {
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let mut pins = self.pins.lock().expect("지문 목록 잠금");
-        match pins.get(&self.host_id) {
-            Some(known) => Ok(*known == fingerprint),
+        let mut known = self.pins.known.lock().expect("지문 목록 잠금");
+        match known.get(&self.host_id) {
+            Some(saved) if *saved == fingerprint => Ok(true),
+            Some(_) => {
+                self.changed.store(true, Ordering::SeqCst);
+                Ok(false)
+            }
             None => {
-                pins.insert(self.host_id.clone(), fingerprint);
+                if let Some(on_new) = &self.pins.on_new {
+                    on_new(&self.host_id, &fingerprint);
+                }
+                known.insert(self.host_id.clone(), fingerprint);
                 Ok(true)
             }
         }
@@ -93,7 +112,7 @@ struct Conn {
 
 struct Session {
     profile: SftpProfile,
-    pins: Arc<StdMutex<HashMap<String, String>>>,
+    pins: Arc<HostKeys>,
     conn: Mutex<Option<Conn>>,
 }
 
@@ -105,7 +124,8 @@ impl Session {
             keepalive_max: 3,
             ..Default::default()
         });
-        let handler = Client { host_id: p.host_id(), pins: self.pins.clone() };
+        let changed = Arc::new(AtomicBool::new(false));
+        let handler = Client { host_id: p.host_id(), pins: self.pins.clone(), changed: changed.clone() };
 
         let mut handle = timeout(
             CONNECT_TIMEOUT,
@@ -113,7 +133,15 @@ impl Session {
         )
         .await
         .map_err(|_| VfsError::new("연결 시간이 초과되었습니다"))?
-        .map_err(|e| VfsError::new(format!("연결 실패: {e}")))?;
+        .map_err(|e| {
+            if changed.load(Ordering::SeqCst) {
+                VfsError::new(
+                    "서버의 호스트 키가 이전에 저장한 것과 다릅니다. 서버를 바꾼 것이 맞다면 설정 폴더의 known_hosts.txt 에서 그 서버 줄을 지우세요",
+                )
+            } else {
+                VfsError::new(format!("연결 실패: {e}"))
+            }
+        })?;
 
         let auth = timeout(
             HANDSHAKE_TIMEOUT,
@@ -220,7 +248,7 @@ async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>, ListErro
 
 pub struct SftpVfs {
     runtime: Runtime,
-    pins: Arc<StdMutex<HashMap<String, String>>>,
+    pins: Arc<HostKeys>,
     sessions: StdMutex<HashMap<String, Arc<Session>>>,
 }
 
@@ -232,6 +260,15 @@ impl Default for SftpVfs {
 
 impl SftpVfs {
     pub fn new() -> Self {
+        Self::with_known_hosts(HashMap::new(), |_, _| {})
+    }
+
+    /// 믿는 호스트 키 지문(`호스트:포트` → 지문)을 미리 넣어 만든다.
+    /// 처음 보는 호스트의 지문은 `on_new` 로 알려 주므로, 호출하는 쪽이 파일에 남기면 된다.
+    pub fn with_known_hosts(
+        known: HashMap<String, String>,
+        on_new: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("topa-sftp")
@@ -240,7 +277,7 @@ impl SftpVfs {
             .expect("tokio 런타임 생성");
         Self {
             runtime,
-            pins: Arc::default(),
+            pins: Arc::new(HostKeys { known: StdMutex::new(known), on_new: Some(Box::new(on_new)) }),
             sessions: StdMutex::default(),
         }
     }

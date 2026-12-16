@@ -365,7 +365,11 @@ impl TopaView {
         let mut registry = VfsRegistry::new();
         registry.register(Arc::new(LocalVfs));
         registry.register(ftp.clone());
-        let sftp = Arc::new(SftpVfs::new());
+        let sftp = Arc::new(SftpVfs::with_known_hosts(topa_platform::known_hosts::load(), |host, fingerprint| {
+            if let Err(err) = topa_platform::known_hosts::append(host, fingerprint) {
+                eprintln!("호스트 키를 저장하지 못했습니다: {err}");
+            }
+        }));
         registry.register(sftp.clone());
 
         let mut icons = HashMap::new();

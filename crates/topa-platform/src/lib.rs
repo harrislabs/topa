@@ -5,6 +5,7 @@
 
 pub mod icons;
 pub mod local;
+pub mod known_hosts;
 pub mod saved;
 pub mod secrets;
 pub mod settings;

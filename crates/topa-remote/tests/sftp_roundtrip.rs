@@ -65,3 +65,28 @@ fn unreachable_server_fails_to_connect() {
     let err = SftpVfs::new().connect(profile(port, "demo")).unwrap_err();
     assert!(err.to_string().contains("연결 실패"), "{err}");
 }
+
+#[test]
+fn host_key_is_remembered_and_a_changed_key_is_refused() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let port = fake_sftp::spawn();
+    let seen: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+    let sink = seen.clone();
+    let first = SftpVfs::with_known_hosts(HashMap::new(), move |host, fp| {
+        sink.lock().unwrap().insert(host.into(), fp.into());
+    });
+    first.connect(profile(port, "demo")).unwrap();
+    let known = seen.lock().unwrap().clone();
+    assert_eq!(known.len(), 1);
+
+    // 같은 지문을 믿고 있으면 새 호스트로 알리지 않고 접속된다.
+    let again = SftpVfs::with_known_hosts(known.clone(), |_, _| panic!("이미 아는 호스트"));
+    again.connect(profile(port, "demo")).unwrap();
+
+    // 저장된 지문과 다르면 접속을 거부하고 이유를 알려 준다.
+    let wrong: HashMap<_, _> = known.keys().map(|k| (k.clone(), "SHA256:other".to_string())).collect();
+    let err = SftpVfs::with_known_hosts(wrong, |_, _| {}).connect(profile(port, "demo")).unwrap_err();
+    assert!(err.to_string().contains("known_hosts"), "{err}");
+}
