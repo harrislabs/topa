@@ -1,6 +1,6 @@
 //! 메인 화면. `topa_core::Layout` 트리를 그대로 GPUI 요소로 그린다.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -250,6 +250,10 @@ pub struct TopaView {
     /// 사이드바 가장자리를 끌고 있는 중.
     resizing: bool,
     transfer: Option<ActiveTransfer>,
+    /// 진행 중인 작업이 끝나면 차례로 시작할 작업.
+    queue: VecDeque<Job>,
+    /// 대기열을 처리하는 동안 실패한 작업의 안내. 다 끝나면 한꺼번에 보여 준다.
+    queue_failures: Vec<String>,
     /// 삭제 확인 창에 떠 있는 항목.
     confirm_delete: Option<PendingDelete>,
     /// 같은 이름이 있을 때 덮어쓸지 묻는 창.
@@ -339,6 +343,18 @@ struct PendingDelete {
 }
 
 /// 진행 중인 복사·이동·삭제.
+/// 대기열에 줄 세우는 복사·이동·삭제 한 건.
+struct Job {
+    op: TransferOp,
+    from: PaneId,
+    to: Option<PaneId>,
+    src_dir: Location,
+    dst_dir: Option<Location>,
+    entries: Vec<Entry>,
+    overwrite: bool,
+    permanent: bool,
+}
+
 struct ActiveTransfer {
     op: TransferOp,
     progress: Arc<Progress>,
@@ -411,6 +427,8 @@ impl TopaView {
             sidebar_width: saved.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resizing: false,
             transfer: None,
+            queue: VecDeque::new(),
+            queue_failures: Vec::new(),
             confirm_delete: None,
             renaming: None,
             saved: saved::load(),
@@ -734,9 +752,6 @@ impl TopaView {
 
     /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
     fn ask_delete(&mut self, permanent: bool, cx: &mut Context<Self>) {
-        if self.transfer.is_some() {
-            return;
-        }
         let pane = self.layout.focus();
         let entries = self.selected_entries(pane);
         if entries.is_empty() {
@@ -763,10 +778,8 @@ impl TopaView {
     }
 
     /// 포커스된 패널에서 선택한 항목을 "복사 대상" 패널의 폴더로 복사·이동하거나 지운다.
+    /// 복사·이동·삭제를 시작한다. 이미 진행 중인 작업이 있으면 대기열 뒤에 줄을 세운다.
     fn start_transfer(&mut self, op: TransferOp, pending: Option<PendingDelete>, cx: &mut Context<Self>) {
-        if self.transfer.is_some() {
-            return;
-        }
         let verb = op.verb();
         let from = pending.as_ref().map_or_else(|| self.layout.focus(), |p| p.pane);
         let to = if op == TransferOp::Delete {
@@ -818,6 +831,26 @@ impl TopaView {
             }
             _ => false,
         };
+        let job = Job { op, from, to, src_dir, dst_dir, entries, overwrite, permanent };
+        if self.transfer.is_some() {
+            self.queue.push_back(job);
+            self.notice = Some(format!("대기열에 추가했습니다 (대기 {}건)", self.queue.len()));
+            cx.notify();
+        } else {
+            self.run_job(job, cx);
+        }
+    }
+
+    /// 대기열의 다음 작업을 시작한다. 없으면 false.
+    fn run_next_job(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(job) = self.queue.pop_front() else { return false };
+        self.run_job(job, cx);
+        true
+    }
+
+    fn run_job(&mut self, job: Job, cx: &mut Context<Self>) {
+        let Job { op, from, to, src_dir, dst_dir, entries, overwrite, permanent } = job;
+        let verb = op.verb();
         let progress = Arc::new(Progress::default());
         progress.overwrite.store(overwrite, Ordering::Relaxed);
         self.notice = None;
@@ -882,13 +915,17 @@ impl TopaView {
                 if let Some((label, p)) = p {
                     let (files, skipped) =
                         (p.files.load(Ordering::Relaxed), p.skipped.load(Ordering::Relaxed));
-                    this.notice = Some(match result {
+                    let message = match &result {
                         Ok(()) if skipped > 0 => format!(
                             "{verb} 완료: {label} · {files}개 {verb}, 이미 있어서 {skipped}개 건너뜀"
                         ),
                         Ok(()) => format!("{verb} 완료: {label} · {files}개 파일"),
                         Err(err) => format!("{verb} 실패: {label} · {err}"),
-                    });
+                    };
+                    if result.is_err() {
+                        this.queue_failures.push(message.clone());
+                    }
+                    this.notice = Some(message);
                 }
                 // 바뀐 폴더의 목록을 새로 읽어 결과를 보여 준다.
                 for (pane, dir) in [(Some(from), Some(src_dir)), (to, dst_dir)] {
@@ -898,6 +935,10 @@ impl TopaView {
                     {
                         this.load(pane, cx);
                     }
+                }
+                if !this.run_next_job(cx) && !this.queue_failures.is_empty() {
+                    this.notice = Some(this.queue_failures.join(" · "));
+                    this.queue_failures.clear();
                 }
                 cx.notify();
             })
@@ -909,6 +950,8 @@ impl TopaView {
 
     fn cancel_copy(&mut self, cx: &mut Context<Self>) {
         if let Some(t) = &self.transfer {
+            // 기다리던 작업도 함께 취소한다.
+            self.queue.clear();
             t.progress.request_cancel();
             cx.notify();
         }
@@ -2098,7 +2141,8 @@ impl Render for TopaView {
                 _ => format!("{} · 파일 {files}개 끝", human_size(bytes)),
             };
             let cancelling = if t.progress.cancelled() { " · 취소하는 중…" } else { " · Esc 로 취소" };
-            format!("{} 중: {} · {amount}{cancelling}", t.op.verb(), t.label)
+            let waiting = if self.queue.is_empty() { String::new() } else { format!(" · 대기 {}건", self.queue.len()) };
+            format!("{} 중: {} · {amount}{waiting}{cancelling}", t.op.verb(), t.label)
         } else if let Some(notice) = &self.notice {
             notice.clone()
         } else {
