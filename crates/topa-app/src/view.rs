@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -14,10 +14,10 @@ use gpui::{
     px, rgb, rgba, uniform_list, ScrollStrategy, UniformListScrollHandle,
 };
 use topa_core::{
-    Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, VfsRegistry,
+    Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, Tab, VfsRegistry,
     copy_into, delete_tree, move_into,
 };
-use topa_platform::{LocalVfs, SavedConnection, Settings, saved, secrets};
+use topa_platform::{LocalVfs, PaneTabs, SavedConnection, Settings, saved, secrets};
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 
 use crate::preset::Preset;
@@ -441,6 +441,7 @@ impl TopaView {
             type_icons_loading: HashSet::new(),
         };
         view.apply_preset(preset, cx);
+        view.restore_tabs(&saved.panes, cx);
         view
     }
 
@@ -455,6 +456,21 @@ impl TopaView {
             let dir = &self.dirs[i % self.dirs.len()];
             if let Some(pane) = self.layout.pane_mut(id) {
                 pane.tabs[0].location = Location::local(&dir.to_string_lossy());
+            }
+            self.load(id, cx);
+        }
+    }
+
+    /// 저장해 둔 탭을 패널 순서대로 되살린다. 없어졌거나 폴더가 아닌 경로는 건너뛴다.
+    fn restore_tabs(&mut self, panes: &[PaneTabs], cx: &mut Context<Self>) {
+        for (id, saved) in self.layout.pane_ids().into_iter().zip(panes) {
+            let paths: Vec<&String> = saved.paths.iter().filter(|p| Path::new(p).is_dir()).collect();
+            if paths.is_empty() {
+                continue;
+            }
+            if let Some(pane) = self.layout.pane_mut(id) {
+                pane.tabs = paths.iter().map(|p| Tab { location: Location::local(p) }).collect();
+                pane.active = saved.active.min(pane.tabs.len() - 1);
             }
             self.load(id, cx);
         }
@@ -523,6 +539,7 @@ impl TopaView {
         if index == was_active {
             self.tab_changed(id, cx);
         } else {
+            self.persist();
             cx.notify();
         }
     }
@@ -548,6 +565,7 @@ impl TopaView {
         self.layout.set_focus(id);
         self.notice = None;
         self.load(id, cx);
+        self.persist();
         cx.notify();
     }
 
@@ -558,6 +576,7 @@ impl TopaView {
         }
         self.notice = None;
         self.load(id, cx);
+        self.persist();
         cx.notify();
     }
 
@@ -1036,6 +1055,20 @@ impl TopaView {
             sidebar_collapsed: self.sidebar_collapsed,
             sidebar_width: self.sidebar_width,
             preset: self.preset.key().to_string(),
+            panes: self
+                .layout
+                .pane_ids()
+                .into_iter()
+                .filter_map(|id| self.layout.pane(id))
+                .map(|pane| {
+                    let local = |t: &&Tab| t.location.scheme() == "local";
+                    let active = pane.tabs[..pane.active].iter().filter(local).count();
+                    PaneTabs {
+                        active,
+                        paths: pane.tabs.iter().filter(local).map(|t| t.location.path().to_string()).collect(),
+                    }
+                })
+                .collect(),
         };
         if let Err(err) = settings.save() {
             eprintln!("설정을 저장하지 못했습니다: {err}");

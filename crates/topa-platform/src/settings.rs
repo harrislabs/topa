@@ -24,6 +24,14 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// 패널 하나의 탭. 로컬 폴더만 저장한다(원격은 다시 접속해야 하므로).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneTabs {
+    /// `paths` 안에서의 활성 탭 번호.
+    pub active: usize,
+    pub paths: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub sidebar_collapsed: bool,
@@ -31,11 +39,13 @@ pub struct Settings {
     pub sidebar_width: f32,
     /// 마지막으로 쓴 레이아웃 프리셋 이름.
     pub preset: String,
+    /// 패널 순서대로 저장한 탭.
+    pub panes: Vec<PaneTabs>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { sidebar_collapsed: false, sidebar_width: 208.0, preset: "grid".into() }
+        Self { sidebar_collapsed: false, sidebar_width: 208.0, preset: "grid".into(), panes: Vec::new() }
     }
 }
 
@@ -59,6 +69,13 @@ impl Settings {
                     }
                 }
                 "preset" if !value.is_empty() => s.preset = value.to_string(),
+                // `pane=활성 번호<탭>경로<탭>경로…`. 줄 순서가 패널 순서다.
+                "pane" => {
+                    let mut it = value.split('\t');
+                    let active = it.next().and_then(|a| a.parse().ok()).unwrap_or(0);
+                    let paths: Vec<String> = it.filter(|p| !p.is_empty()).map(String::from).collect();
+                    s.panes.push(PaneTabs { active, paths });
+                }
                 _ => {}
             }
         }
@@ -66,10 +83,20 @@ impl Settings {
     }
 
     pub fn render(&self) -> String {
-        format!(
+        let mut out = format!(
             "sidebar_collapsed={}\nsidebar_width={}\npreset={}\n",
             self.sidebar_collapsed, self.sidebar_width, self.preset
-        )
+        );
+        for pane in &self.panes {
+            out.push_str(&format!("pane={}", pane.active));
+            for path in &pane.paths {
+                let clean: String = path.chars().filter(|c| !c.is_control()).collect();
+                out.push('\t');
+                out.push_str(&clean);
+            }
+            out.push('\n');
+        }
+        out
     }
 
     /// 파일이 없거나 읽을 수 없으면 기본값.
@@ -103,7 +130,15 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let s = Settings { sidebar_collapsed: true, sidebar_width: 301.5, preset: "cols3".into() };
+        let s = Settings {
+            sidebar_collapsed: true,
+            sidebar_width: 301.5,
+            preset: "cols3".into(),
+            panes: vec![
+                PaneTabs { active: 1, paths: vec!["/a b".into(), "/c".into()] },
+                PaneTabs::default(),
+            ],
+        };
         assert_eq!(Settings::parse(&s.render()), s);
     }
 
@@ -119,7 +154,7 @@ mod tests {
     #[test]
     fn save_and_load_through_a_directory() {
         let dir = std::env::temp_dir().join(format!("topa-settings-{}", std::process::id()));
-        let s = Settings { sidebar_collapsed: true, sidebar_width: 250.0, preset: "rows2".into() };
+        let s = Settings { sidebar_collapsed: true, sidebar_width: 250.0, preset: "rows2".into(), panes: Vec::new() };
         s.save_to(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), s);
         assert_eq!(Settings::load_from(&dir.join("nope")), Settings::default());
