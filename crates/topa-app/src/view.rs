@@ -32,9 +32,78 @@ enum PaneData {
     Failed(String),
 }
 
+/// 한 줄 입력 칸의 내용과 커서. 이름 바꾸기 창과 접속 창이 함께 쓴다.
+/// 위치는 모두 UTF-16 단위로, OS 입력기가 쓰는 단위와 같다.
+#[derive(Default)]
+struct Edit {
+    text: String,
+    cursor: usize,
+    /// 입력기가 조합 중인 글자의 범위. 한글처럼 글자를 조합해 쓰는 입력기용.
+    marked: Option<Range<usize>>,
+    /// 처음 열린 상태. 글자를 치면 기본값을 지우고 새로 쓰며, 칸에는 선택된 것처럼 칠한다.
+    fresh: bool,
+}
+
+impl Edit {
+    fn new(text: &str, fresh: bool) -> Self {
+        Self { text: text.into(), cursor: text.encode_utf16().count(), marked: None, fresh }
+    }
+
+    /// `range`(없으면 조합 중인 글자, 그것도 없으면 커서 자리)를 `text` 로 바꾼다.
+    /// 바꾼 자리의 UTF-16 범위를 돌려준다.
+    fn insert(&mut self, text: &str, range: Option<Range<usize>>) -> Range<usize> {
+        if self.fresh {
+            self.text.clear();
+            self.marked = None;
+            self.fresh = false;
+            self.cursor = 0;
+        }
+        let total = self.text.encode_utf16().count();
+        let at = self.cursor.min(total);
+        let range = range.or_else(|| self.marked.clone()).unwrap_or(at..at);
+        let (start, end) = (utf16_to_byte(&self.text, range.start), utf16_to_byte(&self.text, range.end));
+        self.text.replace_range(start..end, text);
+        let first = range.start.min(total);
+        self.cursor = first + text.encode_utf16().count();
+        first..self.cursor
+    }
+
+    /// Backspace·Delete·←·→·Home·End. 처리했으면 true, 조합 중이라 입력기에 맡겨야 하면 false.
+    fn edit_key(&mut self, key: &str) -> bool {
+        if self.marked.is_some() {
+            return false;
+        }
+        if self.fresh && matches!(key, "backspace" | "delete") {
+            self.text.clear();
+            self.cursor = 0;
+        } else {
+            let b = utf16_to_byte(&self.text, self.cursor);
+            match key {
+                "backspace" => {
+                    if let Some(ch) = self.text[..b].chars().next_back() {
+                        self.text.replace_range(b - ch.len_utf8()..b, "");
+                        self.cursor -= ch.len_utf16();
+                    }
+                }
+                "delete" => {
+                    if let Some(ch) = self.text[b..].chars().next() {
+                        self.text.replace_range(b..b + ch.len_utf8(), "");
+                    }
+                }
+                "left" => self.cursor -= self.text[..b].chars().next_back().map_or(0, char::len_utf16),
+                "right" => self.cursor += self.text[b..].chars().next().map_or(0, char::len_utf16),
+                "home" => self.cursor = 0,
+                _ => self.cursor = self.text.encode_utf16().count(),
+            }
+        }
+        self.fresh = false;
+        true
+    }
+}
+
 struct Field {
     label: &'static str,
-    value: String,
+    edit: Edit,
     secret: bool,
 }
 
@@ -77,7 +146,7 @@ struct ConnectForm {
 
 impl ConnectForm {
     fn new() -> Self {
-        let field = |label, value: &str, secret| Field { label, value: value.into(), secret };
+        let field = |label, value: &str, secret| Field { label, edit: Edit::new(value, false), secret };
         Self {
             proto: Proto::Ftp,
             fields: [
@@ -94,8 +163,8 @@ impl ConnectForm {
 
     /// 프로토콜을 바꾸고, 포트가 이전 기본값 그대로면 새 기본값으로 바꾼다.
     fn set_proto(&mut self, proto: Proto) {
-        if self.fields[1].value == self.proto.default_port() {
-            self.fields[1].value = proto.default_port().into();
+        if self.fields[1].edit.text == self.proto.default_port() {
+            self.fields[1].edit = Edit::new(proto.default_port(), false);
         }
         self.proto = proto;
     }
@@ -104,25 +173,26 @@ impl ConnectForm {
     fn from_saved(c: &SavedConnection) -> Self {
         let mut form = Self::new();
         form.proto = if c.proto == "sftp" { Proto::Sftp } else { Proto::Ftp };
-        form.fields[0].value = c.host.clone();
-        form.fields[1].value = c.port.to_string();
-        form.fields[2].value = c.user.clone();
+        form.fields[0].edit = Edit::new(&c.host, false);
+        form.fields[1].edit = Edit::new(&c.port.to_string(), false);
+        form.fields[2].edit = Edit::new(&c.user, false);
         form.active = 3;
         form
     }
 
     fn target(&self) -> Result<Target, String> {
-        let host = self.fields[0].value.trim().to_string();
+        let host = self.fields[0].edit.text.trim().to_string();
         if host.is_empty() {
             return Err("호스트를 입력하세요".into());
         }
         let port = self.fields[1]
-            .value
+            .edit
+            .text
             .trim()
             .parse::<u16>()
             .map_err(|_| "포트는 1~65535 사이 숫자여야 합니다".to_string())?;
-        let user = self.fields[2].value.trim().to_string();
-        let password = self.fields[3].value.clone();
+        let user = self.fields[2].edit.text.trim().to_string();
+        let password = self.fields[3].edit.text.clone();
         Ok(match self.proto {
             Proto::Ftp => {
                 let user = if user.is_empty() { "anonymous".to_string() } else { user };
@@ -234,13 +304,7 @@ struct Renaming {
     create: bool,
     pane: PaneId,
     old: String,
-    text: String,
-    /// 입력기가 조합 중인 글자의 범위(UTF-16 단위). 한글처럼 글자를 조합해 쓰는 입력기용.
-    marked: Option<Range<usize>>,
-    /// 처음 열린 상태. 글자를 치면 기본 이름을 지우고 새로 쓰며, 칸에는 선택된 것처럼 칠한다.
-    fresh: bool,
-    /// 입력 위치(UTF-16 단위).
-    cursor: usize,
+    ed: Edit,
 }
 
 /// 대상에 같은 이름이 있어 선택을 기다리는 복사·이동.
@@ -489,7 +553,7 @@ impl TopaView {
             return;
         }
         let pane = self.layout.focus();
-        self.renaming = Some(Renaming { create: true, pane, old: String::new(), text: "새 폴더".into(), marked: None, fresh: true, cursor: 4 });
+        self.renaming = Some(Renaming { create: true, pane, old: String::new(), ed: Edit::new("새 폴더", true) });
         cx.notify();
     }
 
@@ -538,7 +602,7 @@ impl TopaView {
         match entries.len() {
             1 => {
                 let entry = entries.remove(0);
-                self.renaming = Some(Renaming { create: false, pane, cursor: entry.name.encode_utf16().count(), text: entry.name.clone(), old: entry.name, marked: None, fresh: true });
+                self.renaming = Some(Renaming { create: false, pane, ed: Edit::new(&entry.name, true), old: entry.name });
             }
             0 => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
             _ => self.notice = Some("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다".into()),
@@ -548,7 +612,7 @@ impl TopaView {
 
     fn confirm_rename(&mut self, cx: &mut Context<Self>) {
         let Some(r) = self.renaming.take() else { return };
-        let new_name = r.text.trim().to_string();
+        let new_name = r.ed.text.trim().to_string();
         if new_name.is_empty() || (!r.create && new_name == r.old) {
             cx.notify();
             return;
@@ -619,43 +683,19 @@ impl TopaView {
                 self.renaming = None;
             }
             "backspace" | "delete" | "left" | "right" | "home" | "end" => {
-                let key = event.keystroke.key.as_str();
+                let Some(r) = self.renaming.as_mut() else { return };
                 // 조합 중인 글자는 입력기가 직접 지운다.
-                if self.renaming.as_ref().is_some_and(|r| r.marked.is_some()) {
+                if !r.ed.edit_key(event.keystroke.key.as_str()) {
                     return;
                 }
                 cx.stop_propagation();
-                if let Some(r) = self.renaming.as_mut() {
-                    if r.fresh && matches!(key, "backspace" | "delete") {
-                        r.text.clear();
-                        r.cursor = 0;
-                    } else {
-                        let b = utf16_to_byte(&r.text, r.cursor);
-                        match key {
-                            "backspace" => {
-                                if let Some(ch) = r.text[..b].chars().next_back() {
-                                    r.text.replace_range(b - ch.len_utf8()..b, "");
-                                    r.cursor -= ch.len_utf16();
-                                }
-                            }
-                            "delete" => {
-                                if let Some(ch) = r.text[b..].chars().next() {
-                                    r.text.replace_range(b..b + ch.len_utf8(), "");
-                                }
-                            }
-                            "left" => r.cursor -= r.text[..b].chars().next_back().map_or(0, char::len_utf16),
-                            "right" => r.cursor += r.text[b..].chars().next().map_or(0, char::len_utf16),
-                            "home" => r.cursor = 0,
-                            _ => r.cursor = r.text.encode_utf16().count(),
-                        }
-                    }
-                    r.fresh = false;
-                }
             }
             "v" if mods.platform || mods.control => {
                 cx.stop_propagation();
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.insert_text(&text.replace(['\r', '\n'], ""), None);
+                    if let Some(e) = self.editor() {
+                        e.insert(&text.replace(['\r', '\n'], ""), None);
+                    }
                 }
             }
             _ => return,
@@ -663,24 +703,13 @@ impl TopaView {
         cx.notify();
     }
 
-    /// 입력창의 `range`(없으면 조합 중인 글자, 그것도 없으면 맨 끝)를 `text` 로 바꾼다.
-    /// 바꾼 자리의 UTF-16 범위를 돌려준다.
-    fn insert_text(&mut self, text: &str, range: Option<Range<usize>>) -> Range<usize> {
-        let Some(r) = self.renaming.as_mut() else { return 0..0 };
-        if r.fresh {
-            r.text.clear();
-            r.marked = None;
-            r.fresh = false;
-            r.cursor = 0;
+    /// 지금 글자를 받는 입력 칸. 이름 바꾸기 창이 있으면 그것, 아니면 접속 창의 선택된 칸.
+    fn editor(&mut self) -> Option<&mut Edit> {
+        if let Some(r) = self.renaming.as_mut() {
+            return Some(&mut r.ed);
         }
-        let total = r.text.encode_utf16().count();
-        let at = r.cursor.min(total);
-        let range = range.or_else(|| r.marked.clone()).unwrap_or(at..at);
-        let (start, end) = (utf16_to_byte(&r.text, range.start), utf16_to_byte(&r.text, range.end));
-        r.text.replace_range(start..end, text);
-        let first = range.start.min(total);
-        r.cursor = first + text.encode_utf16().count();
-        first..r.cursor
+        let form = self.form.as_mut()?;
+        Some(&mut form.fields[form.active].edit)
     }
 
     /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
@@ -1057,22 +1086,20 @@ impl TopaView {
                 let n = form.fields.len();
                 form.active = (form.active + if mods.shift { n - 1 } else { 1 }) % n;
             }
-            "backspace" => {
-                form.fields[form.active].value.pop();
+            "backspace" | "delete" | "left" | "right" | "home" | "end" => {
+                if !form.fields[form.active].edit.edit_key(key) {
+                    return;
+                }
             }
             "v" if mods.platform || mods.control => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    let text = text.replace(['\r', '\n'], "");
-                    form.fields[form.active].value.push_str(&text);
+                    form.fields[form.active].edit.insert(&text.replace(['\r', '\n'], ""), None);
                 }
             }
-            _ if mods.platform || mods.control => {}
-            _ => {
-                if let Some(ch) = &event.keystroke.key_char {
-                    form.fields[form.active].value.push_str(ch);
-                }
-            }
+            // 글자 입력은 OS 입력기를 거쳐 `EntityInputHandler` 로 들어온다(한글 조합 포함).
+            _ => return,
         }
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -1757,7 +1784,7 @@ impl TopaView {
 
         for (i, f) in form.fields.iter().enumerate() {
             let active = form.active == i;
-            let shown = if f.secret { "•".repeat(f.value.chars().count()) } else { f.value.clone() };
+            let shown = if f.secret { "•".repeat(f.edit.text.chars().count()) } else { f.edit.text.clone() };
             card = card.child(
                 div()
                     .flex()
@@ -1784,8 +1811,27 @@ impl TopaView {
                                 this.form_focus.focus(window, cx);
                                 cx.notify();
                             }))
-                            .child(shown)
-                            .when(active, |d| d.child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))),
+                            .when(active, |d| {
+                                // 입력기가 이 칸에 글자를 넣도록 연결한다.
+                                let (focus, entity) = (self.form_focus.clone(), cx.entity());
+                                // 비밀번호는 글자마다 점 하나이므로 글자 수로 커서 위치를 구한다.
+                                let before = &f.edit.text[..utf16_to_byte(&f.edit.text, f.edit.cursor)];
+                                let b = if f.secret { before.chars().count() * '•'.len_utf8() } else { before.len() };
+                                d.child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, window, cx| {
+                                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                                        },
+                                    )
+                                    .absolute()
+                                    .size_full(),
+                                )
+                                .child(shown[..b].to_string())
+                                .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
+                                .child(shown[b..].to_string())
+                            })
+                            .when(!active, |d| d.child(shown.clone())),
                     ),
             );
         }
@@ -1878,25 +1924,29 @@ impl EntityInputHandler for TopaView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let r = self.renaming.as_ref()?;
-        let total = r.text.encode_utf16().count();
+        let e = self.editor()?;
+        let total = e.text.encode_utf16().count();
         let range = range.start.min(total)..range.end.min(total);
         *adjusted = Some(range.clone());
-        Some(r.text[utf16_to_byte(&r.text, range.start)..utf16_to_byte(&r.text, range.end)].to_string())
+        Some(e.text[utf16_to_byte(&e.text, range.start)..utf16_to_byte(&e.text, range.end)].to_string())
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        let end = self.renaming.as_ref()?.cursor;
+        let end = self.editor()?.cursor;
         Some(UTF16Selection { range: end..end, reversed: false })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.renaming.as_ref()?.marked.clone()
+        if let Some(r) = self.renaming.as_ref() {
+            return r.ed.marked.clone();
+        }
+        let form = self.form.as_ref()?;
+        form.fields[form.active].edit.marked.clone()
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(r) = self.renaming.as_mut() {
-            r.marked = None;
+        if let Some(e) = self.editor() {
+            e.marked = None;
         }
     }
 
@@ -1907,9 +1957,9 @@ impl EntityInputHandler for TopaView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.insert_text(&text.replace(['\r', '\n'], ""), range);
-        if let Some(r) = self.renaming.as_mut() {
-            r.marked = None;
+        if let Some(e) = self.editor() {
+            e.insert(&text.replace(['\r', '\n'], ""), range);
+            e.marked = None;
         }
         cx.notify();
     }
@@ -1922,9 +1972,9 @@ impl EntityInputHandler for TopaView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placed = self.insert_text(new_text, range);
-        if let Some(r) = self.renaming.as_mut() {
-            r.marked = (!new_text.is_empty()).then_some(placed);
+        if let Some(e) = self.editor() {
+            let placed = e.insert(new_text, range);
+            e.marked = (!new_text.is_empty()).then_some(placed);
         }
         cx.notify();
     }
@@ -2285,16 +2335,16 @@ impl Render for TopaView {
                                     .absolute()
                                     .size_full()
                                 })
-                                .child(if r.fresh {
-                                    div().bg(t.accent).text_color(rgb(0xffffff)).child(r.text.clone())
+                                .child(if r.ed.fresh {
+                                    div().bg(t.accent).text_color(rgb(0xffffff)).child(r.ed.text.clone())
                                 } else {
-                                    let b = utf16_to_byte(&r.text, r.cursor);
+                                    let b = utf16_to_byte(&r.ed.text, r.ed.cursor);
                                     div()
                                         .flex()
                                         .items_center()
-                                        .child(r.text[..b].to_string())
+                                        .child(r.ed.text[..b].to_string())
                                         .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
-                                        .child(r.text[b..].to_string())
+                                        .child(r.ed.text[b..].to_string())
                                 }),
                         )
                         .child(div().text_size(px(12.0)).text_color(t.text2).child("Enter 확인 · Esc 취소")),
