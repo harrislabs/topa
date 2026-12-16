@@ -20,7 +20,7 @@ jobs:
     # Apple silicon only. GitHub sometimes has no free arm64 macOS runner;
     # the release is then published without the dmg and the dmg is added
     # by hand (see the release skill).
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
