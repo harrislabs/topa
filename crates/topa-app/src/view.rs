@@ -239,6 +239,8 @@ struct Renaming {
     marked: Option<Range<usize>>,
     /// 처음 열린 상태. 글자를 치면 기본 이름을 지우고 새로 쓰며, 칸에는 선택된 것처럼 칠한다.
     fresh: bool,
+    /// 입력 위치(UTF-16 단위).
+    cursor: usize,
 }
 
 /// 대상에 같은 이름이 있어 선택을 기다리는 복사·이동.
@@ -487,7 +489,7 @@ impl TopaView {
             return;
         }
         let pane = self.layout.focus();
-        self.renaming = Some(Renaming { create: true, pane, old: String::new(), text: "새 폴더".into(), marked: None, fresh: true });
+        self.renaming = Some(Renaming { create: true, pane, old: String::new(), text: "새 폴더".into(), marked: None, fresh: true, cursor: 4 });
         cx.notify();
     }
 
@@ -536,7 +538,7 @@ impl TopaView {
         match entries.len() {
             1 => {
                 let entry = entries.remove(0);
-                self.renaming = Some(Renaming { create: false, pane, text: entry.name.clone(), old: entry.name, marked: None, fresh: true });
+                self.renaming = Some(Renaming { create: false, pane, cursor: entry.name.encode_utf16().count(), text: entry.name.clone(), old: entry.name, marked: None, fresh: true });
             }
             0 => self.notice = Some("이름을 바꿀 항목을 먼저 선택하세요".into()),
             _ => self.notice = Some("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다".into()),
@@ -616,13 +618,36 @@ impl TopaView {
                 cx.stop_propagation();
                 self.renaming = None;
             }
-            "backspace" => {
+            "backspace" | "delete" | "left" | "right" | "home" | "end" => {
+                let key = event.keystroke.key.as_str();
+                // 조합 중인 글자는 입력기가 직접 지운다.
+                if self.renaming.as_ref().is_some_and(|r| r.marked.is_some()) {
+                    return;
+                }
                 cx.stop_propagation();
                 if let Some(r) = self.renaming.as_mut() {
-                    if r.fresh {
+                    if r.fresh && matches!(key, "backspace" | "delete") {
                         r.text.clear();
+                        r.cursor = 0;
                     } else {
-                        r.text.pop();
+                        let b = utf16_to_byte(&r.text, r.cursor);
+                        match key {
+                            "backspace" => {
+                                if let Some(ch) = r.text[..b].chars().next_back() {
+                                    r.text.replace_range(b - ch.len_utf8()..b, "");
+                                    r.cursor -= ch.len_utf16();
+                                }
+                            }
+                            "delete" => {
+                                if let Some(ch) = r.text[b..].chars().next() {
+                                    r.text.replace_range(b..b + ch.len_utf8(), "");
+                                }
+                            }
+                            "left" => r.cursor -= r.text[..b].chars().next_back().map_or(0, char::len_utf16),
+                            "right" => r.cursor += r.text[b..].chars().next().map_or(0, char::len_utf16),
+                            "home" => r.cursor = 0,
+                            _ => r.cursor = r.text.encode_utf16().count(),
+                        }
                     }
                     r.fresh = false;
                 }
@@ -646,13 +671,16 @@ impl TopaView {
             r.text.clear();
             r.marked = None;
             r.fresh = false;
+            r.cursor = 0;
         }
         let total = r.text.encode_utf16().count();
-        let range = range.or_else(|| r.marked.clone()).unwrap_or(total..total);
+        let at = r.cursor.min(total);
+        let range = range.or_else(|| r.marked.clone()).unwrap_or(at..at);
         let (start, end) = (utf16_to_byte(&r.text, range.start), utf16_to_byte(&r.text, range.end));
         r.text.replace_range(start..end, text);
         let first = range.start.min(total);
-        first..first + text.encode_utf16().count()
+        r.cursor = first + text.encode_utf16().count();
+        first..r.cursor
     }
 
     /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
@@ -1858,7 +1886,7 @@ impl EntityInputHandler for TopaView {
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        let end = self.renaming.as_ref()?.text.encode_utf16().count();
+        let end = self.renaming.as_ref()?.cursor;
         Some(UTF16Selection { range: end..end, reversed: false })
     }
 
@@ -2260,9 +2288,14 @@ impl Render for TopaView {
                                 .child(if r.fresh {
                                     div().bg(t.accent).text_color(rgb(0xffffff)).child(r.text.clone())
                                 } else {
-                                    div().child(r.text.clone())
-                                })
-                                .when(!r.fresh, |d| d.child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))),
+                                    let b = utf16_to_byte(&r.text, r.cursor);
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .child(r.text[..b].to_string())
+                                        .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
+                                        .child(r.text[b..].to_string())
+                                }),
                         )
                         .child(div().text_size(px(12.0)).text_color(t.text2).child("Enter 확인 · Esc 취소")),
                 )
