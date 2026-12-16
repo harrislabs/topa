@@ -3217,14 +3217,22 @@ impl Render for TopaView {
                 .child(self.connect_dialog(form, cx))
         });
         let confirm = self.confirm_delete.as_ref().map(|p| {
-            let trash = !p.permanent
-                && self.pane_location(p.pane).is_some_and(|l| l.scheme() == "local");
-            let (title, what) = match p.entries.as_slice() {
-                [e] => (
-                    format!("'{}' 삭제", e.name),
-                    if e.kind == EntryKind::Dir { "폴더와 안의 모든 항목을" } else { "파일을" }.to_string(),
-                ),
-                many => (format!("{}개 항목 삭제", many.len()), "선택한 항목과 폴더 안의 모든 것을".to_string()),
+            let local = self.pane_location(p.pane).is_some_and(|l| l.scheme() == "local");
+            let can_trash = !p.permanent && local;
+            // 휴지통으로 보낼 수 있을 때만 Shift 로 영구 삭제로 바꾼다. 그 밖(원격 등)은 늘 영구 삭제.
+            let shift = window.modifiers().shift;
+            let permanent = !can_trash || shift;
+            let danger = rgb(ERROR_COLOR);
+            let (name, is_dir) = match p.entries.as_slice() {
+                [e] => (e.name.clone(), e.kind == EntryKind::Dir),
+                many => (format!("{}개 항목", many.len()), false),
+            };
+            let accent = if permanent { danger } else { t.accent };
+            let badge_bg = if permanent { rgba(0xd92d2022) } else { rgba(0x0a64f022) };
+            let desc = if permanent {
+                "영구적으로 삭제합니다. 되돌릴 수 없습니다.".to_string()
+            } else {
+                "휴지통으로 보냅니다. 휴지통에서 되돌릴 수 있습니다.".to_string()
             };
             div()
                 .absolute()
@@ -3234,64 +3242,104 @@ impl Render for TopaView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgba(0x00000059))
+                .bg(rgba(0x00000066))
                 .child(
                     div()
-                        .w(px(440.0))
+                        .w(px(400.0))
                         .max_w(gpui::relative(0.92))
-                        .p(px(18.0))
+                        .p(px(22.0))
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
-                        .rounded(px(10.0))
+                        .gap(px(16.0))
+                        .rounded(px(14.0))
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.line)
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                        .child(div().text_color(t.text2).child(if trash {
-                            format!("{what} 휴지통으로 보냅니다. 휴지통에서 되돌릴 수 있습니다.")
-                        } else {
-                            format!("{what} 지웁니다. 되돌릴 수 없습니다.")
-                        }))
+                        .shadow_lg()
                         .child(
                             div()
                                 .flex()
-                                .flex_wrap()
-                                .justify_end()
+                                .items_center()
+                                .gap(px(14.0))
+                                .child(
+                                    div()
+                                        .w(px(44.0))
+                                        .h(px(44.0))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(22.0))
+                                        .bg(badge_bg)
+                                        .child(widgets::icon(Icon::Trash, 22.0, accent)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(16.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("삭제할까요?"),
+                                        )
+                                        .child(div().text_size(px(12.5)).text_color(if permanent { danger } else { t.text2 }).child(desc)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(t.bg_alt)
+                                .border_1()
+                                .border_color(t.line)
+                                .when(is_dir, |d| d.child(widgets::icon(Icon::Folder, 16.0, t.accent)))
+                                .child(div().flex_1().min_w(px(0.0)).truncate().child(name)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
                                 .gap(px(8.0))
                                 .child(
-                                    widgets::dialog_button("delete-cancel", "취소", "Esc", t.sel_inactive, t.text)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm_delete = None;
-                                            cx.notify();
-                                        })),
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(t.text2)
+                                        .child(if can_trash && !shift { "Shift 를 누르면 영구 삭제" } else { "" }),
                                 )
-                                .when(trash, |d| {
-                                    d.child(
-                                        widgets::dialog_button(
-                                            "delete-permanent",
-                                            "영구 삭제",
-                                            "Shift+Enter",
-                                            t.sel_inactive,
-                                            rgb(ERROR_COLOR),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(p) = this.confirm_delete.as_mut() {
-                                                p.permanent = true;
-                                            }
-                                            this.confirm_delete_now(cx)
-                                        })),
-                                    )
-                                })
                                 .child(
-                                    widgets::dialog_button(
-                                        "delete-ok",
-                                        if trash { "휴지통으로" } else { "삭제" },
-                                        "Enter",
-                                        if trash { t.accent } else { rgb(ERROR_COLOR) },
-                                        rgb(0xffffff),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_now(cx))),
+                                    div()
+                                        .flex()
+                                        .gap(px(8.0))
+                                        .child(
+                                            widgets::dialog_button("delete-cancel", "취소", "Esc", t.sel_inactive, t.text)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            widgets::dialog_button(
+                                                "delete-ok",
+                                                if permanent { "영구 삭제" } else { "휴지통으로" },
+                                                if permanent && can_trash { "Shift+Enter" } else { "Enter" },
+                                                accent,
+                                                rgb(0xffffff),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if window.modifiers().shift && let Some(p) = this.confirm_delete.as_mut() {
+                                                    p.permanent = true;
+                                                }
+                                                this.confirm_delete_now(cx)
+                                            })),
+                                        ),
                                 ),
                         ),
                 )
@@ -3642,6 +3690,12 @@ impl Render for TopaView {
             .id("main")
             .track_focus(&self.main_focus)
             .on_key_down(cx.listener(Self::on_main_key))
+            // Shift 를 누르고 떼는 순간 삭제 창의 주 버튼이 바뀌어야 한다.
+            .on_modifiers_changed(cx.listener(|this, _, _, cx| {
+                if this.confirm_delete.is_some() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(Self::on_main_mouse_move))
             .on_mouse_up(
                 MouseButton::Left,
