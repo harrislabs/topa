@@ -321,6 +321,8 @@ pub struct TopaView {
     confirm_delete: Option<PendingDelete>,
     /// 같은 이름이 있을 때 덮어쓸지 묻는 창.
     confirm_overwrite: Option<PendingOverwrite>,
+    /// 패널별 탭 막대 스크롤. 탭이 많을 때 활성 탭을 보이는 곳으로 옮기는 데 쓴다.
+    tab_scrolls: HashMap<PaneId, gpui::ScrollHandle>,
     /// 복사·잘라 두기로 담아 둔 항목(붙여넣기용).
     file_clip: Option<FileClip>,
     /// 최근에 닫은 탭(패널, 위치). 마지막이 가장 최근이다.
@@ -432,6 +434,8 @@ enum MenuKind {
     Favorite(usize),
     /// 경로 상자: 경로 복사.
     Path,
+    /// 탭 막대의 탭(패널, 탭 번호).
+    Tab(PaneId, usize),
 }
 
 /// 읽어 온(또는 읽는 중인) 셸 메뉴와 지금 들어가 있는 하위 메뉴 경로.
@@ -473,6 +477,15 @@ enum MenuAction {
     ClipCopy,
     ClipCut,
     Paste,
+    /// 선택한 폴더를 새 탭·반대편 패널에서 연다.
+    OpenNewTab,
+    OpenOther,
+    /// 탭 우클릭 메뉴(패널, 탭 번호).
+    TabDuplicate(PaneId, usize),
+    TabSend(PaneId, usize),
+    TabCloseOthers(PaneId, usize),
+    TabCloseRight(PaneId, usize),
+    TabCopyPath(PaneId, usize),
     /// 포커스 패널 아래에 이름 필터 칸을 연다.
     Filter,
     /// 숨김 항목 보기를 켜고 끈다.
@@ -659,6 +672,7 @@ impl TopaView {
             renaming: None,
             saved: saved::load(),
             confirm_overwrite: None,
+            tab_scrolls: HashMap::new(),
             file_clip: None,
             closed_tabs: Vec::new(),
             last_pick: HashMap::new(),
@@ -1064,6 +1078,156 @@ impl TopaView {
         self.tab_changed(id, cx);
     }
 
+    /// 활성 탭 바로 뒤에 `loc` 를 새 탭으로 연다.
+    fn open_tab_at(&mut self, id: PaneId, loc: Location, cx: &mut Context<Self>) {
+        self.stash_tab(id);
+        if let Some(p) = self.layout.pane_mut(id) {
+            p.add_tab(loc);
+        }
+        self.tab_changed(id, cx);
+    }
+
+    /// `from` 이 아닌 패널 하나(복사 대상이 있으면 그것). 패널이 하나뿐이면 `None`.
+    fn other_pane(&self, from: PaneId) -> Option<PaneId> {
+        self.layout.copy_target().filter(|&p| p != from).or_else(|| self.layout.pane_ids().into_iter().find(|&p| p != from))
+    }
+
+    /// 사이드바·경로 조각을 눌렀을 때: Cmd/Ctrl 은 새 탭, Alt 는 반대편 패널, 아니면 현재 탭에서 연다.
+    fn open_location(&mut self, pane: PaneId, loc: Location, m: gpui::Modifiers, cx: &mut Context<Self>) {
+        let command = if cfg!(target_os = "macos") { m.platform } else { m.control };
+        if m.alt && let Some(other) = self.other_pane(pane) {
+            self.navigate(other, loc, cx);
+        } else if command {
+            self.open_tab_at(pane, loc, cx);
+        } else {
+            self.navigate(pane, loc, cx);
+        }
+    }
+
+    /// 선택한 폴더 하나(없으면 None)의 위치.
+    fn selected_dir(&self, pane: PaneId) -> Option<Location> {
+        match (self.selected_entries(pane).as_slice(), self.pane_location(pane)) {
+            ([e], Some(dir)) if e.kind == EntryKind::Dir => Some(dir.join(&e.name)),
+            _ => None,
+        }
+    }
+
+    fn open_selected_dir_in_new_tab(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        if let Some(loc) = self.selected_dir(pane) {
+            self.open_tab_at(pane, loc, cx);
+        }
+    }
+
+    /// Cmd/Ctrl+Alt+Enter: 선택한 폴더를 반대편 패널에서 연다.
+    fn open_selected_in_other_pane(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let Some(loc) = self.selected_dir(pane) else { return };
+        match self.other_pane(pane) {
+            Some(other) => self.navigate(other, loc, cx),
+            None => {
+                self.notice = Some(tr("반대편 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요").into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Cmd/Ctrl+Alt+O: 지금 폴더를 반대편 패널에도 연다.
+    fn mirror_to_other_pane(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let (Some(loc), Some(other)) = (self.pane_location(pane), self.other_pane(pane)) else {
+            self.notice = Some(tr("반대편 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요").into());
+            cx.notify();
+            return;
+        };
+        self.navigate(other, loc, cx);
+    }
+
+    /// Cmd/Ctrl+U: 포커스 패널과 반대편 패널이 보는 폴더를 맞바꾼다.
+    fn swap_panes(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let Some(other) = self.other_pane(pane) else {
+            self.notice = Some(tr("반대편 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요").into());
+            cx.notify();
+            return;
+        };
+        if let (Some(a), Some(b)) = (self.pane_location(pane), self.pane_location(other)) {
+            self.navigate(pane, b, cx);
+            self.navigate(other, a, cx);
+        }
+    }
+
+    /// Cmd/Ctrl+Alt+방향키·숫자: 패널 순서대로 이전·다음(또는 번호) 패널로 포커스를 옮긴다.
+    fn focus_pane(&mut self, to: Result<isize, usize>, cx: &mut Context<Self>) {
+        let ids = self.layout.pane_ids();
+        let at = ids.iter().position(|&p| p == self.layout.focus()).unwrap_or(0);
+        let next = match to {
+            Ok(delta) => (at as isize + delta).rem_euclid(ids.len() as isize) as usize,
+            Err(n) => n,
+        };
+        if let Some(&id) = ids.get(next) {
+            self.layout.set_focus(id);
+            cx.notify();
+        }
+    }
+
+    fn tab_location(&self, id: PaneId, index: usize) -> Option<Location> {
+        self.layout.pane(id).and_then(|p| p.tabs.get(index)).map(|t| t.location.clone())
+    }
+
+    fn tab_duplicate(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
+        let Some(loc) = self.tab_location(id, index) else { return };
+        self.stash_tab(id);
+        if let Some(p) = self.layout.pane_mut(id) {
+            p.select_tab(index);
+            p.add_tab(loc);
+        }
+        self.tab_changed(id, cx);
+    }
+
+    /// 탭을 반대편 패널로 보낸다(위치만 옮기고 방문 기록은 새로 시작한다).
+    fn tab_send(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
+        let (Some(loc), Some(other)) = (self.tab_location(id, index), self.other_pane(id)) else {
+            self.notice = Some(tr("반대편 패널이 없습니다. 레이아웃을 둘 이상으로 나누세요").into());
+            cx.notify();
+            return;
+        };
+        if self.layout.pane(id).is_none_or(|p| p.tabs.len() < 2) {
+            self.notice = Some(tr("마지막 탭은 보낼 수 없습니다").into());
+            cx.notify();
+            return;
+        }
+        self.open_tab_at(other, loc, cx);
+        self.close_tab(id, index, cx);
+        // 닫은 탭이 아니라 옮긴 탭이므로 "닫은 탭 복원" 목록에서는 뺀다.
+        self.closed_tabs.pop();
+    }
+
+    fn tab_close_others(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
+        let len = self.layout.pane(id).map_or(0, |p| p.tabs.len());
+        for j in (index + 1..len).rev() {
+            self.close_tab(id, j, cx);
+        }
+        for j in (0..index).rev() {
+            self.close_tab(id, j, cx);
+        }
+    }
+
+    fn tab_close_right(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
+        let len = self.layout.pane(id).map_or(0, |p| p.tabs.len());
+        for j in (index + 1..len).rev() {
+            self.close_tab(id, j, cx);
+        }
+    }
+
+    fn tab_copy_path(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
+        let Some(loc) = self.tab_location(id, index) else { return };
+        let text = if loc.scheme() == "local" { loc.path().to_string() } else { loc.as_str().to_string() };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+        self.notice = Some(crate::trf!("경로를 복사했습니다: {text}", text = text));
+        cx.notify();
+    }
+
     /// Cmd/Ctrl+Shift+T: 가장 최근에 닫은 탭을 다시 연다.
     fn reopen_tab(&mut self, cx: &mut Context<Self>) {
         let Some((pane, loc)) = self.closed_tabs.pop() else {
@@ -1162,6 +1326,9 @@ impl TopaView {
     /// 활성 탭이 바뀌었다. 기억해 둔 화면이 있으면 되살리고 조용히 새로 읽고, 없으면 새로 읽는다.
     fn tab_changed(&mut self, id: PaneId, cx: &mut Context<Self>) {
         self.layout.set_focus(id);
+        if let Some(active) = self.layout.pane(id).map(|p| p.active) {
+            self.tab_scrolls.entry(id).or_default().scroll_to_item(active);
+        }
         self.notice = None;
         let cached = self.layout.pane(id).and_then(|p| {
             let tab = p.active_tab();
@@ -1639,6 +1806,13 @@ impl TopaView {
             MenuAction::ToggleFavorite => self.toggle_favorite(cx),
             MenuAction::RemoveFavorite(i) => self.remove_favorite(i, cx),
             MenuAction::MoveFavorite(i, by) => self.move_favorite(i, by, cx),
+            MenuAction::OpenNewTab => self.open_selected_dir_in_new_tab(cx),
+            MenuAction::OpenOther => self.open_selected_in_other_pane(cx),
+            MenuAction::TabDuplicate(id, i) => self.tab_duplicate(id, i, cx),
+            MenuAction::TabSend(id, i) => self.tab_send(id, i, cx),
+            MenuAction::TabCloseOthers(id, i) => self.tab_close_others(id, i, cx),
+            MenuAction::TabCloseRight(id, i) => self.tab_close_right(id, i, cx),
+            MenuAction::TabCopyPath(id, i) => self.tab_copy_path(id, i, cx),
             MenuAction::ClipCopy => self.clip_selection(TransferOp::Copy, cx),
             MenuAction::ClipCut => self.clip_selection(TransferOp::Move, cx),
             MenuAction::Paste => self.paste(false, cx),
@@ -2220,6 +2394,14 @@ impl TopaView {
             return;
         }
         match event.keystroke.key.as_str() {
+            "enter" if command && mods.alt => self.open_selected_in_other_pane(cx),
+            "o" if command && mods.alt => self.mirror_to_other_pane(cx),
+            "left" | "up" if command && mods.alt => self.focus_pane(Ok(-1), cx),
+            "right" | "down" if command && mods.alt => self.focus_pane(Ok(1), cx),
+            key @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") if command && mods.alt => {
+                self.focus_pane(Err(key.parse::<usize>().unwrap_or(1) - 1), cx)
+            }
+            "u" if command => self.swap_panes(cx),
             "b" if command => self.toggle_sidebar(cx),
             "a" if command => self.select_all(cx),
             "c" if command && mods.shift => self.copy_paths(false, cx),
@@ -2624,10 +2806,20 @@ impl TopaView {
                     t.accent,
                     self.icons.get(d.to_string_lossy().as_ref()).cloned(),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let focus = this.layout.focus();
-                    this.navigate(focus, loc.clone(), cx);
+                .on_click(cx.listener({
+                    let loc = loc.clone();
+                    move |this, ev: &ClickEvent, _, cx| {
+                        let focus = this.layout.focus();
+                        this.open_location(focus, loc.clone(), ev.modifiers(), cx);
+                    }
                 }))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        let focus = this.layout.focus();
+                        this.open_tab_at(focus, loc.clone(), cx);
+                    }),
+                )
                 .on_drag(DraggedFavorite { index: i, label: name.clone() }, |d, _, _, cx| {
                     cx.new(|_| TabGhost(d.label.clone()))
                 })
@@ -2964,8 +3156,28 @@ impl TopaView {
                     this.new_tab(id, cx);
                 }
             }));
+        // 탭은 왼쪽 칸(휠로 가로 스크롤)에, `+` 는 오른쪽에 고정해서 탭이 많아도 `+` 가 잘리지 않게 한다.
+        let tab_scroll = self.tab_scrolls.get(&id).cloned().unwrap_or_default();
+        let mut strip = div()
+            .id(("tab-strip", id as usize))
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .items_end()
+            .gap(px(2.0))
+            .overflow_x_scroll()
+            .track_scroll(&tab_scroll);
         for (i, tab) in pane.tabs.iter().enumerate() {
             let active = i == pane.active;
+            // 같은 이름의 탭이 또 있으면 부모 폴더 이름을 덧붙여 구분한다.
+            let name = tab.location.display_name();
+            let title = match tab.location.parent() {
+                Some(parent) if pane.tabs.iter().enumerate().any(|(j, o)| j != i && o.location.display_name() == name) => {
+                    format!("{name} — {}", parent.display_name())
+                }
+                _ => name,
+            };
+            let full_path = if tab.location.scheme() == "local" { tab.location.path().to_string() } else { tab.location.as_str().to_string() };
             let slot = (id as usize) << 16 | i;
             let group: gpui::SharedString = format!("tab-{slot}").into();
             let mut item = div()
@@ -2975,6 +3187,7 @@ impl TopaView {
                 .items_center()
                 .gap(px(6.0))
                 .h(px(28.0))
+                .min_w(px(84.0))
                 .max_w(px(180.0))
                 .pl(px(10.0))
                 // 닫기 버튼이 없을 때(탭이 하나)는 왼쪽과 같은 여백을 둔다.
@@ -3011,7 +3224,18 @@ impl TopaView {
                         this.move_tab(id, d.index, i, cx);
                     }
                 }))
-                .child(div().flex_1().min_w(px(0.0)).truncate().child(tab.location.display_name()));
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        this.layout.set_focus(id);
+                        this.close_menu();
+                        this.open_menu_kind(ev, window, MenuKind::Tab(id, i));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .tooltip(move |_, cx| cx.new(|_| Tip(full_path.clone())).into())
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(title));
             if many {
                 // 닫기 버튼은 활성 탭이거나 마우스가 올라간 탭에서만 보인다.
                 item = item.child(
@@ -3030,9 +3254,9 @@ impl TopaView {
                         ),
                 );
             }
-            tabs = tabs.child(item);
+            strip = strip.child(item);
         }
-        tabs = tabs.child(
+        tabs = tabs.child(strip).child(
             widgets::tool_button(("tab-new", id as usize), t, true)
                 .w(px(24.0))
                 .h(px(24.0))
@@ -3184,11 +3408,22 @@ impl TopaView {
                         .hover(|d| d.bg(t.sel_inactive))
                         .active(|d| d.bg(t.press))
                         .child(name)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.layout.set_focus(id);
-                            this.navigate(id, go.clone(), cx);
-                            cx.stop_propagation();
-                        })),
+                        .on_click(cx.listener({
+                            let go = go.clone();
+                            move |this, ev: &ClickEvent, _, cx| {
+                                this.layout.set_focus(id);
+                                this.open_location(id, go.clone(), ev.modifiers(), cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, _, cx| {
+                                this.layout.set_focus(id);
+                                this.open_tab_at(id, go.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
                 );
             }
             path_box = path_box
@@ -3816,6 +4051,9 @@ impl Render for TopaView {
         if window.focused(cx).is_none() {
             self.main_focus.focus(window, cx);
         }
+        for id in self.layout.pane_ids() {
+            self.tab_scrolls.entry(id).or_default();
+        }
         let focus = self.layout.focus();
         let count = match self.data.get(&focus) {
             Some(PaneData::Ready(list)) => {
@@ -4217,6 +4455,9 @@ impl Render for TopaView {
             let one = entries.len() == 1;
             let any = !entries.is_empty();
             let open_ok = one;
+            let open_dir_ok = one && entries.first().is_some_and(|e| e.kind == EntryKind::Dir);
+            let (open_tab_key, open_other_key) =
+                if cfg!(target_os = "macos") { ("⌘↵", "⌥⌘↵") } else { ("Ctrl+Enter", "Ctrl+Alt+Enter") };
             let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
             let copy_path_key = if cfg!(target_os = "macos") { "⇧⌘C" } else { "Ctrl+Shift+C" };
             let (clip_copy_key, clip_cut_key, paste_key) =
@@ -4230,6 +4471,15 @@ impl Render for TopaView {
                 rows.push(Some((tr("아래로 이동"), "", i < last, MenuAction::MoveFavorite(i, 1), None)));
                 rows.push(None);
                 rows.push(Some((tr("즐겨찾기에서 제거"), "", true, MenuAction::RemoveFavorite(i), None)));
+            } else if let MenuKind::Tab(pid, ti) = m.kind {
+                let count = self.layout.pane(pid).map_or(0, |p| p.tabs.len());
+                rows.push(Some((tr("탭 복제"), "", true, MenuAction::TabDuplicate(pid, ti), None)));
+                rows.push(Some((tr("반대편 패널로 보내기"), "", count > 1 && self.other_pane(pid).is_some(), MenuAction::TabSend(pid, ti), None)));
+                rows.push(None);
+                rows.push(Some((tr("다른 탭 닫기"), "", count > 1, MenuAction::TabCloseOthers(pid, ti), None)));
+                rows.push(Some((tr("오른쪽 탭 닫기"), "", ti + 1 < count, MenuAction::TabCloseRight(pid, ti), None)));
+                rows.push(None);
+                rows.push(Some((tr("경로 복사"), "", true, MenuAction::TabCopyPath(pid, ti), None)));
             } else if m.kind == MenuKind::Path {
                 rows.push(Some((tr("경로 복사"), "", true, MenuAction::CopyBarPath, None)));
             } else if m.kind == MenuKind::Columns {
@@ -4242,6 +4492,8 @@ impl Render for TopaView {
             } else {
                 rows.extend([
                     Some((tr("열기"), "Enter", open_ok, MenuAction::Open, None)),
+                    Some((tr("새 탭에서 열기"), open_tab_key, open_dir_ok, MenuAction::OpenNewTab, None)),
+                    Some((tr("반대편 패널에서 열기"), open_other_key, open_dir_ok, MenuAction::OpenOther, None)),
                     Some((tr("새 폴더"), "F7", true, MenuAction::NewFolder, None)),
                     None,
                     Some((tr("복사"), "F5", any, MenuAction::Copy, None)),

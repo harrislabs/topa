@@ -61,6 +61,14 @@ one window.
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Cmd+Shift+[` / `]` | Next / previous tab |
 | `Ctrl/Cmd+Shift+T`, middle-click a tab | Reopen the last closed tab / close a tab |
 | `Esc` | Clear the selection (or cancel a running transfer) |
+| `Ctrl/Cmd+Alt+Enter` | Open the selected folder in the other pane |
+| `Ctrl/Cmd+Alt+O` | Open the current folder in the other pane too |
+| `Ctrl/Cmd+U` | Swap the folders of this pane and the other pane |
+| `Ctrl/Cmd+Alt+←/→` or `1…9` | Focus the previous / next pane, or pane by number |
+
+Clicking a sidebar favorite or a path segment with `Ctrl/Cmd` (or the middle
+button) opens it in a new tab; with `Alt` it opens in the other pane. Right-click
+a tab for duplicate, send to the other pane, and close-others/close-right.
 
 Right-clicking a row or an empty area shows a context menu with the same
 actions.
