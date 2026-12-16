@@ -65,6 +65,20 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
                 }
                 continue;
             }
+            if kind == Some("m") {
+                // m:x:y — 마우스를 그 자리로 옮기기만 한다(hover 모양 확인용).
+                let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+                if let [x, y] = n[..] {
+                    let ev = PlatformInput::MouseMove(MouseMoveEvent { position: point(px(x), px(y)), pressed_button: None, modifiers: Modifiers::default() });
+                    cx.update_window(handle.into(), |_, window, cx| {
+                        window.dispatch_event(ev, cx);
+                        window.draw(cx).clear(cx);
+                    })
+                    .ok();
+                    cx.background_executor().timer(Duration::from_millis(200)).await;
+                }
+                continue;
+            }
             let button = match kind {
                 Some("r") => MouseButton::Right,
                 _ => MouseButton::Left,

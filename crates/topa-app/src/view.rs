@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClickEvent, Image, ImageFormat, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    Bounds, ElementInputHandler, EntityInputHandler, MouseButton, MouseDownEvent, UTF16Selection, canvas, MouseMoveEvent, Pixels, Point, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
+    Bounds, ElementInputHandler, EntityInputHandler, MouseButton, MouseDownEvent, NavigationDirection, UTF16Selection, canvas, MouseMoveEvent, Pixels, Point, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
     px, rgb, rgba, uniform_list, ScrollStrategy, UniformListScrollHandle,
 };
 use topa_core::{
@@ -321,8 +321,16 @@ pub struct TopaView {
     confirm_delete: Option<PendingDelete>,
     /// 같은 이름이 있을 때 덮어쓸지 묻는 창.
     confirm_overwrite: Option<PendingOverwrite>,
-    /// 덮어쓰기 창에서 고른 값. 다시 시작한 전송이 한 번 읽고 비운다.
-    overwrite_choice: Option<bool>,
+    /// 복사·잘라 두기로 담아 둔 항목(붙여넣기용).
+    file_clip: Option<FileClip>,
+    /// 최근에 닫은 탭(패널, 위치). 마지막이 가장 최근이다.
+    closed_tabs: Vec<(PaneId, Location)>,
+    /// 폴더마다 마지막으로 골라 둔 항목 이름. 뒤로·앞으로 갈 때 그 자리를 되살린다.
+    last_pick: HashMap<String, String>,
+    /// 다음에 목록이 읽히면 선택할 이름(상위 폴더로 올라왔을 때 나온 폴더 등).
+    pending_select: HashMap<PaneId, String>,
+    /// 행이나 열 머리를 눌렀다는 표시. 목록의 빈 곳을 눌렀을 때만 선택을 비우려고 쓴다.
+    row_down: bool,
     /// 이름 바꾸기 입력 창.
     renaming: Option<Renaming>,
     /// 우클릭 메뉴.
@@ -461,6 +469,10 @@ enum MenuAction {
     MoveFavorite(usize, i8),
     /// 선택한 항목(없으면 현재 폴더)의 경로를 복사한다.
     CopyPath,
+    /// 선택한 항목을 복사·잘라 두거나, 담아 둔 항목을 붙여넣는다.
+    ClipCopy,
+    ClipCut,
+    Paste,
     /// 포커스 패널 아래에 이름 필터 칸을 연다.
     Filter,
     /// 숨김 항목 보기를 켜고 끈다.
@@ -480,10 +492,33 @@ struct Renaming {
 
 /// 대상에 같은 이름이 있어 선택을 기다리는 복사·이동.
 struct PendingOverwrite {
-    op: TransferOp,
     /// 겹치는 이름들.
     names: Vec<String>,
+    /// 확인을 받은 뒤 그대로 시작할 작업.
+    request: TransferRequest,
 }
+
+/// 아직 대기열에 넣기 전의 복사·이동·삭제 요청. 겹치는 이름을 확인한 뒤 `Job` 이 된다.
+struct TransferRequest {
+    op: TransferOp,
+    from: PaneId,
+    to: Option<PaneId>,
+    src_dir: Location,
+    dst_dir: Option<Location>,
+    entries: Vec<Entry>,
+    permanent: bool,
+}
+
+/// 복사·잘라 두기로 담아 둔 항목. 붙여넣기는 이것을 포커스 패널의 폴더로 보낸다.
+#[derive(Clone)]
+struct FileClip {
+    op: TransferOp,
+    dir: Location,
+    entries: Vec<Entry>,
+}
+
+/// 마지막으로 닫은 탭을 기억하는 개수.
+const CLOSED_TABS_KEPT: usize = 10;
 
 /// 확인을 기다리는 삭제.
 struct PendingDelete {
@@ -624,7 +659,11 @@ impl TopaView {
             renaming: None,
             saved: saved::load(),
             confirm_overwrite: None,
-            overwrite_choice: None,
+            file_clip: None,
+            closed_tabs: Vec::new(),
+            last_pick: HashMap::new(),
+            pending_select: HashMap::new(),
+            row_down: false,
             menu: None,
             shell: None,
             shell_gen: 0,
@@ -860,9 +899,19 @@ impl TopaView {
                             sel.cursor = sel.cursor.min(list.len().saturating_sub(1));
                             sel.anchor = sel.anchor.min(list.len().saturating_sub(1));
                         }
+                        // 상위로 올라오거나 뒤로 왔을 때 기억해 둔 항목을 고르고 그 자리로 스크롤한다.
+                        if let Some(at) = this.pending_select.remove(&id).and_then(|n| list.iter().position(|e| e.name == n)) {
+                            this.selected.insert(id, Selection { anchor: at, cursor: at, items: BTreeSet::from([at]) });
+                            if let Some(h) = this.scrolls.get(&id) {
+                                h.scroll_to_item(at, ScrollStrategy::Center);
+                            }
+                        }
                         PaneData::Ready(Arc::new(list))
                     }
-                    Err(err) => PaneData::Failed(err.to_string()),
+                    Err(err) => {
+                        this.pending_select.remove(&id);
+                        PaneData::Failed(err.to_string())
+                    }
                 };
                 this.data.insert(id, state);
                 cx.notify();
@@ -1015,15 +1064,34 @@ impl TopaView {
         self.tab_changed(id, cx);
     }
 
+    /// Cmd/Ctrl+Shift+T: 가장 최근에 닫은 탭을 다시 연다.
+    fn reopen_tab(&mut self, cx: &mut Context<Self>) {
+        let Some((pane, loc)) = self.closed_tabs.pop() else {
+            self.notice = Some(tr("다시 열 탭이 없습니다").into());
+            cx.notify();
+            return;
+        };
+        let id = if self.layout.pane(pane).is_some() { pane } else { self.layout.focus() };
+        self.stash_tab(id);
+        if let Some(p) = self.layout.pane_mut(id) {
+            p.add_tab(loc);
+        }
+        self.tab_changed(id, cx);
+    }
+
     fn close_tab(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
         let Some(pane) = self.layout.pane_mut(id) else { return };
         let was_active = pane.active;
-        let closed = pane.tabs.get(index).map(|t| t.id);
+        let closed = pane.tabs.get(index).map(|t| (t.id, t.location.clone()));
         if !pane.close_tab(index) {
             return;
         }
-        if let Some(tab) = closed {
+        if let Some((tab, loc)) = closed {
             self.tab_cache.remove(&(id, tab));
+            self.closed_tabs.push((id, loc));
+            if self.closed_tabs.len() > CLOSED_TABS_KEPT {
+                self.closed_tabs.remove(0);
+            }
         }
         // 활성 탭이 그대로면 목록을 다시 읽지 않는다.
         if index == was_active {
@@ -1113,7 +1181,23 @@ impl TopaView {
         cx.notify();
     }
 
+    /// 떠나기 전에 지금 폴더에서 고른 항목의 이름을 기억해 둔다(뒤로 가면 그 자리를 되살린다).
+    fn remember_pick(&mut self, id: PaneId) {
+        let (Some(loc), Some(PaneData::Ready(list)), Some(sel)) =
+            (self.pane_location(id), self.data.get(&id), self.selected.get(&id))
+        else {
+            return;
+        };
+        if let Some(e) = list.get(sel.cursor).filter(|_| !sel.items.is_empty()) {
+            if self.last_pick.len() > 200 {
+                self.last_pick.clear();
+            }
+            self.last_pick.insert(loc.as_str().to_string(), e.name.clone());
+        }
+    }
+
     fn navigate(&mut self, id: PaneId, location: Location, cx: &mut Context<Self>) {
+        self.remember_pick(id);
         if let Some(pane) = self.layout.pane_mut(id) {
             let active = pane.active;
             pane.tabs[active].go(location);
@@ -1131,21 +1215,29 @@ impl TopaView {
     }
 
     fn go_back(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        self.remember_pick(id);
         let moved = self.layout.pane_mut(id).is_some_and(|p| {
             let active = p.active;
             p.tabs[active].go_back()
         });
         if moved {
+            if let Some(name) = self.pane_location(id).and_then(|l| self.last_pick.get(l.as_str()).cloned()) {
+                self.pending_select.insert(id, name);
+            }
             self.after_location_change(id, cx);
         }
     }
 
     fn go_forward(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        self.remember_pick(id);
         let moved = self.layout.pane_mut(id).is_some_and(|p| {
             let active = p.active;
             p.tabs[active].go_forward()
         });
         if moved {
+            if let Some(name) = self.pane_location(id).and_then(|l| self.last_pick.get(l.as_str()).cloned()) {
+                self.pending_select.insert(id, name);
+            }
             self.after_location_change(id, cx);
         }
     }
@@ -1547,6 +1639,9 @@ impl TopaView {
             MenuAction::ToggleFavorite => self.toggle_favorite(cx),
             MenuAction::RemoveFavorite(i) => self.remove_favorite(i, cx),
             MenuAction::MoveFavorite(i, by) => self.move_favorite(i, by, cx),
+            MenuAction::ClipCopy => self.clip_selection(TransferOp::Copy, cx),
+            MenuAction::ClipCut => self.clip_selection(TransferOp::Move, cx),
+            MenuAction::Paste => self.paste(false, cx),
             MenuAction::Filter => self.open_filter(cx),
             MenuAction::ToggleHidden => self.toggle_hidden(cx),
             MenuAction::CopyPath => self.copy_paths(false, cx),
@@ -1740,9 +1835,7 @@ impl TopaView {
     /// 덮어쓰기 창의 선택(true 덮어쓰기, false 건너뛰기)으로 전송을 다시 시작한다.
     fn answer_overwrite(&mut self, overwrite: bool, cx: &mut Context<Self>) {
         if let Some(p) = self.confirm_overwrite.take() {
-            self.overwrite_choice = Some(overwrite);
-            self.start_transfer(p.op, None, cx);
-            self.overwrite_choice = None;
+            self.submit_job(p.request, overwrite, cx);
         }
     }
 
@@ -1780,32 +1873,39 @@ impl TopaView {
             cx.notify();
             return;
         }
-        if dst_dir.as_ref() == Some(&src_dir) {
+        self.request_transfer(TransferRequest { op, from, to, src_dir, dst_dir, entries, permanent }, cx);
+    }
+
+    /// 요청을 검사한다: 같은 폴더면 거절하고, 대상에 같은 이름이 있으면 덮어쓸지 묻고, 아니면 바로 시작한다.
+    fn request_transfer(&mut self, r: TransferRequest, cx: &mut Context<Self>) {
+        let verb = r.op.verb();
+        if r.dst_dir.as_ref() == Some(&r.src_dir) {
             self.notice = Some(crate::trf!("같은 폴더로는 {verb}할 수 없습니다", verb = verb));
             cx.notify();
             return;
         }
-        let overwrite = match (self.overwrite_choice.take(), to) {
-            (Some(choice), _) => choice,
-            (None, Some(to)) if op != TransferOp::Delete => {
-                // 대상 패널에 이미 불러온 목록으로 겹치는 이름을 찾는다.
-                let names: Vec<String> = match self.data.get(&to) {
-                    Some(PaneData::Ready(list)) => entries
-                        .iter()
-                        .filter(|e| list.iter().any(|d| d.name == e.name))
-                        .map(|e| e.name.clone())
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                if !names.is_empty() {
-                    self.confirm_overwrite = Some(PendingOverwrite { op, names });
-                    cx.notify();
-                    return;
+        if r.op != TransferOp::Delete
+            && let Some(to) = r.to
+        {
+            // 대상 패널에 이미 불러온 목록으로 겹치는 이름을 찾는다.
+            let names: Vec<String> = match self.data.get(&to) {
+                Some(PaneData::Ready(list)) => {
+                    r.entries.iter().filter(|e| list.iter().any(|d| d.name == e.name)).map(|e| e.name.clone()).collect()
                 }
-                false
+                _ => Vec::new(),
+            };
+            if !names.is_empty() {
+                self.confirm_overwrite = Some(PendingOverwrite { names, request: r });
+                cx.notify();
+                return;
             }
-            _ => false,
-        };
+        }
+        self.submit_job(r, false, cx);
+    }
+
+    /// 확인을 마친 요청을 작업으로 만들어 시작하거나 대기열에 세운다.
+    fn submit_job(&mut self, r: TransferRequest, overwrite: bool, cx: &mut Context<Self>) {
+        let TransferRequest { op, from, to, src_dir, dst_dir, entries, permanent } = r;
         let job = Job { op, from, to, src_dir, dst_dir, entries, overwrite, permanent };
         if self.transfer.is_some() {
             self.queue.push_back(job);
@@ -1814,6 +1914,53 @@ impl TopaView {
         } else {
             self.run_job(job, cx);
         }
+    }
+
+    /// Cmd/Ctrl+C·X: 선택한 항목을 담아 둔다. 붙여넣기(Cmd/Ctrl+V)가 포커스 패널의 폴더로 보낸다.
+    fn clip_selection(&mut self, op: TransferOp, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let entries = self.selected_entries(pane);
+        let Some(dir) = self.pane_location(pane) else { return };
+        if entries.is_empty() {
+            self.notice = Some(crate::trf!("{verb}할 항목을 먼저 선택하세요", verb = op.verb()));
+            cx.notify();
+            return;
+        }
+        let label = if entries.len() == 1 { entries[0].name.clone() } else { crate::trf!("{n}개 항목", n = entries.len()) };
+        let key = if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" };
+        self.notice = Some(if op == TransferOp::Copy {
+            crate::trf!("복사해 둠: {label} · 붙여넣기 {key}", label = label, key = key)
+        } else {
+            crate::trf!("잘라 둠: {label} · 붙여넣기 {key}", label = label, key = key)
+        });
+        self.file_clip = Some(FileClip { op, dir, entries });
+        cx.notify();
+    }
+
+    /// Cmd/Ctrl+V: 담아 둔 항목을 포커스 패널의 폴더로 보낸다. `as_move` 면 복사로 담았어도 이동한다.
+    fn paste(&mut self, as_move: bool, cx: &mut Context<Self>) {
+        let Some(clip) = self.file_clip.clone() else {
+            self.notice = Some(tr("붙여넣을 항목이 없습니다. 먼저 복사하거나 잘라 두세요").into());
+            cx.notify();
+            return;
+        };
+        let to = self.layout.focus();
+        let Some(dst_dir) = self.pane_location(to) else { return };
+        let op = if as_move { TransferOp::Move } else { clip.op };
+        // 원본 폴더를 보여 주는 다른 패널(없으면 없는 번호)은 이동 뒤에 목록을 새로 읽는다.
+        let from = self
+            .layout
+            .pane_ids()
+            .into_iter()
+            .find(|&p| p != to && self.pane_location(p).as_ref() == Some(&clip.dir))
+            .unwrap_or(PaneId::MAX);
+        if op == TransferOp::Move && dst_dir != clip.dir {
+            self.file_clip = None;
+        }
+        self.request_transfer(
+            TransferRequest { op, from, to: Some(to), src_dir: clip.dir, dst_dir: Some(dst_dir), entries: clip.entries, permanent: false },
+            cx,
+        );
     }
 
     /// 대기열의 다음 작업을 시작한다. 없으면 false.
@@ -1939,7 +2086,11 @@ impl TopaView {
     }
 
     fn go_up(&mut self, id: PaneId, cx: &mut Context<Self>) {
-        if let Some(parent) = self.pane_location(id).and_then(|l| l.parent()) {
+        if let Some(current) = self.pane_location(id)
+            && let Some(parent) = current.parent()
+        {
+            // 올라간 곳에서 방금 나온 폴더를 골라 둔다.
+            self.pending_select.insert(id, current.display_name());
             self.navigate(id, parent, cx);
         }
     }
@@ -2072,6 +2223,19 @@ impl TopaView {
             "b" if command => self.toggle_sidebar(cx),
             "a" if command => self.select_all(cx),
             "c" if command && mods.shift => self.copy_paths(false, cx),
+            "c" if command => self.clip_selection(TransferOp::Copy, cx),
+            "x" if command => self.clip_selection(TransferOp::Move, cx),
+            "v" if command => self.paste(mods.alt, cx),
+            "n" if command && mods.shift => self.ask_new_folder(cx),
+            "t" if command && mods.shift => self.reopen_tab(cx),
+            "[" if command && mods.shift => self.cycle_tab(self.layout.focus(), -1, cx),
+            "]" if command && mods.shift => self.cycle_tab(self.layout.focus(), 1, cx),
+            "[" if command => self.go_back(self.layout.focus(), cx),
+            "]" if command => self.go_forward(self.layout.focus(), cx),
+            "up" if (cfg!(target_os = "macos") && command) || mods.alt => self.go_up(self.layout.focus(), cx),
+            "down" if cfg!(target_os = "macos") && command => self.open_cursor(cx),
+            "backspace" | "delete" if cfg!(target_os = "macos") && command => self.ask_delete(false, cx),
+            "tab" if mods.control => self.cycle_tab(self.layout.focus(), if mods.shift { -1 } else { 1 }, cx),
             "t" if command => self.new_tab(self.layout.focus(), cx),
             "w" if command => {
                 let id = self.layout.focus();
@@ -2115,7 +2279,18 @@ impl TopaView {
             "f2" => self.ask_rename(cx),
             "f7" => self.ask_new_folder(cx),
             "f8" | "delete" => self.ask_delete(mods.shift, cx),
-            "escape" => self.cancel_copy(cx),
+            "escape" => {
+                if self.transfer.is_some() {
+                    self.cancel_copy(cx);
+                } else {
+                    // 전송 중이 아니면 Esc 는 선택을 비운다.
+                    let pane = self.layout.focus();
+                    if self.selected.get(&pane).is_some_and(|s| !s.items.is_empty()) {
+                        self.selected.insert(pane, Selection::default());
+                        cx.notify();
+                    }
+                }
+            }
             _ => self.type_select(event, cx),
         }
     }
@@ -2645,6 +2820,8 @@ impl TopaView {
                 div()
                     .id(("row", i))
                     .w_full()
+                    .when(!sel, |d| d.hover(|d| d.bg(Rgba { a: 0.6, ..t.sel_inactive })))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.row_down = true))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -2778,10 +2955,18 @@ impl TopaView {
             .px(px(8.0))
             .pt(px(6.0))
             .bg(t.bg)
-            .overflow_hidden();
+            .overflow_hidden()
+            .id(("tab-bar", id as usize))
+            // 탭이 없는 빈 줄을 더블클릭하면 새 탭.
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.click_count() >= 2 {
+                    this.layout.set_focus(id);
+                    this.new_tab(id, cx);
+                }
+            }));
         for (i, tab) in pane.tabs.iter().enumerate() {
             let active = i == pane.active;
-            let slot = id as usize * 64 + i;
+            let slot = (id as usize) << 16 | i;
             let group: gpui::SharedString = format!("tab-{slot}").into();
             let mut item = div()
                 .id(("tab", slot))
@@ -2805,6 +2990,14 @@ impl TopaView {
                     cx.listener(move |this, _, _, cx| {
                         this.layout.set_focus(id);
                         this.select_tab(id, i, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        // 가운데 버튼으로 탭 닫기.
+                        this.close_tab(id, i, cx);
                         cx.stop_propagation();
                     }),
                 )
@@ -3065,6 +3258,7 @@ impl TopaView {
             .text_size(px(11.0))
             .border_b_1()
             .border_color(t.line)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.row_down = true))
             .child(head_cell(SortKey::Name, tr("이름"), None, false, false))
             .when(show_modified, |d| d.child(head_cell(SortKey::Modified, tr("수정한 날짜"), Some(COL_MODIFIED), false, true)))
             .when(show_kind, |d| d.child(head_cell(SortKey::Kind, tr("유형"), Some(COL_KIND), false, true)))
@@ -3079,7 +3273,26 @@ impl TopaView {
                 }),
             );
 
-        let mut list = div().flex().flex_col().flex_1().overflow_hidden().child(header);
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .overflow_hidden()
+            // 행이나 열 머리가 아닌 빈 곳을 누르면 선택을 비운다(Shift·Cmd/Ctrl 을 누른 채면 그대로 둔다).
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    if std::mem::take(&mut this.row_down) {
+                        return;
+                    }
+                    let m = ev.modifiers;
+                    if !(m.shift || m.platform || m.control) && this.selected.get(&id).is_some_and(|s| !s.items.is_empty()) {
+                        this.selected.insert(id, Selection::default());
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(header);
         let notice = |text: String, color: Rgba| {
             div().px(px(12.0)).py(px(10.0)).text_color(color).child(text)
         };
@@ -3141,6 +3354,20 @@ impl TopaView {
                     this.selected.insert(id, Selection::default());
                     this.open_menu(ev, window, cx);
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(move |this, _, _, cx| {
+                    this.layout.set_focus(id);
+                    this.go_back(id, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(move |this, _, _, cx| {
+                    this.layout.set_focus(id);
+                    this.go_forward(id, cx);
                 }),
             )
             .child(tabs)
@@ -3992,6 +4219,8 @@ impl Render for TopaView {
             let open_ok = one;
             let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
             let copy_path_key = if cfg!(target_os = "macos") { "⇧⌘C" } else { "Ctrl+Shift+C" };
+            let (clip_copy_key, clip_cut_key, paste_key) =
+                if cfg!(target_os = "macos") { ("⌘C", "⌘X", "⌘V") } else { ("Ctrl+C", "Ctrl+X", "Ctrl+V") };
             let filter_key = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
             let hidden_key = if cfg!(target_os = "macos") { "⇧⌘." } else { "Ctrl+H" };
             let mut rows: Vec<Option<MenuRow>> = Vec::new();
@@ -4019,6 +4248,10 @@ impl Render for TopaView {
                     Some((tr("이동"), "F6", any, MenuAction::Move, None)),
                     Some((tr("이름 바꾸기"), "F2", one, MenuAction::Rename, None)),
                     Some((tr("삭제"), "F8", any, MenuAction::Delete, None)),
+                    None,
+                    Some((tr("복사해 두기"), clip_copy_key, any, MenuAction::ClipCopy, None)),
+                    Some((tr("잘라 두기"), clip_cut_key, any, MenuAction::ClipCut, None)),
+                    Some((tr("붙여넣기"), paste_key, self.file_clip.is_some(), MenuAction::Paste, None)),
                     None,
                     Some((tr("모두 선택"), all_key, true, MenuAction::SelectAll, None)),
                     Some((tr("경로 복사"), copy_path_key, true, MenuAction::CopyPath, None)),

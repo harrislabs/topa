@@ -50,6 +50,17 @@ one window.
 | `Ctrl/Cmd+1…9`, `Ctrl+PageUp/PageDown` | Switch tab |
 | `Ctrl/Cmd+Enter`, middle click | Open the selected folder in a new tab |
 | `Ctrl/Cmd+B` | Toggle the sidebar |
+| Type letters | Jump to the item whose name starts with them |
+| `Ctrl/Cmd+F` | Filter the focused pane by name (`Esc` closes) |
+| `Ctrl/Cmd+Shift+.` (macOS), `Ctrl+H` | Show / hide hidden items |
+| `Ctrl/Cmd+C` / `X` / `V` | Copy / cut / paste into the focused pane (`Alt+V` pastes as a move) |
+| `Ctrl/Cmd+Shift+N` | New folder |
+| `Cmd+Delete` (macOS) | Move to trash |
+| `Cmd+↑` (macOS), `Alt+↑` | Parent folder (the folder you left is selected) |
+| `Cmd+[` / `Cmd+]`, `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Cmd+Shift+[` / `]` | Next / previous tab |
+| `Ctrl/Cmd+Shift+T`, middle-click a tab | Reopen the last closed tab / close a tab |
+| `Esc` | Clear the selection (or cancel a running transfer) |
 
 Right-clicking a row or an empty area shows a context menu with the same
 actions.
