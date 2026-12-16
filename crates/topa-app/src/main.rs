@@ -32,7 +32,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("topa".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.0), px(12.0))),
+                    traffic_light_position: Some(point(px(14.0), px(14.0))),
                 }),
                 ..Default::default()
             },

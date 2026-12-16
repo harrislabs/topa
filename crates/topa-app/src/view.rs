@@ -3097,13 +3097,18 @@ impl TopaView {
 
     /// 직접 그리는 타이틀바. macOS 는 신호등 버튼이 왼쪽에 남고,
     /// 그 밖의 OS 는 오른쪽에 최소화/최대화/닫기 버튼을 그린다.
-    fn titlebar(&self, window: &Window) -> impl IntoElement {
+    fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let left_pad = if cfg!(target_os = "macos") { 92.0 } else { 12.0 };
+        let mut icons = div().flex().gap(px(2.0));
+        for p in Preset::ALL {
+            icons = icons.child(self.layout_icon(p, cx));
+        }
         // 끌기 영역과 캡션 버튼은 반드시 형제여야 한다. Windows 는 그려진 순서대로 처음 맞는
         // 영역을 쓰기 때문에, 끌기 영역이 버튼을 감싸면 버튼 클릭이 전부 끌기로 처리된다.
+        // 툴바 버튼도 끌기 영역의 자식이 아니라 형제로 둔다.
         let bar = div()
-            .h(px(36.0))
+            .h(px(40.0))
             .flex_none()
             .flex()
             .items_center()
@@ -3113,12 +3118,31 @@ impl TopaView {
             .child(
                 div()
                     .window_control_area(WindowControlArea::Drag)
-                    .flex_1()
                     .h_full()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .pl(px(left_pad))
+                    .pr(px(10.0))
                     .child(img(self.app_icon.clone()).w(px(20.0)).h(px(20.0)).flex_none()),
+            )
+            .child(
+                widgets::tool_button("toggle-sidebar", t, true)
+                    .when(!self.sidebar_collapsed, |d| d.bg(t.sel_inactive))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+                    .child(widgets::icon(Icon::Sidebar, 16.0, t.text)),
+            )
+            .child(div().window_control_area(WindowControlArea::Drag).flex_1().h_full())
+            .child(icons)
+            .child(
+                div().px(px(10.0)).child(
+                    widgets::tool_button("open-settings", t, true)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_open = true;
+                            cx.notify();
+                        }))
+                        .child(widgets::icon(Icon::Gear, 16.0, t.text)),
+                ),
             );
         #[cfg(not(target_os = "macos"))]
         let bar = {
@@ -3191,40 +3215,6 @@ impl TopaView {
                 cx.notify();
             }))
             .child(icon)
-    }
-
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let mut icons = div().flex().gap(px(2.0));
-        for p in Preset::ALL {
-            icons = icons.child(self.layout_icon(p, cx));
-        }
-        div()
-            .h(px(42.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .bg(t.toolbar)
-            .border_b_1()
-            .border_color(t.line)
-            .child(
-                widgets::tool_button("toggle-sidebar", t, true)
-                    .when(!self.sidebar_collapsed, |d| d.bg(t.sel_inactive))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-                    .child(widgets::icon(Icon::Sidebar, 16.0, t.text)),
-            )
-            .child(div().flex_1())
-            .child(icons)
-            .child(
-                widgets::tool_button("open-settings", t, true)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_open = true;
-                        cx.notify();
-                    }))
-                    .child(widgets::icon(Icon::Gear, 16.0, t.text)),
-            )
     }
 
     // ---- 사이드바 ----
@@ -5835,8 +5825,7 @@ impl Render for TopaView {
             .bg(t.bg)
             .text_color(t.text)
             .text_size(px(13.0))
-            .child(self.titlebar(window))
-            .child(self.toolbar(cx))
+            .child(self.titlebar(window, cx))
             .child(
                 div()
                     .flex_1()
