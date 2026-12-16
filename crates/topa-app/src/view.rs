@@ -504,6 +504,53 @@ impl TopaView {
         .detach();
     }
 
+    /// 활성 탭의 위치를 복제한 새 탭을 만들어 연다.
+    fn new_tab(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        let Some(loc) = self.pane_location(id) else { return };
+        if let Some(pane) = self.layout.pane_mut(id) {
+            pane.add_tab(loc);
+        }
+        self.tab_changed(id, cx);
+    }
+
+    fn close_tab(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
+        let Some(pane) = self.layout.pane_mut(id) else { return };
+        let was_active = pane.active;
+        if !pane.close_tab(index) {
+            return;
+        }
+        // 활성 탭이 그대로면 목록을 다시 읽지 않는다.
+        if index == was_active {
+            self.tab_changed(id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn select_tab(&mut self, id: PaneId, index: usize, cx: &mut Context<Self>) {
+        let Some(pane) = self.layout.pane_mut(id) else { return };
+        let before = pane.active;
+        if pane.select_tab(index) && pane.active != before {
+            self.tab_changed(id, cx);
+        }
+    }
+
+    fn cycle_tab(&mut self, id: PaneId, delta: isize, cx: &mut Context<Self>) {
+        let Some(pane) = self.layout.pane_mut(id) else { return };
+        if pane.tabs.len() > 1 {
+            pane.cycle_tab(delta);
+            self.tab_changed(id, cx);
+        }
+    }
+
+    /// 활성 탭이 바뀌었다. 그 탭의 위치 목록을 새로 읽는다.
+    fn tab_changed(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        self.layout.set_focus(id);
+        self.notice = None;
+        self.load(id, cx);
+        cx.notify();
+    }
+
     fn navigate(&mut self, id: PaneId, location: Location, cx: &mut Context<Self>) {
         if let Some(pane) = self.layout.pane_mut(id) {
             let active = pane.active;
@@ -1047,6 +1094,19 @@ impl TopaView {
         match event.keystroke.key.as_str() {
             "b" if command => self.toggle_sidebar(cx),
             "a" if command => self.select_all(cx),
+            "t" if command => self.new_tab(self.layout.focus(), cx),
+            "w" if command => {
+                let id = self.layout.focus();
+                if let Some(active) = self.layout.pane(id).map(|p| p.active) {
+                    self.close_tab(id, active, cx);
+                }
+            }
+            "pageup" if mods.control => self.cycle_tab(self.layout.focus(), -1, cx),
+            "pagedown" if mods.control => self.cycle_tab(self.layout.focus(), 1, cx),
+            key @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") if command => {
+                let index = key.parse::<usize>().unwrap_or(1) - 1;
+                self.select_tab(self.layout.focus(), index, cx);
+            }
             "up" => self.move_cursor(|c, last| c.map_or(last, |c| c.saturating_sub(1)), mods.shift, cx),
             "down" => self.move_cursor(|c, _| c.map_or(0, |c| c + 1), mods.shift, cx),
             "pageup" => self.move_cursor(|c, last| c.map_or(last, |c| c.saturating_sub(10)), mods.shift, cx),
@@ -1706,27 +1766,80 @@ impl TopaView {
             }
         }
 
-        let tabs = div()
+        let many = pane.tabs.len() > 1;
+        let mut tabs = div()
             .flex()
             .flex_none()
+            .items_end()
+            .gap(px(2.0))
             .h(px(28.0))
             .px(px(6.0))
             .pt(px(4.0))
             .bg(t.toolbar)
             .border_b_1()
             .border_color(t.line)
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(3.0))
-                    .rounded_t(px(6.0))
-                    .bg(t.bg)
-                    .border_1()
-                    .border_b_0()
-                    .border_color(t.line)
-                    .text_color(t.text)
-                    .child(loc.display_name()),
-            );
+            .overflow_hidden();
+        for (i, tab) in pane.tabs.iter().enumerate() {
+            let active = i == pane.active;
+            let slot = id as usize * 64 + i;
+            let mut item = div()
+                .id(("tab", slot))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .max_w(px(170.0))
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded_t(px(6.0))
+                .border_1()
+                .border_b_0()
+                .border_color(if active { t.line } else { t.toolbar })
+                .when(active, |d| d.bg(t.bg).text_color(t.text))
+                .when(!active, |d| d.text_color(t.text2).hover(|d| d.bg(t.bg_alt)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.layout.set_focus(id);
+                        this.select_tab(id, i, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(div().overflow_hidden().whitespace_nowrap().child(tab.location.display_name()));
+            if many {
+                item = item.child(
+                    div()
+                        .id(("tab-close", slot))
+                        .text_size(px(11.0))
+                        .text_color(t.text2)
+                        .hover(|d| d.text_color(t.text))
+                        .child("×")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.close_tab(id, i, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+            tabs = tabs.child(item);
+        }
+        tabs = tabs.child(
+            div()
+                .id(("tab-new", id as usize))
+                .px(px(8.0))
+                .py(px(3.0))
+                .text_color(t.text2)
+                .hover(|d| d.text_color(t.text))
+                .child("+")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.new_tab(id, cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+        );
 
         let header = div()
             .flex()

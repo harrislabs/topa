@@ -35,6 +35,42 @@ impl Pane {
     pub fn active_tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
+
+    /// 활성 탭 바로 뒤에 새 탭을 만들어 활성화하고, 그 위치를 돌려준다.
+    pub fn add_tab(&mut self, location: Location) -> usize {
+        let at = self.active + 1;
+        self.tabs.insert(at, Tab { location });
+        self.active = at;
+        at
+    }
+
+    /// `index` 탭을 닫는다. 마지막 하나는 닫지 않는다. 닫았으면 `true`.
+    /// 활성 탭을 닫으면 오른쪽(없으면 왼쪽) 탭이 활성이 된다.
+    pub fn close_tab(&mut self, index: usize) -> bool {
+        if self.tabs.len() <= 1 || index >= self.tabs.len() {
+            return false;
+        }
+        self.tabs.remove(index);
+        if index < self.active || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        true
+    }
+
+    /// `index` 탭을 활성화한다. 범위를 벗어나면 무시하고 `false`.
+    pub fn select_tab(&mut self, index: usize) -> bool {
+        if index >= self.tabs.len() {
+            return false;
+        }
+        self.active = index;
+        true
+    }
+
+    /// 활성 탭을 `delta` 만큼 옮긴다(끝에서 반대쪽으로 돌아온다).
+    pub fn cycle_tab(&mut self, delta: isize) {
+        let n = self.tabs.len() as isize;
+        self.active = (self.active as isize + delta).rem_euclid(n) as usize;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -342,6 +378,45 @@ mod tests {
         assert_eq!(l.copy_target(), Some(2));
         assert!(l.close(2));
         assert_eq!(l.copy_target(), Some(0));
+    }
+
+    #[test]
+    fn tabs_open_after_active_and_close_keep_a_valid_active() {
+        let mut l = Layout::single(Location::local("/a"));
+        let p = l.pane_mut(0).unwrap();
+        assert_eq!(p.add_tab(Location::local("/b")), 1);
+        assert_eq!(p.add_tab(Location::local("/c")), 2);
+        assert_eq!(p.active_tab().location.path(), "/c");
+        p.select_tab(0);
+        assert_eq!(p.add_tab(Location::local("/d")), 1); // 활성 탭 바로 뒤
+        let order: Vec<_> = p.tabs.iter().map(|t| t.location.path()).collect();
+        assert_eq!(order, ["/a", "/d", "/b", "/c"]);
+
+        // 활성 탭 왼쪽을 닫으면 같은 탭이 계속 활성이다.
+        p.select_tab(2);
+        assert!(p.close_tab(0));
+        assert_eq!(p.active_tab().location.path(), "/b");
+        // 맨 오른쪽 활성 탭을 닫으면 왼쪽으로 옮겨 간다.
+        p.select_tab(p.tabs.len() - 1);
+        assert!(p.close_tab(p.tabs.len() - 1));
+        assert_eq!(p.active_tab().location.path(), "/b");
+        // 마지막 하나는 닫히지 않고, 범위 밖 번호는 무시한다.
+        assert!(p.close_tab(0));
+        assert!(!p.close_tab(0));
+        assert!(!p.select_tab(5));
+        assert_eq!(p.tabs.len(), 1);
+    }
+
+    #[test]
+    fn cycle_tab_wraps_around() {
+        let mut l = Layout::single(Location::local("/a"));
+        let p = l.pane_mut(0).unwrap();
+        p.add_tab(Location::local("/b"));
+        p.add_tab(Location::local("/c"));
+        p.cycle_tab(1);
+        assert_eq!(p.active, 0);
+        p.cycle_tab(-1);
+        assert_eq!(p.active, 2);
     }
 
     #[test]
