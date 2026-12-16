@@ -54,13 +54,16 @@ fn override_var(name: &str) -> Option<String> {
     if cfg!(debug_assertions) { std::env::var(name).ok() } else { None }
 }
 
-fn agent() -> Result<ureq::Agent, String> {
+/// `platform` 이 참이면 OS 인증서 저장소(회사 프록시가 심은 인증서도 믿음), 아니면 내장 루트를 쓴다.
+fn agent(platform: bool) -> Result<ureq::Agent, String> {
     // 앱 전체가 ring 을 쓰므로 같은 것으로 맞춘다(양자내성 키 교환은 필요 없다).
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let roots = if platform { ureq::tls::RootCerts::PlatformVerifier } else { ureq::tls::RootCerts::WebPki };
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
         .unversioned_rustls_crypto_provider(provider)
+        .root_certs(roots)
         .build();
     let config = ureq::Agent::config_builder()
         .tls_config(tls)
@@ -69,6 +72,19 @@ fn agent() -> Result<ureq::Agent, String> {
         .timeout_connect(Some(Duration::from_secs(15)))
         .build();
     Ok(config.into())
+}
+
+/// OS 인증서 저장소로 먼저 시도하고, 실패하면 내장 루트로 다시 시도한다.
+/// 둘 다 실패하면 두 원인을 함께 돌려줘 사용자가 무엇이 막혔는지 알 수 있게 한다.
+fn with_agent<T>(mut op: impl FnMut(&ureq::Agent) -> Result<T, String>) -> Result<T, String> {
+    let first = agent(true).and_then(|a| op(&a));
+    match first {
+        Ok(v) => Ok(v),
+        Err(e1) => match agent(false).and_then(|a| op(&a)) {
+            Ok(v) => Ok(v),
+            Err(e2) => Err(if e1 == e2 { e2 } else { format!("{e2} (OS 인증서로도 실패: {e1})") }),
+        },
+    }
 }
 
 /// 릴리즈 목록 JSON 에서 `current` 보다 높은 가장 새 버전을 고른다. 서명 파일이 아직
@@ -116,13 +132,15 @@ pub fn check(current: &str) -> Result<Option<Update>, String> {
     let Some(suffix) = platform_suffix() else { return Ok(None) };
     let current = Version::parse(current).ok_or("현재 버전을 해석할 수 없음")?;
     let url = override_var("TOPA_UPDATE_URL").unwrap_or_else(|| RELEASES_URL.to_string());
-    let mut body = agent()?
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("업데이트 확인 실패: {e}"))?
-        .into_body();
-    let text = body.read_to_string().map_err(|e| format!("업데이트 확인 실패: {e}"))?;
+    let text = with_agent(|agent| {
+        let mut body = agent
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| format!("업데이트 확인 실패: {e}"))?
+            .into_body();
+        body.read_to_string().map_err(|e| format!("업데이트 확인 실패: {e}"))
+    })?;
     newest(&text, &current, suffix)
 }
 
@@ -140,17 +158,18 @@ pub fn download(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("임시 폴더 만들기 실패: {e}"))?;
-    let agent = agent()?;
-
-    let sig = agent
-        .get(&update.sig_url)
-        .call()
-        .map_err(|e| format!("서명 받기 실패: {e}"))?
-        .into_body()
-        .read_to_string()
-        .map_err(|e| format!("서명 받기 실패: {e}"))?;
-
-    let response = agent.get(&update.file_url).call().map_err(|e| format!("내려받기 실패: {e}"))?;
+    // 서명과 본문 요청 모두 같은 인증서 방식으로 보낸다(먼저 되는 쪽을 고른다).
+    let (sig, response) = with_agent(|agent| {
+        let sig = agent
+            .get(&update.sig_url)
+            .call()
+            .map_err(|e| format!("서명 받기 실패: {e}"))?
+            .into_body()
+            .read_to_string()
+            .map_err(|e| format!("서명 받기 실패: {e}"))?;
+        let response = agent.get(&update.file_url).call().map_err(|e| format!("내려받기 실패: {e}"))?;
+        Ok((sig, response))
+    })?;
     let total = response
         .headers()
         .get("content-length")

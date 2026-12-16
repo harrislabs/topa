@@ -24,6 +24,24 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// 설정 폴더의 로그 파일 끝에 한 줄을 덧붙인다. 너무 커지면(64KB) 앞쪽 절반을 버린다. 실패는 무시한다.
+pub fn append_log(file: &str, line: &str) {
+    let Some(dir) = config_dir() else { return };
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(file);
+    if fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024)
+        && let Ok(text) = fs::read_to_string(&path)
+    {
+        let cut = text.len() / 2;
+        let from = text[cut..].find('\n').map_or(cut, |i| cut + i + 1);
+        let _ = fs::write(&path, &text[from..]);
+    }
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// 패널 하나의 탭. 로컬 폴더만 저장한다(원격은 다시 접속해야 하므로).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PaneTabs {

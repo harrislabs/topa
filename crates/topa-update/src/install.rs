@@ -114,6 +114,8 @@ fn windows(setup: &Path) -> Result<(), String> {
     // 설치 프로그램이 앱을 닫고 교체한 뒤 다시 켠다. 호출한 쪽은 곧바로 종료해야 한다.
     Command::new(setup)
         .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"])
+        // 설치가 실패해도 이유를 볼 수 있게 설치 프로그램의 기록을 남긴다.
+        .arg(format!("/LOG={}", std::env::temp_dir().join("topa-update-setup.log").display()))
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| format!("설치 프로그램을 실행하지 못함: {e}"))?;

@@ -74,6 +74,47 @@ jobs:
           $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
           New-Item -ItemType Directory -Force -Path dist/probe | Out-Null
           $icon.ToBitmap().Save("dist/probe/exe-icon.png")
+      - name: Smoke-test the Explorer menu host
+        # Runs the real shell host against real paths. Informational: the output shows up in the log.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target/release/topa.exe).Path
+          function Probe($lines) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = "--shell-host"
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.UseShellExecute = $false
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $p = [System.Diagnostics.Process]::Start($psi)
+            foreach ($l in $lines) { $p.StandardInput.WriteLine($l) }
+            $p.StandardInput.WriteLine("GO")
+            $p.StandardInput.Flush()
+            $out = New-Object System.Collections.Generic.List[string]
+            while ($true) {
+              $line = $p.StandardOutput.ReadLine()
+              if ($null -eq $line) { break }
+              $out.Add($line)
+              if ($line -eq "END" -or $line.StartsWith("ERR")) { break }
+            }
+            try { $p.StandardInput.WriteLine("QUIT"); $p.StandardInput.Close() } catch {}
+            if (-not $p.WaitForExit(15000)) { $p.Kill() }
+            Write-Host "stderr: $($p.StandardError.ReadToEnd())"
+            return ,$out
+          }
+          $failed = $false
+          foreach ($case in @(@("DIR`tC:\Windows"), @("PATH`tC:\Windows\notepad.exe"), @("PATH`tC:/Windows/notepad.exe"))) {
+            Write-Host "== $($case -join ' ')"
+            $out = Probe $case
+            $items = ($out | Where-Object { $_.StartsWith("M`t") }).Count
+            Write-Host "menu items: $items"
+            $out | Select-Object -First 8 | ForEach-Object { Write-Host "  $_" }
+            if ($items -lt 1 -or ($out | Where-Object { $_.StartsWith("ERR") })) { $failed = $true }
+          }
+          if ($failed) { throw "shell host did not produce a menu" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-icon-probe

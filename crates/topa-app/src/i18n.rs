@@ -172,12 +172,20 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "파일 폴더" => "File folder",
         "{ext} 파일" => "{ext} file",
         "파일" => "File",
+        "경로 복사" => "Copy path",
+        "경로를 복사했습니다" => "Path copied",
         // 설정 화면
         "설정" => "Settings",
         "언어" => "Language",
         "시스템 설정 따름" => "Follow system",
         "시작할 때 새 버전 확인" => "Check for updates at startup",
         "닫기" => "Close",
+        "지금 업데이트 확인" => "Check for updates now",
+        "지금 업데이트" => "Update now",
+        "확인하는 중…" => "Checking…",
+        "최신 버전입니다 ({v})" => "You are up to date ({v})",
+        "새 버전 {v} 이(가) 있습니다" => "Version {v} is available",
+        "확인 실패: {err}" => "Check failed: {err}",
         _ => ko,
     }
 }

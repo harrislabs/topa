@@ -24,6 +24,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+; Refreshes the shell icon cache at the end of setup so the taskbar and Explorer pick up a new icon.
+ChangesAssociations=yes
 
 [Files]
 Source: "..\..\target\release\topa.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -32,7 +34,7 @@ Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Topa"; Filename: "{app}\topa.exe"
+Name: "{autoprograms}\Topa"; Filename: "{app}\topa.exe"; AppUserModelID: "Topa"
 
 [Run]
 ; Normal install: offer to start the app at the end.

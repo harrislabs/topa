@@ -45,5 +45,5 @@ pub fn dialog_button(id: &'static str, label: &'static str, hint: &'static str, 
         .text_color(fg)
         .cursor_pointer()
         .child(div().child(label))
-        .child(div().text_size(px(11.0)).opacity(0.75).child(format!("({hint})")))
+        .when(!hint.is_empty(), |d| d.child(div().text_size(px(11.0)).opacity(0.75).child(format!("({hint})"))))
 }

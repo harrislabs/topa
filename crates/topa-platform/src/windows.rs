@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_NORMAL, GCS_VERBW, SEE_MASK_UNICODE, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
-    IShellFolder, SHBindToObject, SHBindToParent, SHParseDisplayName,
+    ILCreateFromPathW, IShellFolder, SHBindToObject, SHBindToParent, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, DispatchMessageW, EnumWindows, GetMenuItemCount, GetMenuItemInfoW,
@@ -58,6 +58,7 @@ pub fn run_shell_host() -> i32 {
         }
     }
 
+    eprintln!("셸 호스트 입력: dir={dir:?} paths={paths:?}");
     // SAFETY: 아래 함수들은 셸 COM 객체를 다루며, 포인터는 이 호출 안에서만 쓰고 짝을 맞춰 해제한다.
     let query = unsafe { build_menu(dir.as_deref(), &paths) };
     let (cm, hmenu, _pidls) = match query {
@@ -120,12 +121,24 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 unsafe fn parse(path: &str) -> Result<Pidl, String> {
+    let norm = normalize_path(path);
+    if norm.is_empty() {
+        return Err(format!("경로가 비어 있습니다(원본 {path:?})"));
+    }
     let w = wide(path);
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-    // SAFETY: `w` 는 널 종료 문자열이고 `pidl` 은 출력 포인터다.
-    unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None) }
-        .map_err(|e| format!("경로를 셸 항목으로 바꾸지 못했습니다({}): {e}", normalize_path(path)))?;
-    Ok(Pidl(pidl))
+    let mut attrs: u32 = 0;
+    // SAFETY: `w` 는 널 종료 문자열이고 `pidl`·`attrs` 는 출력 포인터다. 속성 포인터를 비워 두면
+    // 일부 환경에서 E_INVALIDARG 가 나므로 항상 넘긴다.
+    let first = unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, Some(&mut attrs)) };
+    let Err(first) = first else { return Ok(Pidl(pidl)) };
+    // 마지막 수단: 경로 문자열에서 바로 PIDL 을 만든다.
+    // SAFETY: `w` 는 널 종료 문자열이다.
+    let alt = unsafe { ILCreateFromPathW(PCWSTR(w.as_ptr())) };
+    if !alt.is_null() {
+        return Ok(Pidl(alt));
+    }
+    Err(format!("경로를 셸 항목으로 바꾸지 못했습니다(경로 {norm:?}, 원본 {path:?}): {first}"))
 }
 
 /// 선택한 항목들(또는 폴더의 빈 곳)의 `IContextMenu` 를 얻어 메뉴를 채운다.
@@ -350,5 +363,36 @@ mod tests {
         assert_eq!(menu_label("열기(&O)\tEnter"), "열기(O)");
         assert_eq!(menu_label("A && B"), "A & B");
         assert_eq!(menu_label("  "), "");
+    }
+}
+
+/// 작업 표시줄이 이 프로세스를 하나의 앱으로 묶고(설치 프로그램의 바로 가기와 같은 ID) 같은 아이콘을 쓰게 한다.
+pub fn set_app_id() {
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    // SAFETY: 널 종료 문자열 리터럴이다.
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(windows::core::w!("Topa")) };
+}
+
+/// 창의 큰 아이콘과 작은 아이콘을 실행 파일에 든 1번 아이콘으로 직접 지정한다.
+/// 창 클래스에 걸린 아이콘만으로는 작업 표시줄이 옛 크기·옛 그림을 쓰는 경우가 있다.
+pub fn set_window_icons(hwnd: isize) {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON,
+        SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+    };
+    // SAFETY: 모듈 핸들과 리소스 번호(1)로 아이콘을 읽고, 살아 있는 창에 메시지를 보낸다.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        let load = |w: i32, h: i32| {
+            LoadImageW(Some(module.into()), PCWSTR(1 as _), IMAGE_ICON, w, h, LR_DEFAULTCOLOR).ok()
+        };
+        let hwnd = HWND(hwnd as *mut c_void);
+        if let Some(big) = load(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
+        }
+        if let Some(small) = load(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) {
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
+        }
     }
 }

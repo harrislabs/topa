@@ -20,6 +20,9 @@ topa-update.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
 

@@ -21,6 +21,8 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--shell-host") {
         std::process::exit(topa_platform::shell_menu::run_host());
     }
+    #[cfg(windows)]
+    topa_platform::windows::set_app_id();
     application().with_assets(assets::Assets).run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.0), px(700.0)), cx);
         let window = cx.open_window(
@@ -34,7 +36,13 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| view::TopaView::new(theme::Theme::from_env(), cx)),
+            |window, cx| {
+                #[cfg(windows)]
+                set_window_icons(window);
+                #[cfg(not(windows))]
+                let _ = &window;
+                cx.new(|cx| view::TopaView::new(theme::Theme::from_env(), cx))
+            },
         );
         #[cfg(feature = "snapshot")]
         snapshot::schedule(window, cx);
@@ -42,4 +50,15 @@ fn main() {
         window.detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+/// 창이 만들어지면 큰/작은 아이콘을 직접 지정한다(작업 표시줄 아이콘이 옛 그림으로 남는 문제 대비).
+#[cfg(windows)]
+fn set_window_icons(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(h) = handle.as_raw()
+    {
+        topa_platform::windows::set_window_icons(h.hwnd.get());
+    }
 }

@@ -17,7 +17,7 @@ pub mod windows;
 
 pub use local::LocalVfs;
 pub use saved::SavedConnection;
-pub use settings::{PaneTabs, Settings};
+pub use settings::{PaneTabs, Settings, append_log};
 
 /// 파일이나 폴더를 OS 기본 앱으로 연다. 앱이 끝나길 기다리지 않는다.
 pub fn open_with_default(path: &std::path::Path) -> std::io::Result<()> {

@@ -128,15 +128,27 @@ pub fn clean_label(label: &str) -> String {
     label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-/// 셸이 받는 형태로 경로를 정리한다: `/` 를 `\` 로 바꾸고, `\\?\` 접두와 `\C:\…` 앞의 군더더기를 걷어 낸다.
+/// 셸이 받는 형태로 경로를 정리한다: `/` 를 `\` 로 바꾸고, `\\?\` 접두와 `\C:\…` 앞의 군더더기를 걷어 내며,
+/// 드라이브만 있는 `C:` 는 `C:\` 로, 끝의 공백·점·`\`(루트 제외)는 지운다. UNC(`\\서버\공유`)는 그대로 둔다.
 pub fn normalize_path(path: &str) -> String {
-    let mut p = path.replace('/', "\\");
-    if let Some(rest) = p.strip_prefix("\\\\?\\") {
+    let mut p = path.trim().replace('/', "\\");
+    if let Some(rest) = p.strip_prefix("\\\\?\\UNC\\") {
+        p = format!("\\\\{rest}");
+    } else if let Some(rest) = p.strip_prefix("\\\\?\\") {
         p = rest.to_string();
     }
     let b = p.as_bytes();
     if b.len() >= 3 && b[0] == b'\\' && b[2] == b':' {
         p.remove(0);
+    }
+    let is_drive = |s: &str| s.len() == 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic();
+    if is_drive(&p) {
+        p.push('\\');
+        return p;
+    }
+    // 루트(`C:\`)가 아니면 끝의 구분자·공백·점을 지운다.
+    while p.len() > 3 && p.ends_with(['\\', ' ', '.']) {
+        p.pop();
     }
     p
 }
@@ -290,6 +302,14 @@ fn run_fake_host() -> i32 {
         }
     }
     let menu = "M\t1\t0\t0\topen\t열기\nM\t2\t0\t0\topenas\t연결 프로그램 선택…\nS\t0\nM\t13\t0\t0\tcut\t잘라내기\nM\t14\t0\t0\tcopy\t복사\nS\t0\nM\t0\t0\t4\t\t보내기\nM\t10\t1\t0\t\t바탕 화면(바로 가기 만들기)\nM\t11\t1\t1\t\t압축(zip) 폴더\nS\t1\nM\t12\t1\t0\t\t메일 받는 사람\nM\t3\t0\t0\t\t압축 풀기\nM\t4\t0\t2\t\t항상 이 앱으로 열기\nS\t0\nM\t15\t0\t0\tdelete\t삭제\nM\t9\t0\t0\tproperties\t속성\nEND\n";
+    // 항목이 아주 많을 때의 모양을 시험하려고 늘릴 수 있다.
+    let extra: usize = std::env::var("TOPA_FAKE_SHELL_ITEMS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let menu = if extra == 0 {
+        menu.to_string()
+    } else {
+        let more: String = (0..extra).map(|i| format!("M\t{}\t0\t0\t\t확장 항목 {i}\n", 100 + i)).collect();
+        menu.replacen("END\n", &format!("{more}END\n"), 1)
+    };
     print!("{menu}");
     let _ = std::io::stdout().flush();
     for line in lines.map_while(Result::ok) {
@@ -309,6 +329,18 @@ fn run_fake_host() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_paths() {
+        assert_eq!(normalize_path("C:/Users/a"), "C:\\Users\\a");
+        assert_eq!(normalize_path("\\\\?\\C:\\Users"), "C:\\Users");
+        assert_eq!(normalize_path("\\\\?\\UNC\\srv\\share\\x"), "\\\\srv\\share\\x");
+        assert_eq!(normalize_path("\\C:\\Users"), "C:\\Users");
+        assert_eq!(normalize_path("C:"), "C:\\");
+        assert_eq!(normalize_path("C:\\"), "C:\\");
+        assert_eq!(normalize_path("C:\\Users\\ "), "C:\\Users");
+        assert_eq!(normalize_path("\\\\srv\\share"), "\\\\srv\\share");
+    }
 
     fn lines(text: &str) -> Vec<String> {
         text.lines().map(String::from).collect()

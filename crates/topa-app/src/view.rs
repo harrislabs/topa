@@ -238,6 +238,21 @@ enum UpdateState {
     Working(Update),
 }
 
+/// `update.log` 한 줄: 현재 시각 + 버전 + 내용.
+fn log_line(message: &str) -> String {
+    format!("{} v{} {message}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), env!("CARGO_PKG_VERSION"))
+}
+
+/// 설정 화면에 보여 주는 업데이트 확인 결과.
+#[derive(Clone, PartialEq)]
+enum UpdateCheck {
+    Idle,
+    Checking,
+    Latest,
+    Found(String),
+    Failed(String),
+}
+
 /// 경로 칸을 직접 고치는 중인 상태.
 struct PathEdit {
     pane: PaneId,
@@ -305,6 +320,7 @@ pub struct TopaView {
     language: String,
     settings_open: bool,
     update: Option<UpdateState>,
+    update_check: UpdateCheck,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
     icons: HashMap<String, Arc<Image>>,
     /// 타이틀바에 그리는 앱 아이콘.
@@ -372,6 +388,8 @@ enum MenuKind {
     Columns,
     /// 사이드바의 즐겨찾기 항목(번호).
     Favorite(usize),
+    /// 경로 상자: 경로 복사.
+    Path,
 }
 
 /// 읽어 온(또는 읽는 중인) 셸 메뉴와 지금 들어가 있는 하위 메뉴 경로.
@@ -407,6 +425,10 @@ enum MenuAction {
     ToggleFavorite,
     RemoveFavorite(usize),
     MoveFavorite(usize, i8),
+    /// 선택한 항목(없으면 현재 폴더)의 경로를 복사한다.
+    CopyPath,
+    /// 경로 상자에 보이는 현재 폴더 경로를 복사한다.
+    CopyBarPath,
 }
 
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
@@ -576,6 +598,7 @@ impl TopaView {
             check_updates: saved.check_updates,
             language: saved.language.clone(),
             settings_open: false,
+            update_check: UpdateCheck::Idle,
             update: None,
             icons,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/app-icon.png").to_vec())),
@@ -592,20 +615,34 @@ impl TopaView {
 
     // ---- 업데이트 ----
 
-    /// 백그라운드에서 새 버전이 있는지 본다. 실패해도 조용히 넘어간다.
+    /// 백그라운드에서 새 버전이 있는지 본다. 결과는 설정 화면에 보이고 `update.log` 에도 남는다.
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        self.update_check = UpdateCheck::Checking;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let found = cx
                 .background_executor()
                 .spawn(async { topa_update::check(env!("CARGO_PKG_VERSION")) })
                 .await;
-            this.update(cx, |this, cx| match found {
-                Ok(Some(update)) => {
-                    this.update = Some(UpdateState::Available(update));
-                    cx.notify();
+            this.update(cx, |this, cx| {
+                match found {
+                    Ok(Some(update)) => {
+                        topa_platform::append_log("update.log", &log_line(&format!("새 버전 {}", update.version)));
+                        this.update_check = UpdateCheck::Found(update.version.to_string());
+                        if !matches!(this.update, Some(UpdateState::Working(_))) {
+                            this.update = Some(UpdateState::Available(update));
+                        }
+                    }
+                    Ok(None) => {
+                        topa_platform::append_log("update.log", &log_line("최신 버전"));
+                        this.update_check = UpdateCheck::Latest;
+                    }
+                    Err(err) => {
+                        topa_platform::append_log("update.log", &log_line(&format!("확인 실패: {err}")));
+                        this.update_check = UpdateCheck::Failed(err);
+                    }
                 }
-                Ok(None) => {}
-                Err(err) => eprintln!("{err}"),
+                cx.notify();
             })
             .ok();
         })
@@ -632,6 +669,7 @@ impl TopaView {
             this.update(cx, |this, cx| match result {
                 Ok(()) => cx.quit(),
                 Err(err) => {
+                    topa_platform::append_log("update.log", &log_line(&format!("설치 실패: {err}")));
                     this.update = Some(UpdateState::Available(update));
                     this.notice = Some(crate::trf!("업데이트하지 못했습니다: {err}", err = err));
                     cx.notify();
@@ -1013,6 +1051,22 @@ impl TopaView {
                     p.ed.insert(&text.replace(['\r', '\n'], ""), None);
                 }
             }
+            "c" | "x" if mods.platform || mods.control => {
+                cx.stop_propagation();
+                // 입력 상자에는 선택 범위가 없으므로 전체를 다룬다.
+                if let Some(p) = self.path_edit.as_mut() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.ed.text.clone()));
+                    if event.keystroke.key == "x" {
+                        p.ed = Edit::new("", false);
+                    }
+                }
+            }
+            "a" if mods.platform || mods.control => {
+                cx.stop_propagation();
+                if let Some(p) = self.path_edit.as_mut() {
+                    p.ed.fresh = true;
+                }
+            }
             _ => return,
         }
         cx.notify();
@@ -1286,7 +1340,34 @@ impl TopaView {
             MenuAction::ToggleFavorite => self.toggle_favorite(cx),
             MenuAction::RemoveFavorite(i) => self.remove_favorite(i, cx),
             MenuAction::MoveFavorite(i, by) => self.move_favorite(i, by, cx),
+            MenuAction::CopyPath => self.copy_paths(false, cx),
+            MenuAction::CopyBarPath => self.copy_paths(true, cx),
         }
+        cx.notify();
+    }
+
+    /// 경로를 클립보드에 넣는다. `bar` 이면 포커스 패널의 현재 폴더, 아니면 선택한 항목(없으면 현재 폴더).
+    fn copy_paths(&mut self, bar: bool, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let Some(loc) = self.pane_location(pane) else { return };
+        let show = |l: &Location| if l.scheme() == "local" { l.path().to_string() } else { l.as_str().to_string() };
+        let entries = if bar { Vec::new() } else { self.selected_entries(pane) };
+        let text = if entries.is_empty() {
+            show(&loc)
+        } else {
+            // Windows 는 탐색기의 "경로로 복사" 처럼 따옴표로 감싼다.
+            let quote = cfg!(windows) && loc.scheme() == "local";
+            entries
+                .iter()
+                .map(|e| {
+                    let p = show(&loc.join(&e.name));
+                    if quote { format!("\"{p}\"") } else { p }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.notice = Some(tr("경로를 복사했습니다").into());
         cx.notify();
     }
 
@@ -1765,6 +1846,7 @@ impl TopaView {
         match event.keystroke.key.as_str() {
             "b" if command => self.toggle_sidebar(cx),
             "a" if command => self.select_all(cx),
+            "c" if command && mods.shift => self.copy_paths(false, cx),
             "t" if command => self.new_tab(self.layout.focus(), cx),
             "w" if command => {
                 let id = self.layout.focus();
@@ -2588,7 +2670,17 @@ impl TopaView {
             .border_1()
             .border_color(if editing.is_some() { t.accent } else { t.line })
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.layout.set_focus(id);
+                    this.close_menu();
+                    this.open_menu_kind(ev, window, MenuKind::Path);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
         if let Some(edit) = editing {
             let (focus, entity) = (self.main_focus.clone(), cx.entity());
             path_box = path_box
@@ -3466,6 +3558,48 @@ impl Render for TopaView {
                                 .child(div().text_color(if on { t.accent } else { t.text2 }).child(if on { "☑" } else { "☐" }))
                                 .child(tr("시작할 때 새 버전 확인")),
                         )
+                        .child({
+                            let (text, color) = match &self.update_check {
+                                UpdateCheck::Idle => (String::new(), t.text2),
+                                UpdateCheck::Checking => (tr("확인하는 중…").to_string(), t.text2),
+                                UpdateCheck::Latest => (
+                                    crate::trf!("최신 버전입니다 ({v})", v = env!("CARGO_PKG_VERSION")),
+                                    t.text2,
+                                ),
+                                UpdateCheck::Found(v) => (crate::trf!("새 버전 {v} 이(가) 있습니다", v = v), t.accent),
+                                UpdateCheck::Failed(e) => (crate::trf!("확인 실패: {err}", err = e.trim_start_matches("업데이트 확인 실패: ")), rgb(ERROR_COLOR)),
+                            };
+                            let found = matches!(self.update_check, UpdateCheck::Found(_));
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            widgets::dialog_button(
+                                                "settings-check",
+                                                if found { tr("지금 업데이트") } else { tr("지금 업데이트 확인") },
+                                                "",
+                                                t.sel_inactive,
+                                                t.text,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if found {
+                                                    this.start_update(cx);
+                                                } else {
+                                                    this.check_for_update(cx);
+                                                }
+                                            })),
+                                        ),
+                                )
+                                .when(!text.is_empty(), |d| {
+                                    d.child(div().text_size(px(12.0)).text_color(color).child(text))
+                                })
+                        })
                         .child(
                             div().flex().justify_end().child(
                                 widgets::dialog_button("settings-close", tr("닫기"), "Esc", t.accent, rgb(0xffffff))
@@ -3546,6 +3680,7 @@ impl Render for TopaView {
             let any = !entries.is_empty();
             let open_ok = one;
             let all_key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
+            let copy_path_key = if cfg!(target_os = "macos") { "⇧⌘C" } else { "Ctrl+Shift+C" };
             let mut rows: Vec<Option<MenuRow>> = Vec::new();
             if let MenuKind::Favorite(i) = m.kind {
                 let last = self.dirs.len().saturating_sub(1);
@@ -3553,6 +3688,8 @@ impl Render for TopaView {
                 rows.push(Some((tr("아래로 이동"), "", i < last, MenuAction::MoveFavorite(i, 1), None)));
                 rows.push(None);
                 rows.push(Some((tr("즐겨찾기에서 제거"), "", true, MenuAction::RemoveFavorite(i), None)));
+            } else if m.kind == MenuKind::Path {
+                rows.push(Some((tr("경로 복사"), "", true, MenuAction::CopyBarPath, None)));
             } else if m.kind == MenuKind::Columns {
                 let c = self.show_cols;
                 // 이름 열은 항상 보여야 하므로 눌러도 바뀌지 않는 체크 항목으로 둔다.
@@ -3571,6 +3708,7 @@ impl Render for TopaView {
                     Some((tr("삭제"), "F8", any, MenuAction::Delete, None)),
                     None,
                     Some((tr("모두 선택"), all_key, true, MenuAction::SelectAll, None)),
+                    Some((tr("경로 복사"), copy_path_key, true, MenuAction::CopyPath, None)),
                 ]);
                 if let Some(target) = self.favorite_target() {
                     let already = self.dirs.contains(&target);
@@ -3586,7 +3724,7 @@ impl Render for TopaView {
             }
             let vh: f32 = window.viewport_size().height.into();
             let drilled = self.shell.as_ref().is_some_and(|s| !s.trail.is_empty());
-            let note = |text: String| div().px(px(14.0)).py(px(6.0)).text_size(px(12.0)).text_color(t.text2).child(text);
+            let note = |text: String| div().flex_none().px(px(14.0)).py(px(6.0)).text_size(px(12.0)).text_color(t.text2).child(text);
 
             // 탐색기(셸) 항목들: 우클릭 메뉴 아래에 이어 붙이거나, 하위 메뉴로 들어갔을 때는 이것만 보인다.
             let mut shell_rows: Vec<AnyElement> = Vec::new();
@@ -3601,6 +3739,7 @@ impl Render for TopaView {
                                 .mx(px(6.0))
                                 .px(px(10.0))
                                 .h(px(28.0))
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -3617,9 +3756,10 @@ impl Render for TopaView {
                                 .into_any_element(),
                         );
                     }
+                    let any_checked = items.iter().any(|i| i.checked);
                     for (n, item) in items.iter().enumerate() {
                         if item.separator {
-                            shell_rows.push(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.line).into_any_element());
+                            shell_rows.push(div().h(px(1.0)).flex_none().mx(px(6.0)).my(px(4.0)).bg(t.line).into_any_element());
                             continue;
                         }
                         let (id, has_sub, enabled) = (item.id, !item.children.is_empty(), !item.disabled);
@@ -3629,6 +3769,7 @@ impl Render for TopaView {
                                 .mx(px(6.0))
                                 .px(px(10.0))
                                 .h(px(28.0))
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -3653,9 +3794,11 @@ impl Render for TopaView {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .child(div().w(px(14.0)).h(px(14.0)).flex_none().when(item.checked, |d| {
-                                            d.child(widgets::icon(Icon::Check, 14.0, if enabled { t.text } else { t.text2 }))
-                                        }))
+                                        .when(any_checked, |d| {
+                                            d.child(div().w(px(14.0)).h(px(14.0)).flex_none().when(item.checked, |d| {
+                                                d.child(widgets::icon(Icon::Check, 14.0, if enabled { t.text } else { t.text2 }))
+                                            }))
+                                        })
                                         .child(div().truncate().child(item.label.clone())),
                                 )
                                 .when(has_sub, |d| d.child(widgets::icon(Icon::ChevronRight, 12.0, t.text2)))
@@ -3694,13 +3837,14 @@ impl Render for TopaView {
             } else {
                 for (n, row) in rows.into_iter().enumerate() {
                     card = match row {
-                        None => card.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.line)),
+                        None => card.child(div().h(px(1.0)).flex_none().mx(px(6.0)).my(px(4.0)).bg(t.line)),
                         Some((label, key, enabled, action, check)) => card.child(
                             div()
                                 .id(("menu-item", n))
                                 .mx(px(6.0))
                                 .px(px(10.0))
                                 .h(px(28.0))
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -3727,7 +3871,7 @@ impl Render for TopaView {
                     };
                 }
                 if !shell_rows.is_empty() {
-                    card = card.child(div().h(px(1.0)).mx(px(6.0)).my(px(4.0)).bg(t.line)).children(shell_rows);
+                    card = card.child(div().h(px(1.0)).flex_none().mx(px(6.0)).my(px(4.0)).bg(t.line)).children(shell_rows);
                 }
             }
             let card = card.into_any_element();
