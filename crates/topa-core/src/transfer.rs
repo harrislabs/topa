@@ -1,6 +1,7 @@
 //! 위치 사이의 복사. 로컬·FTP·SFTP 를 가리지 않고 `Vfs` 의 읽기·쓰기 스트림만으로 동작한다.
 //!
-//! 정책: 대상에 같은 이름이 있으면 덮어쓰지 않고 건너뛴다(폴더는 안으로 들어가 합친다).
+//! 정책: 대상에 같은 이름이 있으면 기본은 건너뛴다(폴더는 안으로 들어가 합친다).
+//! `Progress::overwrite` 를 켜면 같은 이름의 파일을 지우고 새로 쓴다.
 //! 복사 도중 실패하거나 취소되면 쓰던 파일은 지운다.
 
 use std::collections::HashSet;
@@ -18,6 +19,8 @@ pub struct Progress {
     pub files: AtomicU64,
     pub skipped: AtomicU64,
     pub cancel: AtomicBool,
+    /// 켜면 대상에 이미 있는 파일을 덮어쓴다. 복사를 시작하기 전에 정한다.
+    pub overwrite: AtomicBool,
     /// 지금 복사 중인 파일 이름.
     pub current: Mutex<String>,
 }
@@ -63,8 +66,12 @@ fn copy_item(
     match kind {
         EntryKind::File => {
             if dst_exists {
-                progress.skipped.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
+                if progress.overwrite.load(Ordering::Relaxed) {
+                    dst_vfs.remove_file(dst)?;
+                } else {
+                    progress.skipped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
             }
             *progress.current.lock().expect("진행 이름 잠금") = src.display_name();
             let mut reader = src_vfs.open_read(src)?;
@@ -351,6 +358,22 @@ mod tests {
         assert_eq!(b.get("/d/t/sub/y.txt").unwrap(), b"y");
         assert_eq!(p.skipped.load(Ordering::Relaxed), 1);
         assert_eq!(p.files.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn overwrite_replaces_existing_files_and_moves_the_source() {
+        let (a, b, reg) = setup(None);
+        a.put("/t", None);
+        a.put("/t/x.txt", Some(b"new"));
+        b.put("/d", None);
+        b.put("/d/t", None);
+        b.put("/d/t/x.txt", Some(b"old"));
+        let p = Progress::default();
+        p.overwrite.store(true, Ordering::Relaxed);
+        move_into(&reg, &loc("a", "/t"), EntryKind::Dir, &loc("b", "/d"), &p).unwrap();
+        assert_eq!(b.get("/d/t/x.txt").unwrap(), b"new");
+        assert_eq!(p.skipped.load(Ordering::Relaxed), 0);
+        assert!(!a.has("/t"), "덮어쓴 뒤에는 원본을 지운다");
     }
 
     #[test]

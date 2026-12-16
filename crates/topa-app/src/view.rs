@@ -153,6 +153,10 @@ pub struct TopaView {
     transfer: Option<ActiveTransfer>,
     /// 삭제 확인 창에 떠 있는 항목.
     confirm_delete: Option<PendingDelete>,
+    /// 같은 이름이 있을 때 덮어쓸지 묻는 창.
+    confirm_overwrite: Option<PendingOverwrite>,
+    /// 덮어쓰기 창에서 고른 값. 다시 시작한 전송이 한 번 읽고 비운다.
+    overwrite_choice: Option<bool>,
     /// 이름 바꾸기 입력 창.
     renaming: Option<Renaming>,
     /// 우클릭 메뉴.
@@ -220,6 +224,13 @@ struct Renaming {
     text: String,
     /// 처음 열린 상태. 글자를 치면 기본 이름을 지우고 새로 쓰며, 칸에는 선택된 것처럼 칠한다.
     fresh: bool,
+}
+
+/// 대상에 같은 이름이 있어 선택을 기다리는 복사·이동.
+struct PendingOverwrite {
+    op: TransferOp,
+    /// 겹치는 이름들.
+    names: Vec<String>,
 }
 
 /// 확인을 기다리는 삭제.
@@ -299,6 +310,8 @@ impl TopaView {
             transfer: None,
             confirm_delete: None,
             renaming: None,
+            confirm_overwrite: None,
+            overwrite_choice: None,
             menu: None,
             notice: None,
             icons,
@@ -627,6 +640,15 @@ impl TopaView {
         cx.notify();
     }
 
+    /// 덮어쓰기 창의 선택(true 덮어쓰기, false 건너뛰기)으로 전송을 다시 시작한다.
+    fn answer_overwrite(&mut self, overwrite: bool, cx: &mut Context<Self>) {
+        if let Some(p) = self.confirm_overwrite.take() {
+            self.overwrite_choice = Some(overwrite);
+            self.start_transfer(p.op, None, cx);
+            self.overwrite_choice = None;
+        }
+    }
+
     fn confirm_delete_now(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = self.confirm_delete.take() {
             self.start_transfer(TransferOp::Delete, Some(p), cx);
@@ -667,7 +689,29 @@ impl TopaView {
             cx.notify();
             return;
         }
+        let overwrite = match (self.overwrite_choice.take(), to) {
+            (Some(choice), _) => choice,
+            (None, Some(to)) if op != TransferOp::Delete => {
+                // 대상 패널에 이미 불러온 목록으로 겹치는 이름을 찾는다.
+                let names: Vec<String> = match self.data.get(&to) {
+                    Some(PaneData::Ready(list)) => entries
+                        .iter()
+                        .filter(|e| list.iter().any(|d| d.name == e.name))
+                        .map(|e| e.name.clone())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !names.is_empty() {
+                    self.confirm_overwrite = Some(PendingOverwrite { op, names });
+                    cx.notify();
+                    return;
+                }
+                false
+            }
+            _ => false,
+        };
         let progress = Arc::new(Progress::default());
+        progress.overwrite.store(overwrite, Ordering::Relaxed);
         self.notice = None;
         let label =
             if entries.len() == 1 { entries[0].name.clone() } else { format!("{}개 항목", entries.len()) };
@@ -813,6 +857,18 @@ impl TopaView {
         }
         if self.renaming.is_some() {
             self.on_rename_key(event, cx);
+            return;
+        }
+        if self.confirm_overwrite.is_some() {
+            match event.keystroke.key.as_str() {
+                "enter" => self.answer_overwrite(true, cx),
+                "s" => self.answer_overwrite(false, cx),
+                "escape" => {
+                    self.confirm_overwrite = None;
+                    cx.notify();
+                }
+                _ => {}
+            }
             return;
         }
         if self.confirm_delete.is_some() {
@@ -1804,6 +1860,69 @@ impl Render for TopaView {
                         ),
                 )
         });
+        let overwrite_dialog = self.confirm_overwrite.as_ref().map(|p| {
+            let shown: Vec<&str> = p.names.iter().take(3).map(String::as_str).collect();
+            let more = p.names.len().saturating_sub(3);
+            let mut list = shown.join(", ");
+            if more > 0 {
+                list.push_str(&format!(" 외 {more}개"));
+            }
+            let button = |id: &'static str, label: &'static str, fill: Rgba, fg: Rgba| {
+                div().id(id).px(px(12.0)).py(px(5.0)).rounded(px(6.0)).bg(fill).text_color(fg).child(label)
+            };
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000059))
+                .child(
+                    div()
+                        .w(px(420.0))
+                        .p(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("같은 이름이 {}개 있습니다", p.names.len())),
+                        )
+                        .child(div().text_color(t.text2).child(list))
+                        .child(div().text_color(t.text2).child(
+                            "덮어쓰면 대상의 같은 이름 파일이 새 파일로 바뀝니다. 건너뛰면 그 항목만 그대로 둡니다.",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    button("ow-cancel", "취소 (Esc)", t.sel_inactive, t.text).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.confirm_overwrite = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    button("ow-skip", "건너뛰기 (S)", t.sel_inactive, t.text)
+                                        .on_click(cx.listener(|this, _, _, cx| this.answer_overwrite(false, cx))),
+                                )
+                                .child(
+                                    button("ow-ok", "덮어쓰기 (Enter)", t.accent, rgb(0xffffff))
+                                        .on_click(cx.listener(|this, _, _, cx| this.answer_overwrite(true, cx))),
+                                ),
+                        ),
+                )
+        });
         let menu = self.menu.as_ref().map(|m| {
             let entries = self.selected_entries(self.layout.focus());
             let one = entries.len() == 1;
@@ -1978,6 +2097,7 @@ impl Render for TopaView {
             )
             .children(dialog)
             .children(confirm)
+            .children(overwrite_dialog)
             .children(rename)
             .children(menu)
     }
