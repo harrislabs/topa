@@ -248,6 +248,8 @@ pub struct TopaView {
     split_drag: Option<SplitDrag>,
     palette: Option<Palette>,
     undo: Vec<UndoOp>,
+    /// 되돌린 작업. 새 작업을 하면 비운다.
+    redo: Vec<UndoOp>,
     preview: Option<Preview>,
     /// 상태 표시줄 위에 전송 작업 목록을 펼쳐 둔 상태.
     transfer_panel: bool,
@@ -287,6 +289,8 @@ pub struct TopaView {
     renaming: Option<Renaming>,
     /// 입력 칸 안에서 마우스를 눌러 끄는 중(글자 선택).
     edit_drag: bool,
+    /// 목록 빈 곳에서 끌어 사각형으로 고르는 중.
+    marquee: Option<Marquee>,
     /// 우클릭 메뉴.
     menu: Option<ContextMenu>,
     /// "추가 옵션 보기"로 읽어 온 셸 메뉴.
@@ -359,6 +363,30 @@ impl TransferOp {
     }
 }
 
+/// 목록의 빈 곳에서 끌어 그리는 선택 사각형. y 는 목록 내용 기준(스크롤해도 따라간다), x 는 창 기준.
+struct Marquee {
+    pane: PaneId,
+    start: (f32, f32),
+    cur: Point<Pixels>,
+    /// Ctrl·Shift 로 시작했으면 원래 선택에 더한다.
+    base: BTreeSet<usize>,
+}
+
+/// 내용 기준 세로 범위 `a..b` 와 겹치는 행 번호 범위(`rows` 개 중). 겹치는 행이 없으면 `None`.
+fn rows_between(a: f32, b: f32, item_h: f32, rows: usize) -> Option<(usize, usize)> {
+    if rows == 0 || item_h <= 0.0 {
+        return None;
+    }
+    let (lo, hi) = (a.min(b), a.max(b));
+    let total = rows as f32 * item_h;
+    if hi < 0.0 || lo >= total {
+        return None;
+    }
+    let first = (lo.max(0.0) / item_h) as usize;
+    let last = ((hi.min(total - 0.01)) / item_h) as usize;
+    Some((first.min(rows - 1), last.min(rows - 1)))
+}
+
 /// 패널 하나의 선택. `anchor` 는 Shift 로 범위를 잡을 때의 기준 행.
 #[derive(Default, Clone)]
 struct Selection {
@@ -366,6 +394,8 @@ struct Selection {
     /// 키보드로 움직이는 쪽 끝. Shift+방향키는 `anchor` 와 `cursor` 사이를 선택한다.
     cursor: usize,
     items: BTreeSet<usize>,
+    /// Ctrl+방향키로 선택은 두고 커서만 옮긴 상태. 커서 행에 테두리를 그린다.
+    ring: bool,
 }
 
 /// 우클릭 메뉴가 열린 위치.
@@ -506,6 +536,9 @@ enum MenuAction {
     Help,
     ToggleTransfers,
     Undo,
+    Redo,
+    InvertSelection,
+    ClearSelection,
     QuickLook,
 }
 
@@ -542,11 +575,12 @@ fn image_format(ext: &str) -> Option<ImageFormat> {
 }
 
 /// 되돌릴 수 있는 작업. 되돌릴 방법이 없는 것(휴지통 삭제, 영구 삭제, 덮어쓴 항목)은 담지 않는다.
+#[derive(Clone)]
 enum UndoOp {
     Rename { dir: Location, from: String, to: String },
     NewFolder { path: Location },
-    /// 복사로 새로 생긴 항목들.
-    Copy { created: Vec<(Location, EntryKind)> },
+    /// 복사로 새로 생긴 항목들, 그리고 다시 실행할 때 쓰는 원본: (원본, 복사한 폴더, 종류).
+    Copy { created: Vec<(Location, EntryKind)>, sources: Vec<(Location, Location, EntryKind)> },
     /// 옮긴 항목들: (옮겨진 위치, 원래 폴더, 종류).
     Move { moved: Vec<(Location, Location, EntryKind)> },
 }
@@ -629,6 +663,8 @@ fn commands() -> Vec<Command> {
         c("이름으로 거르기", "⌘F", "Ctrl+F", Filter),
         c("숨김 파일 켜기/끄기", "⇧⌘.", "Ctrl+H", ToggleHidden),
         c("모두 선택", "⌘A", "Ctrl+A", SelectAll),
+        c("선택 반전", "", "", InvertSelection),
+        c("선택 해제", "", "", ClearSelection),
         c("복사해 두기", "⌘C", "Ctrl+C", ClipCopy),
         c("잘라 두기", "⌘X", "Ctrl+X", ClipCut),
         c("붙여넣기", "⌘V", "Ctrl+V", Paste),
@@ -641,6 +677,7 @@ fn commands() -> Vec<Command> {
         c("사이드바 접기/펼치기", "⌘B", "Ctrl+B", ToggleSidebar),
         c("빠른 보기", "Space", "Space", QuickLook),
         c("실행 취소", "⌘Z", "Ctrl+Z", Undo),
+        c("다시 실행", "⇧⌘Z", "Ctrl+Y", Redo),
         c("전송 작업 보기/숨기기", "", "", ToggleTransfers),
         c("명령 팔레트", "⇧⌘P", "Ctrl+Shift+P", Palette),
         c("단축키 도움말", "⌘/", "Ctrl+/", Help),
@@ -856,6 +893,7 @@ impl TopaView {
             split_drag: None,
             palette: None,
             undo: Vec::new(),
+            redo: Vec::new(),
             preview: None,
             transfer_panel: false,
             col_widths: saved.column_widths.map(|w| w.clamp(COL_MIN, COL_MAX)),
@@ -871,6 +909,7 @@ impl TopaView {
             mouse: gpui::point(px(300.0), px(120.0)),
             renaming: None,
             edit_drag: false,
+            marquee: None,
             saved: saved::load(),
             confirm_overwrite: None,
             tab_scrolls: HashMap::new(),
@@ -1117,7 +1156,7 @@ impl TopaView {
                         }
                         // 상위로 올라오거나 뒤로 왔을 때 기억해 둔 항목을 고르고 그 자리로 스크롤한다.
                         if let Some(at) = this.pending_select.remove(&id).and_then(|n| list.iter().position(|e| e.name == n)) {
-                            this.selected.insert(id, Selection { anchor: at, cursor: at, items: BTreeSet::from([at]) });
+                            this.selected.insert(id, Selection { anchor: at, cursor: at, items: BTreeSet::from([at]), ring: false });
                             if let Some(h) = this.scrolls.get(&id) {
                                 h.scroll_to_item(at, ScrollStrategy::Center);
                             }
@@ -1230,7 +1269,7 @@ impl TopaView {
         let items: BTreeSet<usize> =
             full.iter().enumerate().filter(|(_, e)| chosen.contains(&e.name.as_str())).map(|(i, _)| i).collect();
         let cursor = items.iter().next().copied().unwrap_or(0);
-        self.selected.insert(id, Selection { anchor: cursor, cursor, items });
+        self.selected.insert(id, Selection { anchor: cursor, cursor, items, ring: false });
         if let Some(h) = self.scrolls.get(&id) {
             h.scroll_to_item(cursor, ScrollStrategy::Nearest);
         }
@@ -1246,7 +1285,7 @@ impl TopaView {
         let sel = if shown.is_empty() {
             Selection::default()
         } else {
-            Selection { anchor: 0, cursor: 0, items: BTreeSet::from([0]) }
+            Selection { anchor: 0, cursor: 0, items: BTreeSet::from([0]), ring: false }
         };
         self.selected.insert(id, sel);
         if let Some(h) = self.scrolls.get(&id) {
@@ -1554,9 +1593,11 @@ impl TopaView {
         let tab = pane.active_tab();
         let top = self.scrolls.get(&id).map_or(0, |h| {
             let state = h.0.borrow();
+            // `contents` 는 전체 행의 높이이므로 행 수로 나누면 한 행의 높이다.
             match state.last_item_size {
-                Some(size) if size.item.height > px(0.0) => {
-                    ((-state.base_handle.offset().y) / size.item.height).round().max(0.0) as usize
+                Some(size) if size.contents.height > px(0.0) && !list.is_empty() => {
+                    let row_h = size.contents.height / list.len() as f32;
+                    ((-state.base_handle.offset().y) / row_h).round().max(0.0) as usize
                 }
                 _ => 0,
             }
@@ -1781,6 +1822,7 @@ impl TopaView {
         let had = !sel.items.is_empty();
         let cursor = to(had.then_some(sel.cursor), last).min(last);
         sel.cursor = cursor;
+        sel.ring = false;
         if extend && had {
             let (lo, hi) = (sel.anchor.min(cursor), sel.anchor.max(cursor));
             sel.items = (lo..=hi).collect();
@@ -1792,6 +1834,65 @@ impl TopaView {
             h.scroll_to_item(cursor, ScrollStrategy::Nearest);
         }
         cx.notify();
+    }
+
+    /// Ctrl+방향키: 선택은 그대로 두고 커서만 옮긴다.
+    fn move_ring(&mut self, to: impl FnOnce(usize, usize) -> usize, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let Some(PaneData::Ready(list)) = self.data.get(&pane) else { return };
+        if list.is_empty() {
+            return;
+        }
+        let last = list.len() - 1;
+        let sel = self.selected.entry(pane).or_default();
+        sel.cursor = to(sel.cursor.min(last), last).min(last);
+        sel.ring = true;
+        if let Some(h) = self.scrolls.get(&pane) {
+            h.scroll_to_item(sel.cursor, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    /// Ctrl+Space: 커서 행을 선택에 넣거나 뺀다.
+    fn toggle_cursor_row(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let Some(PaneData::Ready(list)) = self.data.get(&pane) else { return };
+        if list.is_empty() {
+            return;
+        }
+        let last = list.len() - 1;
+        let sel = self.selected.entry(pane).or_default();
+        let at = sel.cursor.min(last);
+        if !sel.items.remove(&at) {
+            sel.items.insert(at);
+        }
+        sel.cursor = at;
+        sel.anchor = at;
+        sel.ring = true;
+        cx.notify();
+    }
+
+    /// 선택 반전.
+    fn invert_selection(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        if let Some(PaneData::Ready(list)) = self.data.get(&pane) {
+            let sel = self.selected.entry(pane).or_default();
+            let items: BTreeSet<usize> = (0..list.len()).filter(|i| !sel.items.contains(i)).collect();
+            sel.cursor = items.iter().next().copied().unwrap_or(0);
+            sel.anchor = sel.cursor;
+            sel.items = items;
+            sel.ring = false;
+            cx.notify();
+        }
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        if let Some(sel) = self.selected.get_mut(&pane) {
+            sel.items.clear();
+            sel.ring = false;
+            cx.notify();
+        }
     }
 
     /// Tab / Shift+Tab: 다음·이전 패널로 포커스를 옮긴다.
@@ -2307,6 +2408,7 @@ impl TopaView {
                 rows.push(Some((tr("붙여넣기"), key(Paste), self.file_clip.is_some(), Paste, None)));
                 rows.push(None);
                 rows.push(Some((tr("모두 선택"), key(SelectAll), true, SelectAll, None)));
+                rows.push(Some((tr("선택 반전"), key(InvertSelection), true, InvertSelection, None)));
                 rows.push(Some((tr("현재 폴더 경로 복사"), key(CopyPath), true, CopyPath, None)));
                 rows.push(None);
                 rows.push(Some((tr("새로 고침"), key(Refresh), true, Refresh, None)));
@@ -2348,6 +2450,7 @@ impl TopaView {
             MenuAction::ToggleSidebar => self.toggle_sidebar(cx),
             MenuAction::EditPath => self.start_path_edit(self.layout.focus(), cx),
             MenuAction::Undo => self.undo(cx),
+            MenuAction::Redo => self.redo(cx),
             MenuAction::QuickLook => self.toggle_preview(cx),
             MenuAction::ToggleTransfers => {
                 self.transfer_panel = !self.transfer_panel;
@@ -2362,6 +2465,8 @@ impl TopaView {
             MenuAction::Rename => self.ask_rename(cx),
             MenuAction::Delete => self.ask_delete(false, cx),
             MenuAction::SelectAll => self.select_all(cx),
+            MenuAction::InvertSelection => self.invert_selection(cx),
+            MenuAction::ClearSelection => self.clear_selection(cx),
             MenuAction::ToggleColumn(col) => self.toggle_column(col, cx),
             MenuAction::ToggleFavorite => self.toggle_favorite(cx),
             MenuAction::RemoveFavorite(i) => self.remove_favorite(i, cx),
@@ -2465,7 +2570,7 @@ impl TopaView {
         let pane = self.layout.focus();
         if let Some(PaneData::Ready(list)) = self.data.get(&pane) {
             let items: BTreeSet<usize> = (0..list.len()).collect();
-            self.selected.insert(pane, Selection { anchor: 0, cursor: list.len().saturating_sub(1), items });
+            self.selected.insert(pane, Selection { anchor: 0, cursor: list.len().saturating_sub(1), items, ring: false });
             cx.notify();
         }
     }
@@ -2897,7 +3002,10 @@ impl TopaView {
                         let fresh: Vec<&Entry> = entries.iter().filter(|e| !existing.contains(&e.name)).collect();
                         let op_undo = match op {
                             TransferOp::Copy if !fresh.is_empty() => {
-                                Some(UndoOp::Copy { created: fresh.iter().map(|e| (dst.join(&e.name), e.kind)).collect() })
+                                Some(UndoOp::Copy {
+                                    created: fresh.iter().map(|e| (dst.join(&e.name), e.kind)).collect(),
+                                    sources: fresh.iter().map(|e| (src_dir.join(&e.name), dst.clone(), e.kind)).collect(),
+                                })
                             }
                             TransferOp::Move if !fresh.is_empty() => Some(UndoOp::Move {
                                 moved: fresh.iter().map(|e| (dst.join(&e.name), src_dir.clone(), e.kind)).collect(),
@@ -3020,21 +3128,35 @@ impl TopaView {
     }
 
     fn push_undo(&mut self, op: UndoOp) {
-        self.undo.push(op);
-        if self.undo.len() > UNDO_KEPT {
-            self.undo.remove(0);
+        self.redo.clear();
+        Self::keep(&mut self.undo, op);
+    }
+
+    fn keep(stack: &mut Vec<UndoOp>, op: UndoOp) {
+        stack.push(op);
+        if stack.len() > UNDO_KEPT {
+            stack.remove(0);
         }
     }
 
     /// Cmd/Ctrl+Z: 가장 최근에 한 이름 바꾸기·새 폴더·복사·이동을 되돌린다.
     fn undo(&mut self, cx: &mut Context<Self>) {
+        self.replay(false, cx);
+    }
+
+    /// Cmd/Ctrl+Y(Shift+Z): 되돌린 작업을 다시 한다.
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        self.replay(true, cx);
+    }
+
+    fn replay(&mut self, redo: bool, cx: &mut Context<Self>) {
         if self.transfer.is_some() {
             self.notice = Some(tr("전송이 끝난 뒤에 되돌릴 수 있습니다").into());
             cx.notify();
             return;
         }
-        let Some(op) = self.undo.pop() else {
-            self.notice = Some(tr("되돌릴 작업이 없습니다").into());
+        let Some(op) = (if redo { self.redo.pop() } else { self.undo.pop() }) else {
+            self.notice = Some(if redo { tr("다시 할 작업이 없습니다") } else { tr("되돌릴 작업이 없습니다") }.into());
             cx.notify();
             return;
         };
@@ -3045,43 +3167,20 @@ impl TopaView {
             UndoOp::Copy { .. } => tr("복사"),
             UndoOp::Move { .. } => tr("이동"),
         };
-        self.notice = Some(crate::trf!("되돌리는 중: {what}", what = what));
+        self.notice = Some(if redo { crate::trf!("다시 하는 중: {what}", what = what) } else { crate::trf!("되돌리는 중: {what}", what = what) });
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let progress = Progress::default();
-                    match op {
-                        UndoOp::Rename { dir, from, to } => {
-                            let vfs = registry.get(&dir).ok_or_else(|| topa_core::VfsError::new("저장소를 찾을 수 없습니다"))?;
-                            vfs.rename(&dir.join(&to), &dir.join(&from))
-                        }
-                        UndoOp::NewFolder { path } => {
-                            let vfs = registry.get(&path).ok_or_else(|| topa_core::VfsError::new("저장소를 찾을 수 없습니다"))?;
-                            // 비어 있을 때만 지운다. 그 사이 안에 넣은 것은 건드리지 않는다.
-                            vfs.remove_dir(&path)
-                        }
-                        UndoOp::Copy { created } => {
-                            for (loc, kind) in &created {
-                                delete_tree(&registry, loc, *kind, &progress)?;
-                            }
-                            Ok(())
-                        }
-                        UndoOp::Move { moved } => {
-                            for (loc, back_to, kind) in &moved {
-                                move_into(&registry, loc, *kind, back_to, &progress)?;
-                            }
-                            Ok(())
-                        }
-                    }
-                })
-                .await;
+            let run = op.clone();
+            let result = cx.background_executor().spawn(async move { run_op(&registry, &run, redo) }).await;
             this.update(cx, |this, cx| {
-                this.notice = Some(match result {
+                this.notice = Some(match &result {
+                    Ok(()) if redo => crate::trf!("다시 함: {what}", what = what),
                     Ok(()) => crate::trf!("되돌림: {what}", what = what),
                     Err(err) => crate::trf!("되돌리지 못했습니다: {err}", err = err),
                 });
+                if result.is_ok() {
+                    Self::keep(if redo { &mut this.undo } else { &mut this.redo }, op);
+                }
                 for pane in this.layout.pane_ids() {
                     this.load(pane, cx);
                 }
@@ -3162,8 +3261,55 @@ impl TopaView {
     }
 
     /// 가장자리를 끄는 동안 마우스 위치로 너비를 정한다. 너무 좁아지면 접는다.
+    /// 사각형을 `to` 까지 늘리고 그 안에 걸리는 행을 고른다. 목록 가장자리 밖으로 나가면 그쪽으로 스크롤한다.
+    fn drag_marquee(&mut self, to: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(m) = self.marquee.as_mut() else { return };
+        m.cur = to;
+        let (pane, start, base) = (m.pane, m.start, m.base.clone());
+        let Some(PaneData::Ready(list)) = self.data.get(&pane) else { return };
+        let rows = list.len();
+        let Some(h) = self.scrolls.get(&pane) else { return };
+        let (top, bottom, y_off, item_h) = {
+            let state = h.0.borrow();
+            let b = state.base_handle.bounds();
+            let item_h: f32 = state.last_item_size.map_or(0.0, |s| f32::from(s.contents.height) / rows.max(1) as f32);
+            (f32::from(b.top()), f32::from(b.bottom()), f32::from(state.base_handle.offset().y), item_h)
+        };
+        let y: f32 = to.y.into();
+        // 위·아래 가장자리를 넘으면 그만큼 스크롤.
+        let over = if y < top { y - top } else if y > bottom { y - bottom } else { 0.0 };
+        if over != 0.0 {
+            let state = h.0.borrow();
+            let off = state.base_handle.offset();
+            let max = state.base_handle.max_offset().y;
+            let ny = (f32::from(off.y) - over.clamp(-24.0, 24.0)).clamp(-f32::from(max), 0.0);
+            state.base_handle.set_offset(gpui::point(off.x, px(ny)));
+        }
+        let y_off = if over != 0.0 { f32::from(h.0.borrow().base_handle.offset().y) } else { y_off };
+        let cur_y = y - top - y_off;
+        let mut items = base;
+        if let Some((a, b)) = rows_between(start.1, cur_y, item_h, rows) {
+            items.extend(a..=b);
+        }
+        let sel = self.selected.entry(pane).or_default();
+        sel.cursor = items.iter().next_back().copied().unwrap_or(0);
+        sel.anchor = items.iter().next().copied().unwrap_or(0);
+        sel.items = items;
+        sel.ring = false;
+        cx.notify();
+    }
+
     fn on_main_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.mouse = event.position;
+        if self.marquee.is_some() {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.drag_marquee(event.position, cx);
+            } else {
+                self.marquee = None;
+                cx.notify();
+            }
+            return;
+        }
         if let Some((col, start, w0)) = self.col_drag {
             let x: f32 = event.position.x.into();
             self.col_widths[col] = (w0 - (x - start)).clamp(COL_MIN, COL_MAX);
@@ -3293,10 +3439,14 @@ impl TopaView {
             key @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") if command && mods.alt => {
                 self.focus_pane(Err(key.parse::<usize>().unwrap_or(1) - 1), cx)
             }
+            "space" if mods.control && !mods.alt && !mods.shift => self.toggle_cursor_row(cx),
+            "d" if command && !mods.alt => self.ask_delete(false, cx),
             "space" if !command && !mods.alt && !mods.shift && self.type_select.as_ref().is_none_or(|t| t.at.elapsed() >= TYPE_SELECT_RESET) => {
                 self.toggle_preview(cx)
             }
             "u" if command => self.swap_panes(cx),
+            "z" if command && mods.shift => self.redo(cx),
+            "y" if command && !cfg!(target_os = "macos") => self.redo(cx),
             "z" if command => self.undo(cx),
             "p" if command && mods.shift => self.open_palette(false, cx),
             "/" if command => self.open_palette(true, cx),
@@ -3337,6 +3487,10 @@ impl TopaView {
                 let index = key.parse::<usize>().unwrap_or(1) - 1;
                 self.select_tab(self.layout.focus(), index, cx);
             }
+            "up" if mods.control && !mods.alt && !mods.platform => self.move_ring(|c, _| c.saturating_sub(1), cx),
+            "down" if mods.control && !mods.alt && !mods.platform => self.move_ring(|c, _| c + 1, cx),
+            "home" if mods.control && !mods.alt => self.move_ring(|_, _| 0, cx),
+            "end" if mods.control && !mods.alt => self.move_ring(|_, last| last, cx),
             "up" => self.move_cursor(|c, last| c.map_or(last, |c| c.saturating_sub(1)), mods.shift, cx),
             "down" => self.move_cursor(|c, _| c.map_or(0, |c| c + 1), mods.shift, cx),
             "pageup" => self.move_cursor(|c, last| c.map_or(last, |c| c.saturating_sub(10)), mods.shift, cx),
@@ -4001,6 +4155,7 @@ impl TopaView {
                 let is_dir = e.kind == EntryKind::Dir;
                 let icon = self.type_icon(&type_key(e), cx);
                 let sel = selected.items.contains(&i);
+                let ring = (selected.ring && active).then_some(selected.cursor);
                 let (row_bg, row_fg, meta_fg) = match (sel, active) {
                     (true, true) => (Some(t.accent), rgb(0xffffff), rgba(0xffffffcc)),
                     (true, false) => (Some(t.sel_dim), t.text, t.text2),
@@ -4028,6 +4183,10 @@ impl TopaView {
                         ))
                     })
                     .when(!sel, |d| d.hover(|d| d.bg(Rgba { a: 0.6, ..t.sel_inactive })))
+                    .relative()
+                    .when(ring == Some(i), |d| {
+                        d.child(div().absolute().top_0().left_0().size_full().border_1().border_color(if sel && active { rgb(0xffffff) } else { t.accent }))
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.row_down = true))
                     .flex()
                     .items_center()
@@ -4043,7 +4202,7 @@ impl TopaView {
                             this.layout.set_focus(id);
                             let sel = this.selected.entry(id).or_default();
                             if !sel.items.contains(&i) {
-                                *sel = Selection { anchor: i, cursor: i, items: BTreeSet::from([i]) };
+                                *sel = Selection { anchor: i, cursor: i, items: BTreeSet::from([i]), ring: false };
                             }
                             this.open_menu(ev.position, window, MenuKind::Items, cx);
                             cx.notify();
@@ -4068,6 +4227,7 @@ impl TopaView {
                         let command = if cfg!(target_os = "macos") { m.platform } else { m.control };
                         let sel = this.selected.entry(id).or_default();
                         sel.cursor = i;
+                        sel.ring = false;
                         if m.shift {
                             let (lo, hi) = (sel.anchor.min(i), sel.anchor.max(i));
                             sel.items = (lo..=hi).collect();
@@ -4627,9 +4787,19 @@ impl TopaView {
                         return;
                     }
                     let m = ev.modifiers;
-                    if !(m.shift || m.platform || m.control) && this.selected.get(&id).is_some_and(|s| !s.items.is_empty()) {
+                    let additive = m.shift || m.platform || m.control;
+                    if !additive && this.selected.get(&id).is_some_and(|s| !s.items.is_empty()) {
                         this.selected.insert(id, Selection::default());
                         cx.notify();
+                    }
+                    // 끌면 사각형으로 고른다. 시작점은 스크롤을 뺀 목록 내용 기준으로 기억한다.
+                    if let Some(h) = this.scrolls.get(&id) {
+                        let state = h.0.borrow();
+                        let top: f32 = (state.base_handle.bounds().top() + state.base_handle.offset().y).into();
+                        let (x, y): (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+                        let base = if additive { this.selected.get(&id).map(|s| s.items.clone()).unwrap_or_default() } else { BTreeSet::new() };
+                        drop(state);
+                        this.marquee = Some(Marquee { pane: id, start: (x, y - top), cur: ev.position, base });
                     }
                 }),
             )
@@ -5168,6 +5338,45 @@ impl EntityInputHandler for TopaView {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+/// 되돌리기(`redo` 가 false) 또는 다시 하기. 한 단계의 작업을 실제로 한다.
+fn run_op(registry: &VfsRegistry, op: &UndoOp, redo: bool) -> Result<(), topa_core::VfsError> {
+    let progress = Progress::default();
+    let vfs = |l: &Location| registry.get(l).ok_or_else(|| topa_core::VfsError::new("저장소를 찾을 수 없습니다"));
+    match (op, redo) {
+        (UndoOp::Rename { dir, from, to }, false) => vfs(dir)?.rename(&dir.join(to), &dir.join(from)),
+        (UndoOp::Rename { dir, from, to }, true) => vfs(dir)?.rename(&dir.join(from), &dir.join(to)),
+        // 비어 있을 때만 지운다. 그 사이 안에 넣은 것은 건드리지 않는다.
+        (UndoOp::NewFolder { path }, false) => vfs(path)?.remove_dir(path),
+        (UndoOp::NewFolder { path }, true) => vfs(path)?.make_dir(path),
+        (UndoOp::Copy { created, .. }, false) => {
+            for (loc, kind) in created {
+                delete_tree(registry, loc, *kind, &progress)?;
+            }
+            Ok(())
+        }
+        (UndoOp::Copy { sources, .. }, true) => {
+            for (src, dst, kind) in sources {
+                copy_into(registry, src, *kind, dst, &progress)?;
+            }
+            Ok(())
+        }
+        (UndoOp::Move { moved }, false) => {
+            for (loc, back_to, kind) in moved {
+                move_into(registry, loc, *kind, back_to, &progress)?;
+            }
+            Ok(())
+        }
+        (UndoOp::Move { moved }, true) => {
+            for (loc, back_to, kind) in moved {
+                if let Some(dst) = loc.parent() {
+                    move_into(registry, &back_to.join(&loc.display_name()), *kind, &dst, &progress)?;
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -6298,6 +6507,28 @@ impl Render for TopaView {
                         .child(div().text_size(px(12.0)).text_color(t.text2).child(tr("Enter 확인 · Esc 취소"))),
                 )
         });
+        // 끄는 중인 선택 사각형(목록 좌표를 창 좌표로 되돌려 그린다).
+        let marquee_rect = self.marquee.as_ref().and_then(|m| {
+            let h = self.scrolls.get(&m.pane)?;
+            let state = h.0.borrow();
+            let top: f32 = (state.base_handle.bounds().top() + state.base_handle.offset().y).into();
+            let (x0, y0) = (m.start.0, m.start.1 + top);
+            let (x1, y1): (f32, f32) = (m.cur.x.into(), m.cur.y.into());
+            if (x1 - x0).abs() < 3.0 && (y1 - y0).abs() < 3.0 {
+                return None;
+            }
+            Some(
+                div()
+                    .absolute()
+                    .left(px(x0.min(x1)))
+                    .top(px(y0.min(y1)))
+                    .w(px((x1 - x0).abs()))
+                    .h(px((y1 - y0).abs()))
+                    .bg(Rgba { a: 0.16, ..t.accent })
+                    .border_1()
+                    .border_color(t.accent),
+            )
+        });
         div()
             .id("main")
             .track_focus(&self.main_focus)
@@ -6309,6 +6540,16 @@ impl Render for TopaView {
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_main_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.marquee.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.marquee.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -6387,6 +6628,7 @@ impl Render for TopaView {
             .children(transfer_panel)
             .children(preview)
             .children(palette)
+            .children(marquee_rect)
     }
 }
 
@@ -6429,6 +6671,18 @@ mod tests {
         assert_eq!(menu_step(&nav, Some(3), false), Some(0));
         assert_eq!(menu_step(&[None, None], Some(0), true), None);
         assert_eq!(menu_step(&[], None, true), None);
+    }
+
+    #[test]
+    fn marquee_rows() {
+        // 행 높이 30, 5행. 내용 기준 y 범위가 걸치는 행만.
+        assert_eq!(rows_between(10.0, 95.0, 30.0, 5), Some((0, 3)));
+        assert_eq!(rows_between(95.0, 10.0, 30.0, 5), Some((0, 3)));
+        assert_eq!(rows_between(-20.0, 40.0, 30.0, 5), Some((0, 1)));
+        assert_eq!(rows_between(140.0, 400.0, 30.0, 5), Some((4, 4)));
+        assert_eq!(rows_between(200.0, 400.0, 30.0, 5), None);
+        assert_eq!(rows_between(-50.0, -10.0, 30.0, 5), None);
+        assert_eq!(rows_between(0.0, 10.0, 30.0, 0), None);
     }
 
     #[test]
