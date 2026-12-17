@@ -138,5 +138,5 @@ jobs:
           fi
           pre=()
           case "$GITHUB_REF_NAME" in v0.*|*-*) pre=(--prerelease) ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$GITHUB_REF_NAME" dist/*.exe dist/*.sha256 \
             --title "topa $GITHUB_REF_NAME" "${notes_args[@]}" "${pre[@]}"
