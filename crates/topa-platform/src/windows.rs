@@ -12,11 +12,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_NORMAL, GCS_VERBW, SEE_MASK_UNICODE, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
     ILCombine, ILCreateFromPathW, IShellFolder, IShellItem, SHBindToObject, SHBindToParent, SHCreateItemFromParsingName,
-    SHGetDesktopFolder, SHGetIDListFromObject, SHParseDisplayName,
+    SHGDN_FORPARSING, SHGDN_INFOLDER, SHGDNF, SHGetDesktopFolder, SHGetIDListFromObject, SHParseDisplayName, SHCONTF_FOLDERS,
+    SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, StrRetToBufW, IEnumIDList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, DispatchMessageW, EnumWindows, GetMenuItemCount, GetMenuItemInfoW,
@@ -268,11 +269,14 @@ unsafe fn parse_by_walking(norm: &str) -> Option<Pidl> {
         let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
         let mut at: u32 = 0;
         // SAFETY: `wn` 는 널 종료 문자열이고 `child`·`at` 는 출력 포인터다.
-        unsafe {
+        let parsed = unsafe {
             folder.ParseDisplayName(HWND::default(), None::<&IBindCtx>, PCWSTR(wn.as_ptr()), None, &mut child, &mut at)
-        }
-        .ok()?;
-        let child = Pidl(child);
+        };
+        // 이름 해석이 거부되는 드라이브·폴더가 있어, 그때는 자식을 나열해 이름이 같은 항목을 찾는다.
+        let child = match parsed {
+            Ok(()) if !child.is_null() => Pidl(child),
+            _ => unsafe { find_child_by_enum(&folder, name) }?,
+        };
         // SAFETY: 두 목록 모두 유효하고, 결과는 새로 할당된 목록이다.
         let combined = unsafe { ILCombine(Some(item.0), Some(child.0)) };
         if combined.is_null() {
@@ -285,6 +289,43 @@ unsafe fn parse_by_walking(norm: &str) -> Option<Pidl> {
         }
     }
     Some(item)
+}
+
+/// 폴더의 자식을 나열해 이름(대소문자 무시)이 같은 항목의 상대 ID 목록을 복제해 돌려준다.
+unsafe fn find_child_by_enum(folder: &IShellFolder, name: &str) -> Option<Pidl> {
+    let mut en: Option<IEnumIDList> = None;
+    let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0) as u32;
+    // SAFETY: `en` 은 출력 포인터다.
+    unsafe { folder.EnumObjects(HWND::default(), flags, &mut en) }.ok().ok()?;
+    let en = en?;
+    let want = name.to_lowercase();
+    loop {
+        let mut item = [std::ptr::null_mut::<ITEMIDLIST>()];
+        let mut got = 0u32;
+        // SAFETY: 배열과 개수는 출력 인자다.
+        if unsafe { en.Next(&mut item, Some(&mut got)) }.0 != 0 || got == 0 {
+            return None;
+        }
+        let child = Pidl(item[0]);
+        for kind in [SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FORPARSING.0), SHGDN_INFOLDER] {
+            // SAFETY: `child` 는 `folder` 안의 상대 ID 목록이다.
+            let mut sr = STRRET::default();
+            if unsafe { folder.GetDisplayNameOf(child.0, kind, &mut sr) }.is_err() {
+                continue;
+            }
+            let mut buf = [0u16; 520];
+            // SAFETY: `sr` 는 방금 받은 값이고 버퍼는 충분하다.
+            if unsafe { StrRetToBufW(&mut sr, Some(child.0), &mut buf) }.is_err() {
+                continue;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            if String::from_utf16_lossy(&buf[..len]).to_lowercase() == want {
+                // SAFETY: 목록을 복제해 열거자가 사라져도 유지한다.
+                let dup = unsafe { windows::Win32::UI::Shell::ILClone(child.0) };
+                return (!dup.is_null()).then_some(Pidl(dup));
+            }
+        }
+    }
 }
 
 /// 선택한 항목들(또는 폴더의 빈 곳)의 `IContextMenu` 를 얻어 메뉴를 채운다.
