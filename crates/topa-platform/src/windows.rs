@@ -8,7 +8,11 @@ use std::ffi::c_void;
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, S_OK, WPARAM};
+use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, IDropSource, IDropSource_Impl};
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::Com::IDataObject;
+use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::System::Ole::OleInitialize;
@@ -17,7 +21,7 @@ use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_NORMAL, GCS_VERBW, SEE_MASK_UNICODE, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
     ILCombine, ILCreateFromPathW, IShellFolder, IShellItem, SHBindToObject, SHBindToParent, SHCreateItemFromParsingName,
-    SHGDN_FORPARSING, SHGDN_INFOLDER, SHGDNF, SHGetDesktopFolder, SHGetIDListFromObject, SHParseDisplayName, SHCONTF_FOLDERS,
+    SHGDN_FORPARSING, SHGDN_INFOLDER, SHGDNF, SHCreateDataObject, SHGetDesktopFolder, SHGetIDListFromObject, SHParseDisplayName, SHCONTF_FOLDERS,
     SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, StrRetToBufW, IEnumIDList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -26,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, PM_REMOVE, PeekMessageW,
     SW_SHOWNORMAL, TranslateMessage, WM_INITMENUPOPUP,
 };
-use windows::core::{BOOL, Interface, PCSTR, PCWSTR, PSTR, PWSTR};
+use windows::core::{BOOL, HRESULT, Interface, PCSTR, PCWSTR, PSTR, PWSTR};
 
 use crate::shell_menu::{FLAG_CHECKED, FLAG_DISABLED, FLAG_SUBMENU, clean_label, normalize_path};
 
@@ -616,5 +620,76 @@ pub fn set_window_icons(hwnd: isize) {
         if let Some(small) = load(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) {
             SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
         }
+    }
+}
+
+/// 다른 프로그램에 파일을 끌어 주는 일의 결과.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragOutEffect {
+    Copy,
+    Move,
+    Link,
+}
+
+/// OLE 끌기 원본. 왼쪽 버튼을 떼면 놓고 Esc 면 취소하며, 커서는 시스템 기본을 쓴다.
+#[windows::core::implement(IDropSource)]
+struct FileDropSource;
+
+#[allow(non_snake_case)]
+impl IDropSource_Impl for FileDropSource_Impl {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if fescapepressed.as_bool() {
+            DRAGDROP_S_CANCEL
+        } else if !grfkeystate.contains(MK_LBUTTON) {
+            DRAGDROP_S_DROP
+        } else {
+            S_OK
+        }
+    }
+
+    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// 파일을 창 밖으로 끌어내 다른 프로그램(탐색기·메신저 등)에 건넨다. 시스템의 끌기 루프(`DoDragDrop`)를 돌리므로
+/// 사용자가 놓거나 취소할 때까지 돌아오지 않는다. 앱의 이벤트 처리 한가운데가 아니라 바깥에서 불러야 한다
+/// (루프 안에서 창 메시지가 처리되기 때문). 놓은 곳이 받았으면 받은 방식을, 취소·실패면 `None`.
+pub fn drag_files_out(paths: &[String]) -> Option<DragOutEffect> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut keep: Vec<Pidl> = Vec::new();
+    for p in paths {
+        // SAFETY: PIDL 은 `keep` 이 이 함수가 끝날 때까지 살려 둔다.
+        match unsafe { parse(p) } {
+            Ok(pidl) => keep.push(pidl),
+            Err(_) => return None,
+        }
+    }
+    let items: Vec<*const ITEMIDLIST> = keep.iter().map(|p| p.0 as *const ITEMIDLIST).collect();
+    // SAFETY: 절대 PIDL 목록으로 파일 데이터 개체를 만든다. 목록은 `keep` 이 살려 둔다.
+    let data: IDataObject = match unsafe { SHCreateDataObject(None, Some(&items), None::<&IDataObject>) } {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let source: IDropSource = FileDropSource.into();
+    let mut effect = DROPEFFECT_NONE;
+    // SAFETY: 마우스 캡처는 창이 쥐고 있으므로 놓아 줘야 OLE 가 끌기를 이어받는다. 이 스레드는 OLE 가 초기화되어 있다.
+    let hr = unsafe {
+        let _ = ReleaseCapture();
+        DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect)
+    };
+    if hr != DRAGDROP_S_DROP {
+        return None;
+    }
+    if effect == DROPEFFECT_MOVE {
+        Some(DragOutEffect::Move)
+    } else if effect == DROPEFFECT_COPY {
+        Some(DragOutEffect::Copy)
+    } else if effect == DROPEFFECT_LINK {
+        Some(DragOutEffect::Link)
+    } else {
+        None
     }
 }

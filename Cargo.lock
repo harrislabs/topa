@@ -6515,6 +6515,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "topa-core",
  "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

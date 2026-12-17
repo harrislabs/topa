@@ -263,6 +263,9 @@ pub struct TopaView {
     scrolls: HashMap<PaneId, UniformListScrollHandle>,
     /// 지금 보이지 않는 탭의 목록·선택·스크롤. 탭으로 돌아오면 그대로 되살린다.
     tab_cache: HashMap<(PaneId, u32), TabCache>,
+    /// 다른 프로그램으로 파일을 끌어내는 OS 끌기 루프가 도는 중(Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    drag_out_active: bool,
     registry: VfsRegistry,
     ftp: Arc<FtpVfs>,
     sftp: Arc<SftpVfs>,
@@ -1018,6 +1021,7 @@ impl TopaView {
             transfer: None,
             queue: VecDeque::new(),
             tab_cache: HashMap::new(),
+            drag_out_active: false,
             queue_failures: Vec::new(),
             confirm_delete: None,
             window_active: true,
@@ -3318,6 +3322,71 @@ impl TopaView {
     }
 
     /// 끌기가 시작된 행에 해당하는 항목들(행이 선택에 들어 있으면 선택 전체).
+    /// 행을 끌던 포인터가 창 밖으로 나가면 OS 끌기로 넘겨 다른 프로그램(탐색기·메신저 등)에 파일을 건넨다(Windows 로컬 항목만).
+    /// OS 의 끌기 루프는 끝날 때까지 돌아오지 않고 그 안에서 창 메시지가 처리되므로, 이벤트 처리 바깥의 비동기 작업에서 돌린다.
+    fn maybe_drag_out(&mut self, e: &gpui::DragMoveEvent<DraggedItems>, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            if self.drag_out_active || e.event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let (p, size) = (e.event.position, window.viewport_size());
+            if p.x >= px(0.0) && p.y >= px(0.0) && p.x <= size.width && p.y <= size.height {
+                return;
+            }
+            let d = e.drag(cx);
+            let (pane, index) = (d.pane, d.index);
+            let Some(dir) = self.pane_location(pane).filter(|l| l.scheme() == "local") else { return };
+            let paths: Vec<String> = self
+                .dragged_entries(&DraggedItems { pane, index })
+                .iter()
+                .map(|en| dir.join(&en.name).path().to_string())
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            self.drag_out_active = true;
+            let (handle, at) = (window.window_handle(), p);
+            cx.spawn(async move |this, cx| {
+                // 앱 안의 끌기는 끝내고(놓을 곳은 이제 OS 가 정한다) OS 끌기를 돌린다.
+                cx.update_window(handle, |_, window, cx| {
+                    cx.stop_active_drag(window);
+                })
+                .ok();
+                let effect = topa_platform::windows::drag_files_out(&paths);
+                // 끌기 루프가 가져간 왼쪽 버튼 떼기를 창에 알려, 눌린 채로 남은 상태를 푼다.
+                cx.update_window(handle, |_, window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: at,
+                            modifiers: gpui::Modifiers::default(),
+                            click_count: 1,
+                        }),
+                        cx,
+                    );
+                })
+                .ok();
+                this.update(cx, |this, cx| {
+                    this.drag_out_active = false;
+                    // 받은 쪽이 옮겼다면 원본 폴더 목록이 달라졌으므로 다시 읽는다.
+                    if effect == Some(topa_platform::windows::DragOutEffect::Move) {
+                        for id in this.layout.pane_ids() {
+                            if this.pane_location(id).as_ref() == Some(&dir) {
+                                this.load_with(id, true, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        let _ = (e, window, cx);
+    }
+
     fn dragged_entries(&self, d: &DraggedItems) -> Vec<Entry> {
         let Some(PaneData::Ready(list)) = self.data.get(&d.pane) else { return Vec::new() };
         match self.selected.get(&d.pane) {
@@ -7300,6 +7369,7 @@ impl Render for TopaView {
                 }
             }))
             .on_mouse_move(cx.listener(Self::on_main_mouse_move))
+            .on_drag_move::<DraggedItems>(cx.listener(|this, e: &gpui::DragMoveEvent<DraggedItems>, window, cx| this.maybe_drag_out(e, window, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if this.marquee.take().is_some() {
                     cx.notify();
