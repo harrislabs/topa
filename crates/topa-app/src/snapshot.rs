@@ -99,20 +99,24 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
                 }
                 continue;
             }
-            if kind == Some("f") {
-                // f:x:y:경로 — OS 에서 파일을 끌어와 (x,y) 에 놓는다.
+            if kind == Some("f") || kind == Some("g") {
+                // f:x:y:경로|경로 — OS 에서 파일을 끌어와 (x,y) 에 놓는다. g 는 놓지 않고 위에 머문다.
                 let rest: Vec<&str> = click.splitn(4, ':').collect();
                 if let [_, x, y, path] = rest[..]
                     && let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>())
                 {
                     use gpui::{ExternalPaths, FileDropEvent};
                     let position = point(px(x), px(y));
-                    let paths = ExternalPaths(std::iter::once(std::path::PathBuf::from(path)).collect());
+                    let paths = ExternalPaths(path.split('|').map(std::path::PathBuf::from).collect());
+                    let hover_only = kind == Some("g");
                     for ev in [
                         FileDropEvent::Entered { position, paths },
                         FileDropEvent::Pending { position },
                         FileDropEvent::Submit { position },
-                    ] {
+                    ]
+                    .into_iter()
+                    .filter(|e| !(hover_only && matches!(e, FileDropEvent::Submit { .. })))
+                    {
                         cx.update_window(handle.into(), |_, window, cx| {
                             window.dispatch_event(PlatformInput::FileDrop(ev), cx);
                             window.draw(cx).clear(cx);
