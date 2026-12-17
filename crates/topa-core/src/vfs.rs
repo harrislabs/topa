@@ -22,6 +22,11 @@ impl Location {
     }
 
     pub fn local(path: &str) -> Self {
+        // 드라이브 문자만 있는 `D:` 는 그 드라이브의 "현재 폴더"를 뜻하고 `join` 하면 `D:이름` 이 되므로 루트로 바로잡는다.
+        let b = path.as_bytes();
+        if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            return Self::new(format!("local://{path}\\"));
+        }
         Self::new(format!("local://{path}"))
     }
 
@@ -205,6 +210,14 @@ pub trait Vfs: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_drive_letter_becomes_root() {
+        assert_eq!(Location::local("D:").path(), "D:\\");
+        assert_eq!(Location::local("d:").path(), "d:\\");
+        assert_eq!(Location::local("D:\\x").path(), "D:\\x");
+        assert_eq!(Location::local("/tmp").path(), "/tmp");
+    }
 
     #[test]
     fn location_splits_scheme_and_path() {
