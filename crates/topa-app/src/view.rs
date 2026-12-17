@@ -189,6 +189,41 @@ enum UpdateCheck {
 struct PathEdit {
     pane: PaneId,
     ed: Edit,
+    /// 아래에 펼친 후보(자동 완성이나 최근 위치)와 고른 줄.
+    sugg: Vec<String>,
+    sel: Option<usize>,
+    /// 후보가 최근 위치 목록이면 true(글자를 쳐도 다시 계산하지 않는다).
+    recent: bool,
+}
+
+impl PathEdit {
+    fn new(pane: PaneId, ed: Edit) -> Self {
+        Self { pane, ed, sugg: Vec::new(), sel: None, recent: false }
+    }
+}
+
+/// 입력 중인 로컬 경로에서 이어질 폴더 후보(전체 경로, 폴더는 끝에 구분자). 읽을 수 없으면 비어 있다.
+fn path_suggestions(text: &str, home: &Path) -> Vec<String> {
+    let expanded = match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{}{rest}", home.display()),
+        _ => text.to_string(),
+    };
+    let sep_at = expanded.rfind(['/', '\\']);
+    let Some(at) = sep_at else { return Vec::new() };
+    let (dir, prefix) = (&expanded[..=at], expanded[at + 1..].to_lowercase());
+    let sep = &expanded[at..=at];
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut names: Vec<String> = read
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.to_lowercase().starts_with(&prefix) && (!n.starts_with('.') || prefix.starts_with('.')))
+        .take(2000)
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.truncate(8);
+    let shown_dir = if text.starts_with('~') { text[..text.rfind(['/', '\\']).map_or(0, |i| i + 1)].to_string() } else { dir.to_string() };
+    names.into_iter().map(|n| format!("{shown_dir}{n}{sep}")).collect()
 }
 
 /// 패널 아래 필터 칸에 입력 중인 상태. 이름에 글자가 들어 있는 항목만 남긴다.
@@ -311,6 +346,10 @@ pub struct TopaView {
     type_select: Option<TypeSelect>,
     /// 이름이 `.` 으로 시작하는 숨김 항목을 보일지.
     show_hidden: bool,
+    /// 최근 방문한 로컬 폴더(새것이 앞).
+    recent: Vec<String>,
+    /// 목록 확대 배율.
+    zoom: f32,
     /// 패널별 현재 폴더가 놓인 볼륨의 남은 공간(로컬만).
     free_space: HashMap<PaneId, u64>,
     /// 패널별 정렬 기준과 방향(true 가 오름차순). 없으면 이름 오름차순.
@@ -544,6 +583,9 @@ enum MenuAction {
     Undo,
     Redo,
     InvertSelection,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     ClearSelection,
     QuickLook,
 }
@@ -675,6 +717,9 @@ fn commands() -> Vec<Command> {
         c("이름으로 거르기", "⌘F", "Ctrl+F", Filter),
         c("숨김 파일 켜기/끄기", "⇧⌘.", "Ctrl+H", ToggleHidden),
         c("모두 선택", "⌘A", "Ctrl+A", SelectAll),
+        c("확대", "⌘=", "Ctrl+=", ZoomIn),
+        c("축소", "⌘-", "Ctrl+-", ZoomOut),
+        c("확대 되돌리기", "⌘0", "Ctrl+0", ZoomReset),
         c("선택 반전", "", "", InvertSelection),
         c("선택 해제", "", "", ClearSelection),
         c("복사해 두기", "⌘C", "Ctrl+C", ClipCopy),
@@ -999,6 +1044,8 @@ impl TopaView {
             unfiltered: HashMap::new(),
             type_select: None,
             show_hidden: saved.show_hidden,
+            recent: saved.recent.clone(),
+            zoom: saved.zoom,
             free_space: HashMap::new(),
             sort: HashMap::new(),
             pane_widths: HashMap::new(),
@@ -1732,6 +1779,14 @@ impl TopaView {
     }
 
     fn after_location_change(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        if let Some(loc) = self.pane_location(id)
+            && loc.scheme() == "local"
+        {
+            let path = loc.path().to_string();
+            self.recent.retain(|r| *r != path);
+            self.recent.insert(0, path);
+            self.recent.truncate(topa_platform::settings::RECENT_KEPT);
+        }
         self.notice = None;
         self.path_edit = None;
         self.clear_filter(id);
@@ -1816,8 +1871,28 @@ impl TopaView {
         let Some(loc) = self.pane_location(id) else { return };
         let text = if loc.scheme() == "local" { loc.path().to_string() } else { loc.remote_path().to_string() };
         self.layout.set_focus(id);
-        self.path_edit = Some(PathEdit { pane: id, ed: Edit::new(&text, true) });
+        self.path_edit = Some(PathEdit::new(id, Edit::new(&text, true)));
         cx.notify();
+    }
+
+    /// 경로 입력 칸의 자동 완성 후보를 다시 계산한다(로컬만).
+    fn refresh_suggestions(&mut self) {
+        let home = self.home.clone();
+        let Some(p) = self.path_edit.as_mut() else { return };
+        p.recent = false;
+        p.sel = None;
+        let local = self.layout.pane(p.pane).is_some_and(|pane| pane.active_tab().location.scheme() == "local");
+        p.sugg = if local && !p.ed.text.trim().is_empty() && !p.ed.has_selection() { path_suggestions(&p.ed.text, &home) } else { Vec::new() };
+    }
+
+    /// F4·Alt+↓: 최근에 방문한 폴더를 후보로 펼친다.
+    fn show_recent_paths(&mut self) {
+        let recent = self.recent.clone();
+        if let Some(p) = self.path_edit.as_mut() {
+            p.recent = true;
+            p.sel = None;
+            p.sugg = recent;
+        }
     }
 
     /// 입력한 경로로 이동한다. 로컬은 폴더가 있어야 하고, 원격은 같은 서버의 경로로 본다.
@@ -1837,7 +1912,7 @@ impl TopaView {
                 _ => text.clone(),
             };
             if !Path::new(&expanded).is_dir() {
-                self.path_edit = Some(PathEdit { pane: edit.pane, ed: Edit::new(&text, false) });
+                self.path_edit = Some(PathEdit::new(edit.pane, Edit::new(&text, false)));
                 self.notice = Some(crate::trf!("'{text}' 폴더를 찾을 수 없습니다", text = text));
                 cx.notify();
                 return;
@@ -1851,9 +1926,42 @@ impl TopaView {
     }
 
     fn on_path_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let m = &event.keystroke.modifiers;
         match event.keystroke.key.as_str() {
+            "f4" | "down" if event.keystroke.key == "f4" || m.alt => {
+                cx.stop_propagation();
+                self.show_recent_paths();
+            }
+            key @ ("up" | "down") if self.path_edit.as_ref().is_some_and(|p| !p.sugg.is_empty()) => {
+                cx.stop_propagation();
+                if let Some(p) = self.path_edit.as_mut() {
+                    let n = p.sugg.len();
+                    p.sel = Some(match (p.sel, key) {
+                        (None, "down") => 0,
+                        (None, _) => n - 1,
+                        (Some(i), "down") => (i + 1) % n,
+                        (Some(i), _) => (i + n - 1) % n,
+                    });
+                }
+            }
+            "tab" if self.path_edit.as_ref().is_some_and(|p| !p.sugg.is_empty()) => {
+                cx.stop_propagation();
+                if let Some(p) = self.path_edit.as_mut() {
+                    let pick = p.sel.unwrap_or(0).min(p.sugg.len() - 1);
+                    let text = p.sugg[pick].clone();
+                    p.ed = Edit::new(&text, false);
+                }
+                self.refresh_suggestions();
+            }
             "enter" => {
                 cx.stop_propagation();
+                // 고른 후보가 있으면 그 경로로 간다.
+                if let Some(p) = self.path_edit.as_mut()
+                    && let Some(i) = p.sel
+                    && let Some(text) = p.sugg.get(i).cloned()
+                {
+                    p.ed = Edit::new(&text, false);
+                }
                 return self.commit_path_edit(cx);
             }
             "escape" => {
@@ -1862,10 +1970,15 @@ impl TopaView {
             }
             _ => {
                 let Some(p) = self.path_edit.as_mut() else { return };
+                let before = p.ed.text.clone();
                 if !handle_edit_key(&mut p.ed, event, false, cx) {
                     return;
                 }
+                let changed = p.ed.text != before;
                 cx.stop_propagation();
+                if changed {
+                    self.refresh_suggestions();
+                }
             }
         }
         cx.notify();
@@ -1904,6 +2017,15 @@ impl TopaView {
         if let Some(h) = self.scrolls.get(&pane) {
             h.scroll_to_item(cursor, ScrollStrategy::Nearest);
         }
+        cx.notify();
+    }
+
+    /// 목록 확대 배율을 바꾼다. `by` 가 0 이면 기본으로 되돌린다.
+    fn zoom_list(&mut self, by: f32, cx: &mut Context<Self>) {
+        let (lo, hi) = topa_platform::settings::ZOOM_RANGE;
+        let next = if by == 0.0 { 1.0 } else { ((self.zoom + by) * 20.0).round() / 20.0 };
+        self.zoom = next.clamp(lo, hi);
+        self.persist();
         cx.notify();
     }
 
@@ -2544,6 +2666,9 @@ impl TopaView {
             MenuAction::Delete => self.ask_delete(false, cx),
             MenuAction::SelectAll => self.select_all(cx),
             MenuAction::InvertSelection => self.invert_selection(cx),
+            MenuAction::ZoomIn => self.zoom_list(0.1, cx),
+            MenuAction::ZoomOut => self.zoom_list(-0.1, cx),
+            MenuAction::ZoomReset => self.zoom_list(0.0, cx),
             MenuAction::ClearSelection => self.clear_selection(cx),
             MenuAction::ToggleColumn(col) => self.toggle_column(col, cx),
             MenuAction::ToggleFavorite => self.toggle_favorite(cx),
@@ -3588,6 +3713,8 @@ impl TopaView {
             hidden_columns: self.hidden_columns(),
             show_hidden: self.show_hidden,
             column_widths: self.col_widths,
+            zoom: self.zoom,
+            recent: self.recent.clone(),
         };
         if let Err(err) = settings.save() {
             eprintln!("설정을 저장하지 못했습니다: {err}");
@@ -3787,6 +3914,9 @@ impl TopaView {
                 self.toggle_preview(cx)
             }
             "u" if command => self.swap_panes(cx),
+            "=" | "+" if command => self.zoom_list(0.1, cx),
+            "-" if command => self.zoom_list(-0.1, cx),
+            "0" if command => self.zoom_list(0.0, cx),
             "z" if command && mods.shift => self.redo(cx),
             "y" if command && !cfg!(target_os = "macos") => self.redo(cx),
             "z" if command => self.undo(cx),
@@ -4477,6 +4607,7 @@ impl TopaView {
         let active = focused && self.window_active;
         let selected = self.selected.get(&id).cloned().unwrap_or_default();
         let col_w = self.col_widths;
+        let zoom = self.zoom;
         let inline_rename = self
             .renaming
             .as_ref()
@@ -4535,7 +4666,8 @@ impl TopaView {
                     .items_center()
                     .gap(px(8.0))
                     .px(px(10.0))
-                    .py(px(3.0))
+                    .py(px(3.0 * zoom))
+                    .text_size(px(13.0 * zoom))
                     .text_color(row_fg)
                     .when_some(row_bg, |d, bg| d.bg(bg))
                     .on_mouse_down(
@@ -4593,7 +4725,7 @@ impl TopaView {
                         cx.notify();
                     }))
                     .child(match icon {
-                        Some(icon) => img(icon).w(px(18.0)).h(px(18.0)).flex_none().into_any_element(),
+                        Some(icon) => img(icon).w(px(18.0 * zoom)).h(px(18.0 * zoom)).flex_none().into_any_element(),
                         None => div()
                             .w(px(if is_dir { 14.0 } else { 11.0 }))
                             .h(px(if is_dir { 11.0 } else { 14.0 }))
@@ -5117,11 +5249,37 @@ impl TopaView {
                 }),
             );
 
+        let entity = cx.entity();
         let mut list = div()
             .flex()
             .flex_col()
             .flex_1()
             .overflow_hidden()
+            .relative()
+            // Ctrl(맥은 ⌘)+휠은 스크롤 대신 목록을 확대·축소한다.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let entity = entity.clone();
+                        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, _, cx| {
+                            let command = if cfg!(target_os = "macos") { ev.modifiers.platform } else { ev.modifiers.control };
+                            if phase.capture() && command && bounds.contains(&ev.position) {
+                                let dy: f32 = match ev.delta {
+                                    gpui::ScrollDelta::Pixels(p) => p.y.into(),
+                                    gpui::ScrollDelta::Lines(l) => l.y * 40.0,
+                                };
+                                if dy != 0.0 {
+                                    entity.update(cx, |this, cx| this.zoom_list(if dy > 0.0 { 0.05 } else { -0.05 }, cx));
+                                }
+                                cx.stop_propagation();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
             // 행이나 열 머리가 아닌 빈 곳을 누르면 선택을 비운다(Shift·Cmd/Ctrl 을 누른 채면 그대로 둔다).
             .on_mouse_down(
                 MouseButton::Left,
@@ -5231,6 +5389,58 @@ impl TopaView {
             .child(tabs)
             .child(nav)
             .child(list)
+            .children(self.path_edit.as_ref().filter(|p| p.pane == id && !p.sugg.is_empty()).map(|p| {
+                let mut card = div()
+                    .id(("path-suggest", id as usize))
+                    .absolute()
+                    .top(px(75.0))
+                    .left(px(46.0))
+                    .right(px(8.0))
+                    .max_w(px(560.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(8.0))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .shadow_lg()
+                    .text_size(px(12.5))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()));
+                if p.recent {
+                    card = card.child(div().px(px(10.0)).py(px(3.0)).text_size(px(11.0)).text_color(t.text2).child(tr("최근 위치")));
+                }
+                for (i, text) in p.sugg.iter().enumerate() {
+                    let on = p.sel == Some(i);
+                    card = card.child(
+                        div()
+                            .id(("path-suggest-row", i))
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .truncate()
+                            .cursor_pointer()
+                            .when(on, |d| d.bg(t.accent).text_color(rgb(0xffffff)))
+                            .when(!on, |d| d.hover(|d| d.bg(t.sel_inactive)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(p) = this.path_edit.as_mut() {
+                                        p.sel = Some(i);
+                                        if let Some(text) = p.sugg.get(i).cloned() {
+                                            p.ed = Edit::new(&text, false);
+                                        }
+                                    }
+                                    this.commit_path_edit(cx);
+                                }),
+                            )
+                            .child(middle_ellipsis(text, 500.0)),
+                    );
+                }
+                card
+            }))
             .children(self.filter.as_ref().filter(|f| f.pane == id).map(|f| {
                 let (focus, entity) = (self.main_focus.clone(), cx.entity());
                 let shown = match self.data.get(&id) {
@@ -5653,6 +5863,7 @@ impl EntityInputHandler for TopaView {
             e.insert(&text.replace(['\r', '\n'], ""), range);
             e.marked = None;
         }
+        self.refresh_suggestions();
         self.refilter_if_editing(cx);
         if let Some(p) = self.palette.as_mut() {
             p.sel = 0;
@@ -5672,6 +5883,7 @@ impl EntityInputHandler for TopaView {
             let placed = e.insert(new_text, range);
             e.marked = (!new_text.is_empty()).then_some(placed);
         }
+        self.refresh_suggestions();
         self.refilter_if_editing(cx);
         cx.notify();
     }
@@ -7127,6 +7339,22 @@ mod tests {
     fn batch_rename_numbers_and_keeps_extensions() {
         let names = ["a.txt".to_string(), "b.tar.gz".to_string(), "noext".to_string(), ".hidden".to_string()];
         assert_eq!(batch_names("photo", &names), ["photo (1).txt", "photo (2).gz", "photo (3)", "photo (4)"]);
+    }
+
+    #[test]
+    fn path_suggestions_list_matching_folders() {
+        let dir = std::env::temp_dir().join(format!("topa-sugg-{}", std::process::id()));
+        for d in ["Alpha", "api", "beta", ".hidden"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join("afile"), b"x").unwrap();
+        let base = dir.display().to_string();
+        let sep = std::path::MAIN_SEPARATOR;
+        let got = path_suggestions(&format!("{base}{sep}a"), Path::new("/home"));
+        assert_eq!(got, [format!("{base}{sep}Alpha{sep}"), format!("{base}{sep}api{sep}")]);
+        assert_eq!(path_suggestions(&format!("{base}{sep}"), Path::new("/home")).len(), 3);
+        assert!(path_suggestions(&format!("{base}{sep}zzz"), Path::new("/home")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

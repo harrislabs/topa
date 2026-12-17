@@ -69,7 +69,17 @@ pub struct Settings {
     pub show_hidden: bool,
     /// 수정한 날짜·유형·크기 열의 너비.
     pub column_widths: [f32; 3],
+    /// 목록 확대 배율(1.0 이 기본).
+    pub zoom: f32,
+    /// 최근 방문한 위치(새것이 앞). 경로 입력 중 F4 로 고른다.
+    pub recent: Vec<String>,
 }
+
+/// 확대 배율의 범위.
+pub const ZOOM_RANGE: (f32, f32) = (0.8, 1.8);
+
+/// 기억하는 최근 위치의 최대 개수.
+pub const RECENT_KEPT: usize = 20;
 
 /// 열 너비의 기본값(수정한 날짜, 유형, 크기).
 pub const DEFAULT_COLUMN_WIDTHS: [f32; 3] = [140.0, 100.0, 84.0];
@@ -86,6 +96,8 @@ impl Default for Settings {
             language: "system".into(),
             show_hidden: false,
             column_widths: DEFAULT_COLUMN_WIDTHS,
+            zoom: 1.0,
+            recent: Vec::new(),
         }
     }
 }
@@ -115,6 +127,14 @@ impl Settings {
                         s.column_widths = [w[0], w[1], w[2]];
                     }
                 }
+                "zoom" => {
+                    if let Ok(v) = value.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        s.zoom = v.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+                    }
+                }
+                "recent" if !value.is_empty() && s.recent.len() < RECENT_KEPT => s.recent.push(value.to_string()),
                 "show_hidden" => {
                     if let Ok(v) = value.parse() {
                         s.show_hidden = v;
@@ -152,6 +172,13 @@ impl Settings {
         out.push_str(&format!("language={}\n", self.language));
         if self.show_hidden {
             out.push_str("show_hidden=true\n");
+        }
+        if (self.zoom - 1.0).abs() > 0.001 {
+            out.push_str(&format!("zoom={}\n", self.zoom));
+        }
+        for r in &self.recent {
+            let clean: String = r.chars().filter(|c| !c.is_control()).collect();
+            out.push_str(&format!("recent={clean}\n"));
         }
         if self.column_widths != DEFAULT_COLUMN_WIDTHS {
             let w = self.column_widths;
@@ -216,6 +243,8 @@ mod tests {
             language: "en".into(),
             show_hidden: true,
             column_widths: [150.0, 90.0, 70.0],
+            zoom: 1.3,
+            recent: vec!["/a b".into(), "/c=d".into()],
         };
         assert_eq!(Settings::parse(&s.render()), s);
     }
