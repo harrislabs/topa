@@ -7335,6 +7335,30 @@ impl Render for TopaView {
             .bg(t.bg)
             .text_color(t.text)
             .text_size(px(13.0))
+            // 다른 프로그램(탐색기 등)에서 파일을 끌어오는 동안에는 이 창에 실제 마우스 이동이 없다. 직전 입력이 키보드였으면
+            // GPUI 가 어떤 요소도 호버되지 않은 것으로 봐서 강조도 놓기도 안 된다. 끌기 이벤트가 만든 이동(왼쪽 버튼 누름 +
+            // 진행 중인 끌기)을 한 번 더 보내 입력 방식을 마우스로 되돌린다. 그 뒤로는 조건이 거짓이라 반복되지 않는다.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    |_, _, window, _| {
+                        window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && event.pressed_button == Some(MouseButton::Left)
+                                && cx.has_active_drag()
+                                && window.last_input_was_keyboard()
+                            {
+                                let again = event.clone();
+                                window.defer(cx, move |window, cx| {
+                                    window.dispatch_event(gpui::PlatformInput::MouseMove(again), cx);
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
             .child(self.titlebar(window, cx))
             .child(
                 div()
