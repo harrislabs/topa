@@ -15,7 +15,7 @@ use gpui::{
 };
 use topa_core::{
     Axis, Entry, EntryKind, Layout, LayoutNode, Location, Pane, PaneId, Progress, VfsRegistry,
-    copy_into, delete_tree, move_into,
+    copy_as, copy_into, delete_tree, duplicate_name, move_into,
 };
 use topa_platform::{LocalVfs, PaneTabs, SavedConnection, Settings, saved, secrets};
 use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
@@ -269,6 +269,9 @@ pub struct TopaView {
     window_active: bool,
     /// 확인을 기다리는 저장된 연결 제거.
     confirm_saved: Option<SavedConnection>,
+    /// 열려 있는 속성 창.
+    props: Option<Properties>,
+    props_seq: u64,
     /// 마우스가 마지막으로 있던 자리. 키보드로 메뉴를 열 때 그 자리에 연다.
     mouse: Point<Pixels>,
     /// 같은 이름이 있을 때 덮어쓸지 묻는 창.
@@ -481,6 +484,9 @@ enum SidebarOpen {
 enum MenuAction {
     Open,
     NewFolder,
+    NewFile,
+    Properties,
+    Duplicate,
     Copy,
     Move,
     Rename,
@@ -579,6 +585,12 @@ fn image_format(ext: &str) -> Option<ImageFormat> {
 enum UndoOp {
     Rename { dir: Location, from: String, to: String },
     NewFolder { path: Location },
+    /// 빈 파일 만들기. 되돌릴 때는 아직 비어 있을 때만 지운다.
+    NewFile { path: Location },
+    /// 여러 항목 이름 바꾸기: (원래 이름, 바뀐 이름).
+    RenameMany { dir: Location, pairs: Vec<(String, String)> },
+    /// 같은 폴더 안 복제: (원본, 새 항목, 종류).
+    Duplicate { pairs: Vec<(Location, Location, EntryKind)> },
     /// 복사로 새로 생긴 항목들, 그리고 다시 실행할 때 쓰는 원본: (원본, 복사한 폴더, 종류).
     Copy { created: Vec<(Location, EntryKind)>, sources: Vec<(Location, Location, EntryKind)> },
     /// 옮긴 항목들: (옮겨진 위치, 원래 폴더, 종류).
@@ -672,6 +684,9 @@ fn commands() -> Vec<Command> {
         c("반대편 패널로 이동", "F6", "F6", Move),
         c("이름 바꾸기", "F2", "F2", Rename),
         c("새 폴더", "⇧⌘N", "Ctrl+Shift+N", NewFolder),
+        c("새 파일", "⌥⌘N", "Ctrl+Alt+N", NewFile),
+        c("속성", "", "Alt+Enter", Properties),
+        c("복제", "", "", Duplicate),
         c("삭제", "⌘⌫", "Delete", Delete),
         c("경로 복사", "⇧⌘C", "Ctrl+Shift+C", CopyPath),
         c("사이드바 접기/펼치기", "⌘B", "Ctrl+B", ToggleSidebar),
@@ -693,11 +708,31 @@ struct Palette {
 
 /// 이름을 바꾸는 중인 항목과 입력 중인 새 이름.
 struct Renaming {
-    /// 이름 바꾸기가 아니라 새 폴더 이름을 묻는 중이면 true.
+    /// 이름 바꾸기가 아니라 새 폴더(또는 새 파일) 이름을 묻는 중이면 true.
     create: bool,
+    /// `create` 일 때 폴더가 아니라 빈 파일을 만든다.
+    file: bool,
+    /// 여러 항목을 한꺼번에 바꾸는 중이면 그 이름들(목록 순서). 비어 있으면 하나만 바꾼다.
+    batch: Vec<String>,
     pane: PaneId,
     old: String,
     ed: Edit,
+}
+
+/// 여러 항목의 새 이름: `기본이름 (1).확장자`, `기본이름 (2).확장자` …
+/// 확장자는 각자 그대로 두고, 숫자는 선택한 순서를 따른다.
+fn batch_names(base: &str, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, old)| {
+            let ext = match old.rfind('.') {
+                Some(dot) if dot > 0 => &old[dot..],
+                _ => "",
+            };
+            format!("{base} ({}){ext}", i + 1)
+        })
+        .collect()
 }
 
 /// 대상에 같은 이름이 있어 선택을 기다리는 복사·이동.
@@ -729,6 +764,40 @@ struct FileClip {
 
 /// 마지막으로 닫은 탭을 기억하는 개수.
 const CLOSED_TABS_KEPT: usize = 10;
+
+/// 속성 창의 내용. 폴더 크기는 따로 세어 오므로 처음엔 `sizing` 이 true 다.
+struct Properties {
+    id: u64,
+    title: String,
+    rows: Vec<(&'static str, String)>,
+    /// 폴더 안을 세는 중. 끝나면 크기와 내용 줄이 채워진다.
+    sizing: bool,
+}
+
+/// 폴더 안의 (파일 수, 폴더 수, 바이트 합). 읽지 못하는 폴더는 건너뛴다.
+fn tree_size(vfs: &dyn topa_core::Vfs, at: &Location, stop: &AtomicBool) -> (u64, u64, u64) {
+    let (mut files, mut dirs, mut bytes) = (0, 0, 0);
+    let mut todo = vec![at.clone()];
+    while let Some(dir) = todo.pop() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(list) = vfs.list(&dir) else { continue };
+        for e in list {
+            match e.kind {
+                EntryKind::Dir => {
+                    dirs += 1;
+                    todo.push(dir.join(&e.name));
+                }
+                EntryKind::File => {
+                    files += 1;
+                    bytes += e.size;
+                }
+            }
+        }
+    }
+    (files, dirs, bytes)
+}
 
 /// 확인을 기다리는 삭제.
 struct PendingDelete {
@@ -906,6 +975,8 @@ impl TopaView {
             confirm_delete: None,
             window_active: true,
             confirm_saved: None,
+            props: None,
+            props_seq: 0,
             mouse: gpui::point(px(300.0), px(120.0)),
             renaming: None,
             edit_drag: false,
@@ -1949,7 +2020,7 @@ impl TopaView {
             return;
         }
         let pane = self.layout.focus();
-        self.renaming = Some(Renaming { create: true, pane, old: String::new(), ed: Edit::new(tr("새 폴더"), true) });
+        self.renaming = Some(Renaming { create: true, file: false, batch: Vec::new(), pane, old: String::new(), ed: Edit::new(tr("새 폴더"), true) });
         cx.notify();
     }
 
@@ -2392,7 +2463,8 @@ impl TopaView {
                 rows.push(None);
                 rows.push(Some((tr("반대편 패널로 복사"), key(Copy), any && other_ok, Copy, None)));
                 rows.push(Some((tr("반대편 패널로 이동"), key(Move), any && other_ok, Move, None)));
-                rows.push(Some((tr("이름 바꾸기"), key(Rename), one, Rename, None)));
+                rows.push(Some((tr("이름 바꾸기"), key(Rename), any, Rename, None)));
+                rows.push(Some((tr("복제"), key(Duplicate), any && local, Duplicate, None)));
                 rows.push(None);
                 rows.push(Some((tr("경로 복사"), key(CopyPath), true, CopyPath, None)));
                 if let Some(target) = self.favorite_target() {
@@ -2402,9 +2474,12 @@ impl TopaView {
                 rows.push(None);
                 // 로컬은 휴지통으로 가고(Shift 로 영구 삭제), 원격은 바로 지워진다.
                 rows.push(Some((if local { tr("휴지통으로 이동") } else { tr("삭제") }, key(Delete), any, Delete, None)));
+                rows.push(None);
+                rows.push(Some((tr("속성"), key(Properties), true, Properties, None)));
             }
             MenuKind::Background => {
                 rows.push(Some((tr("새 폴더"), key(NewFolder), true, NewFolder, None)));
+                rows.push(Some((tr("새 파일"), key(NewFile), true, NewFile, None)));
                 rows.push(Some((tr("붙여넣기"), key(Paste), self.file_clip.is_some(), Paste, None)));
                 rows.push(None);
                 rows.push(Some((tr("모두 선택"), key(SelectAll), true, SelectAll, None)));
@@ -2460,6 +2535,9 @@ impl TopaView {
             MenuAction::Help => self.open_palette(true, cx),
             MenuAction::Open => self.open_cursor(cx),
             MenuAction::NewFolder => self.ask_new_folder(cx),
+            MenuAction::NewFile => self.ask_new_file(cx),
+            MenuAction::Properties => self.ask_properties(cx),
+            MenuAction::Duplicate => self.duplicate_selected(cx),
             MenuAction::Copy => self.start_transfer(TransferOp::Copy, None, cx),
             MenuAction::Move => self.start_transfer(TransferOp::Move, None, cx),
             MenuAction::Rename => self.ask_rename(cx),
@@ -2590,17 +2668,36 @@ impl TopaView {
                     Some(dot) if dot > 0 && entry.kind != EntryKind::Dir => Edit::with_selection(&entry.name, 0..byte_to_utf16(&entry.name, dot)),
                     _ => Edit::new(&entry.name, true),
                 };
-                self.renaming = Some(Renaming { create: false, pane, ed, old: entry.name });
+                self.renaming = Some(Renaming { create: false, file: false, batch: Vec::new(), pane, ed, old: entry.name });
             }
             0 => self.notice = Some(tr("이름을 바꿀 항목을 먼저 선택하세요").into()),
-            _ => self.notice = Some(tr("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다").into()),
+            _ => {
+                let batch: Vec<String> = entries.into_iter().map(|e| e.name).collect();
+                self.renaming = Some(Renaming { create: false, file: false, batch, pane, old: String::new(), ed: Edit::new("", false) });
+            }
         }
+        cx.notify();
+    }
+
+    /// 새 빈 파일의 이름을 묻는다.
+    fn ask_new_file(&mut self, cx: &mut Context<Self>) {
+        if self.transfer.is_some() {
+            return;
+        }
+        let pane = self.layout.focus();
+        let name = tr("새 파일.txt");
+        let stem = name.rfind('.').unwrap_or(name.len());
+        let ed = Edit::with_selection(name, 0..byte_to_utf16(name, stem));
+        self.renaming = Some(Renaming { create: true, file: true, batch: Vec::new(), pane, old: String::new(), ed });
         cx.notify();
     }
 
     fn confirm_rename(&mut self, cx: &mut Context<Self>) {
         let Some(r) = self.renaming.take() else { return };
         let new_name = r.ed.text.trim().to_string();
+        if !r.batch.is_empty() {
+            return self.confirm_batch_rename(r, new_name, cx);
+        }
         if new_name.is_empty() || (!r.create && new_name == r.old) {
             cx.notify();
             return;
@@ -2616,17 +2713,32 @@ impl TopaView {
         let pane = r.pane;
         let made = to.clone();
         if r.create {
+            let file = r.file;
+            // 같은 이름이 이미 보이면 덮어쓰지 않고 멈춘다(파일은 만들기가 덮어쓰기라서 먼저 막는다).
+            if let Some(PaneData::Ready(list)) = self.data.get(&pane)
+                && file
+                && list.iter().any(|e| e.name == new_name)
+            {
+                self.notice = Some(crate::trf!("이미 '{name}' 이(가) 있습니다", name = new_name));
+                cx.notify();
+                return;
+            }
             cx.spawn(async move |this, cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { vfs.make_dir(&to) })
+                    .spawn(async move { if file { create_empty_file(vfs.as_ref(), &to) } else { vfs.make_dir(&to) } })
                     .await;
                 this.update(cx, |this, cx| {
                     this.notice = Some(match result {
+                        Ok(()) if file => {
+                            this.push_undo(UndoOp::NewFile { path: made });
+                            crate::trf!("새 파일: {name}", name = new_name)
+                        }
                         Ok(()) => {
                             this.push_undo(UndoOp::NewFolder { path: made });
                             crate::trf!("새 폴더: {name}", name = new_name)
                         }
+                        Err(err) if file => crate::trf!("새 파일 만들기 실패: {err}", err = err),
                         Err(err) => crate::trf!("새 폴더 만들기 실패: {err}", err = err),
                     });
                     if this.pane_location(pane).as_ref() == Some(&dir) {
@@ -2651,6 +2763,66 @@ impl TopaView {
                         this.push_undo(UndoOp::Rename { dir: dir.clone(), from: r.old.clone(), to: new_name.clone() });
                         crate::trf!("이름 바꿈: {old} → {new}", old = r.old, new = new_name)
                     }
+                    Err(err) => crate::trf!("이름 바꾸기 실패: {err}", err = err),
+                });
+                if this.pane_location(pane).as_ref() == Some(&dir) {
+                    this.load(pane, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 여러 항목의 이름을 `기본이름 (번호).확장자` 로 바꾼다.
+    fn confirm_batch_rename(&mut self, r: Renaming, base: String, cx: &mut Context<Self>) {
+        if base.is_empty() {
+            cx.notify();
+            return;
+        }
+        if base.contains(['/', '\\']) {
+            self.notice = Some(tr("이름에는 / 와 \\ 를 쓸 수 없습니다").into());
+            cx.notify();
+            return;
+        }
+        let Some(dir) = self.pane_location(r.pane) else { return };
+        let Some(vfs) = self.registry.get(&dir) else { return };
+        let targets = batch_names(&base, &r.batch);
+        // 바꾸려는 이름이 폴더에 이미 있는 다른 항목과 겹치면 하나도 바꾸지 않는다.
+        if let Some(PaneData::Ready(list)) = self.data.get(&r.pane)
+            && let Some(clash) = targets.iter().zip(&r.batch).find(|(t, old)| t != old && list.iter().any(|e| &e.name == *t))
+        {
+            self.notice = Some(crate::trf!("이미 '{name}' 이(가) 있어 바꾸지 않았습니다", name = clash.0));
+            cx.notify();
+            return;
+        }
+        let pairs: Vec<(String, String)> = r.batch.iter().cloned().zip(targets).filter(|(a, b)| a != b).collect();
+        let pane = r.pane;
+        let count = pairs.len();
+        let (job_dir, job) = (dir.clone(), pairs.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut done = Vec::new();
+                    for (from, to) in &job {
+                        if let Err(err) = vfs.rename(&job_dir.join(from), &job_dir.join(to)) {
+                            return (done, Err(err));
+                        }
+                        done.push((from.clone(), to.clone()));
+                    }
+                    (done, Ok(()))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let (done, outcome) = result;
+                if !done.is_empty() {
+                    this.push_undo(UndoOp::RenameMany { dir: dir.clone(), pairs: done });
+                }
+                this.notice = Some(match outcome {
+                    Ok(()) => crate::trf!("{n}개 항목의 이름을 바꿨습니다", n = count),
                     Err(err) => crate::trf!("이름 바꾸기 실패: {err}", err = err),
                 });
                 if this.pane_location(pane).as_ref() == Some(&dir) {
@@ -2735,6 +2907,158 @@ impl TopaView {
         if self.filter.is_some() && self.path_edit.is_none() && self.renaming.is_none() && self.form.is_none() {
             self.refilter(cx);
         }
+    }
+
+    /// 선택한 항목을 같은 폴더에 `이름 - 복사본` 으로 복제한다.
+    fn duplicate(&mut self, pane: PaneId, entries: Vec<Entry>, cx: &mut Context<Self>) {
+        let Some(dir) = self.pane_location(pane) else { return };
+        let Some(PaneData::Ready(list)) = self.data.get(&pane) else { return };
+        let mut taken: std::collections::HashSet<String> = list.iter().map(|e| e.name.clone()).collect();
+        let mut pairs: Vec<(Location, Location, EntryKind)> = Vec::new();
+        for e in &entries {
+            let name = duplicate_name(&e.name, e.kind, &taken);
+            taken.insert(name.clone());
+            pairs.push((dir.join(&e.name), dir.join(&name), e.kind));
+        }
+        let registry = self.registry.clone();
+        self.notice = Some(tr("복제하는 중…").into());
+        cx.notify();
+        let job = pairs.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let progress = Progress::default();
+                    let mut made = Vec::new();
+                    for (src, to, kind) in &job {
+                        if let Err(err) = copy_as(&registry, src, *kind, to, &progress) {
+                            return (made, Err(err));
+                        }
+                        made.push((src.clone(), to.clone(), *kind));
+                    }
+                    (made, Ok(()))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let (made, outcome) = result;
+                let n = made.len();
+                if !made.is_empty() {
+                    this.push_undo(UndoOp::Duplicate { pairs: made });
+                }
+                this.notice = Some(match outcome {
+                    Ok(()) => crate::trf!("{n}개 항목을 복제했습니다", n = n),
+                    Err(err) => crate::trf!("복제하지 못했습니다: {err}", err = err),
+                });
+                if this.pane_location(pane).as_ref() == Some(&dir) {
+                    this.load(pane, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 선택한 항목을 현재 폴더에 복제한다(메뉴·팔레트).
+    fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let entries = self.selected_entries(pane);
+        if entries.is_empty() {
+            self.notice = Some(tr("복제할 항목을 먼저 선택하세요").into());
+            cx.notify();
+        } else {
+            self.duplicate(pane, entries, cx);
+        }
+    }
+
+    /// Alt+Enter: 선택한 항목(없으면 현재 폴더)의 속성을 보여 준다.
+    fn ask_properties(&mut self, cx: &mut Context<Self>) {
+        let pane = self.layout.focus();
+        let Some(dir) = self.pane_location(pane) else { return };
+        let mut entries = self.selected_entries(pane);
+        let here = entries.is_empty();
+        if here {
+            entries.push(Entry { name: dir.display_name(), kind: EntryKind::Dir, size: 0, modified: None });
+        }
+        let local = dir.scheme() == "local";
+        let mut rows: Vec<(&'static str, String)> = Vec::new();
+        let (title, place, first) = if let [e] = entries.as_slice() {
+            let place = if here { dir.parent().map_or_else(|| dir.path().to_string(), |p| p.path().to_string()) } else { dir.path().to_string() };
+            rows.push((tr("이름"), e.name.clone()));
+            rows.push((tr("종류"), listing::type_label(e)));
+            (e.name.clone(), place, Some(e.clone()))
+        } else {
+            rows.push((tr("종류"), crate::trf!("{n}개 항목", n = entries.len())));
+            (crate::trf!("{n}개 항목", n = entries.len()), dir.path().to_string(), None)
+        };
+        rows.push((tr("위치"), place));
+        let folders: Vec<Location> = entries.iter().filter(|e| e.kind == EntryKind::Dir).map(|e| if here { dir.clone() } else { dir.join(&e.name) }).collect();
+        let file_bytes: u64 = entries.iter().filter(|e| e.kind == EntryKind::File).map(|e| e.size).sum();
+        if folders.is_empty() {
+            rows.push((tr("크기"), crate::trf!("{size} ({bytes}바이트)", size = human_size(file_bytes), bytes = group_digits(file_bytes))));
+        } else {
+            rows.push((tr("크기"), tr("계산 중…").to_string()));
+        }
+        if let Some(e) = &first {
+            rows.push((tr("수정한 날짜"), listing::format_modified(e.modified)));
+            if local && !here {
+                let path = std::path::PathBuf::from(dir.join(&e.name).path());
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if let Ok(made) = meta.created() {
+                        rows.push((tr("만든 날짜"), listing::format_modified(Some(made))));
+                    }
+                    rows.push((tr("읽기 전용"), if meta.permissions().readonly() { tr("예") } else { tr("아니요") }.to_string()));
+                }
+                let hidden = e.name.starts_with('.');
+                rows.push((tr("숨김"), if hidden { tr("예") } else { tr("아니요") }.to_string()));
+            }
+        }
+        self.props_seq += 1;
+        let id = self.props_seq;
+        let sizing = !folders.is_empty();
+        self.props = Some(Properties { id, title, rows, sizing });
+        cx.notify();
+        if !sizing || !local {
+            if sizing && let Some(p) = self.props.as_mut() {
+                p.sizing = false;
+                if let Some(r) = p.rows.iter_mut().find(|r| r.0 == tr("크기")) {
+                    r.1 = "—".into();
+                }
+            }
+            return;
+        }
+        let Some(vfs) = self.registry.get(&dir) else { return };
+        let stop = Arc::new(AtomicBool::new(false));
+        cx.spawn(async move |this, cx| {
+            let flag = stop.clone();
+            let (files, dirs, bytes) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut total = (0u64, 0u64, file_bytes);
+                    total.0 = 0;
+                    for f in &folders {
+                        let (a, b, c) = tree_size(vfs.as_ref(), f, &flag);
+                        total = (total.0 + a, total.1 + b, total.2 + c);
+                    }
+                    total
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match this.props.as_mut() {
+                    Some(p) if p.id == id => {
+                        p.sizing = false;
+                        if let Some(r) = p.rows.iter_mut().find(|r| r.0 == tr("크기")) {
+                            r.1 = crate::trf!("{size} ({bytes}바이트)", size = human_size(bytes), bytes = group_digits(bytes));
+                        }
+                        p.rows.push((tr("내용"), crate::trf!("파일 {files}개, 폴더 {dirs}개", files = files, dirs = dirs)));
+                    }
+                    _ => stop.store(true, Ordering::Relaxed),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// F8 / Delete: 선택한 항목을 지울지 먼저 묻는다.
@@ -2861,7 +3185,14 @@ impl TopaView {
     fn drop_items(&mut self, d: &DraggedItems, dst_dir: Location, m: gpui::Modifiers, cx: &mut Context<Self>) {
         let Some(src_dir) = self.pane_location(d.pane) else { return };
         let entries = self.dragged_entries(d);
-        if entries.is_empty() || dst_dir == src_dir {
+        if entries.is_empty() {
+            return;
+        }
+        if dst_dir == src_dir {
+            // 같은 폴더 안에서 Ctrl(맥은 ⌘·⌥)을 누르고 놓으면 그 자리에 복사본을 만든다.
+            if (m.control || m.platform || m.alt) && !m.shift {
+                self.duplicate(d.pane, entries, cx);
+            }
             return;
         }
         let op = if m.shift || m.alt { TransferOp::Move } else { TransferOp::Copy };
@@ -3164,7 +3495,10 @@ impl TopaView {
         let what = match &op {
             UndoOp::Rename { .. } => tr("이름 바꾸기"),
             UndoOp::NewFolder { .. } => tr("새 폴더"),
+            UndoOp::NewFile { .. } => tr("새 파일"),
+            UndoOp::RenameMany { .. } => tr("이름 바꾸기"),
             UndoOp::Copy { .. } => tr("복사"),
+            UndoOp::Duplicate { .. } => tr("복제"),
             UndoOp::Move { .. } => tr("이동"),
         };
         self.notice = Some(if redo { crate::trf!("다시 하는 중: {what}", what = what) } else { crate::trf!("되돌리는 중: {what}", what = what) });
@@ -3415,6 +3749,13 @@ impl TopaView {
             }
             return;
         }
+        if self.props.is_some() {
+            if matches!(event.keystroke.key.as_str(), "escape" | "enter" | "space") {
+                self.props = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.confirm_delete.is_some() {
             match event.keystroke.key.as_str() {
                 "enter" => {
@@ -3433,6 +3774,7 @@ impl TopaView {
         }
         match event.keystroke.key.as_str() {
             "enter" if command && mods.alt => self.open_selected_in_other_pane(cx),
+            "enter" if mods.alt => self.ask_properties(cx),
             "o" if command && mods.alt => self.mirror_to_other_pane(cx),
             "left" | "up" if command && mods.alt => self.focus_pane(Ok(-1), cx),
             "right" | "down" if command && mods.alt => self.focus_pane(Ok(1), cx),
@@ -3458,6 +3800,7 @@ impl TopaView {
             "x" if command => self.clip_selection(TransferOp::Move, cx),
             "v" if command => self.paste(mods.alt, cx),
             "n" if command && mods.shift => self.ask_new_folder(cx),
+            "n" if command && mods.alt => self.ask_new_file(cx),
             "t" if command && mods.shift => self.reopen_tab(cx),
             "[" if command && mods.shift => self.cycle_tab(self.layout.focus(), -1, cx),
             "]" if command && mods.shift => self.cycle_tab(self.layout.focus(), 1, cx),
@@ -4137,7 +4480,7 @@ impl TopaView {
         let inline_rename = self
             .renaming
             .as_ref()
-            .filter(|r| !r.create && r.pane == id)
+            .filter(|r| !r.create && r.batch.is_empty() && r.pane == id)
             .map(|r| (r.old.clone(), r.ed.text.clone(), r.ed.anchor, r.ed.cursor));
         let pane_w = self.pane_widths.get(&id).copied().unwrap_or(600.0);
         let (show_modified, show_kind, show_size) = visible_columns(pane_w, self.show_cols);
@@ -5230,6 +5573,19 @@ fn middle_ellipsis(name: &str, width: f32) -> String {
     format!("{}…{}", chars[..head_n].iter().collect::<String>(), chars[chars.len() - tail_n..].iter().collect::<String>())
 }
 
+/// 1234567 → "1,234,567".
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut v = bytes as f64;
@@ -5341,6 +5697,11 @@ impl EntityInputHandler for TopaView {
     }
 }
 
+/// 빈 파일을 만든다.
+fn create_empty_file(vfs: &dyn topa_core::Vfs, at: &Location) -> Result<(), topa_core::VfsError> {
+    vfs.create_write(at)?.finish()
+}
+
 /// 되돌리기(`redo` 가 false) 또는 다시 하기. 한 단계의 작업을 실제로 한다.
 fn run_op(registry: &VfsRegistry, op: &UndoOp, redo: bool) -> Result<(), topa_core::VfsError> {
     let progress = Progress::default();
@@ -5351,6 +5712,29 @@ fn run_op(registry: &VfsRegistry, op: &UndoOp, redo: bool) -> Result<(), topa_co
         // 비어 있을 때만 지운다. 그 사이 안에 넣은 것은 건드리지 않는다.
         (UndoOp::NewFolder { path }, false) => vfs(path)?.remove_dir(path),
         (UndoOp::NewFolder { path }, true) => vfs(path)?.make_dir(path),
+        (UndoOp::NewFile { path }, false) => {
+            let v = vfs(path)?;
+            // 그 사이 내용이 들어갔으면 지우지 않는다.
+            let parent = path.parent().ok_or_else(|| topa_core::VfsError::new("위치를 찾을 수 없습니다"))?;
+            let name = path.display_name();
+            let empty = v.list(&parent)?.iter().any(|e| e.name == name && e.kind == EntryKind::File && e.size == 0);
+            if empty { v.remove_file(path) } else { Err(topa_core::VfsError::new("내용이 있는 파일이라 지우지 않았습니다")) }
+        }
+        (UndoOp::NewFile { path }, true) => create_empty_file(vfs(path)?.as_ref(), path),
+        (UndoOp::RenameMany { dir, pairs }, false) => {
+            let v = vfs(dir)?;
+            for (from, to) in pairs.iter().rev() {
+                v.rename(&dir.join(to), &dir.join(from))?;
+            }
+            Ok(())
+        }
+        (UndoOp::RenameMany { dir, pairs }, true) => {
+            let v = vfs(dir)?;
+            for (from, to) in pairs {
+                v.rename(&dir.join(from), &dir.join(to))?;
+            }
+            Ok(())
+        }
         (UndoOp::Copy { created, .. }, false) => {
             for (loc, kind) in created {
                 delete_tree(registry, loc, *kind, &progress)?;
@@ -5360,6 +5744,18 @@ fn run_op(registry: &VfsRegistry, op: &UndoOp, redo: bool) -> Result<(), topa_co
         (UndoOp::Copy { sources, .. }, true) => {
             for (src, dst, kind) in sources {
                 copy_into(registry, src, *kind, dst, &progress)?;
+            }
+            Ok(())
+        }
+        (UndoOp::Duplicate { pairs }, false) => {
+            for (_, made, kind) in pairs {
+                delete_tree(registry, made, *kind, &progress)?;
+            }
+            Ok(())
+        }
+        (UndoOp::Duplicate { pairs }, true) => {
+            for (src, made, kind) in pairs {
+                copy_as(registry, src, *kind, made, &progress)?;
             }
             Ok(())
         }
@@ -6462,7 +6858,51 @@ impl Render for TopaView {
                 .child(card)
                 .children(subs)
         });
-        let rename = self.renaming.as_ref().filter(|r| r.create).map(|r| {
+        let props = self.props.as_ref().map(|p| {
+            let mut body = div().flex().flex_col().gap(px(6.0));
+            for (label, value) in &p.rows {
+                body = body.child(
+                    div()
+                        .flex()
+                        .gap(px(12.0))
+                        .child(div().w(px(84.0)).flex_none().text_color(t.text2).child(*label))
+                        .child(div().flex_1().min_w(px(0.0)).child(value.clone())),
+                );
+            }
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000059))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.props = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(420.0))
+                        .max_w(gpui::relative(0.92))
+                        .p(px(20.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .rounded(px(12.0))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .shadow_lg()
+                        .text_size(px(13.0))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.0)).truncate().child(crate::trf!("{name} 속성", name = p.title)))
+                        .child(body)
+                        .child(div().text_size(px(12.0)).text_color(t.text2).child(tr("Enter · Esc 로 닫기"))),
+                )
+        });
+        let rename = self.renaming.as_ref().filter(|r| r.create || !r.batch.is_empty()).map(|r| {
             div()
                 .absolute()
                 .top_0()
@@ -6483,8 +6923,12 @@ impl Render for TopaView {
                         .bg(t.bg)
                         .border_1()
                         .border_color(t.line)
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(if r.create {
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(if r.create && r.file {
+                            tr("새 파일 만들기").to_string()
+                        } else if r.create {
                             tr("새 폴더 만들기").to_string()
+                        } else if !r.batch.is_empty() {
+                            crate::trf!("{n}개 항목 이름 바꾸기", n = r.batch.len())
                         } else {
                             crate::trf!("'{name}' 이름 바꾸기", name = r.old)
                         }))
@@ -6504,6 +6948,11 @@ impl Render for TopaView {
                                     edit_line(&r.ed.text, r.ed.anchor, r.ed.cursor, false, None, &t, 14.0, focus, entity)
                                 }),
                         )
+                        .children((!r.batch.is_empty()).then(|| {
+                            // 입력한 기본 이름으로 바뀐 모습을 첫 항목 기준으로 미리 보여 준다.
+                            let preview = batch_names(r.ed.text.trim(), &r.batch[..1.min(r.batch.len())]).into_iter().next().unwrap_or_default();
+                            div().text_size(px(12.0)).text_color(t.text2).child(crate::trf!("예: {name} … (번호는 선택한 순서, 확장자는 그대로)", name = preview))
+                        }))
                         .child(div().text_size(px(12.0)).text_color(t.text2).child(tr("Enter 확인 · Esc 취소"))),
                 )
         });
@@ -6624,6 +7073,7 @@ impl Render for TopaView {
             .children(overwrite_dialog)
             .children(settings_dialog)
             .children(rename)
+            .children(props)
             .children(menu)
             .children(transfer_panel)
             .children(preview)
@@ -6671,6 +7121,12 @@ mod tests {
         assert_eq!(menu_step(&nav, Some(3), false), Some(0));
         assert_eq!(menu_step(&[None, None], Some(0), true), None);
         assert_eq!(menu_step(&[], None, true), None);
+    }
+
+    #[test]
+    fn batch_rename_numbers_and_keeps_extensions() {
+        let names = ["a.txt".to_string(), "b.tar.gz".to_string(), "noext".to_string(), ".hidden".to_string()];
+        assert_eq!(batch_names("photo", &names), ["photo (1).txt", "photo (2).gz", "photo (3)", "photo (4)"]);
     }
 
     #[test]

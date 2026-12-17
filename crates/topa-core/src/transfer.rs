@@ -50,6 +50,34 @@ pub fn copy_into(
     copy_item(registry, src, kind, &dst_dir.join(&name), existing.contains(&name), progress)
 }
 
+/// `src` 를 `dst`(전체 경로)라는 이름으로 복사한다. 같은 폴더 안 복제처럼 이름을 바꿔 복사할 때 쓴다.
+pub fn copy_as(
+    registry: &VfsRegistry,
+    src: &Location,
+    kind: EntryKind,
+    dst: &Location,
+    progress: &Progress,
+) -> Result<(), VfsError> {
+    let parent = dst.parent().ok_or_else(|| VfsError::new("위치를 찾을 수 없습니다"))?;
+    let vfs = registry.get(&parent).ok_or_else(|| VfsError::new("지원하지 않는 위치입니다"))?;
+    let name = dst.display_name();
+    let exists = vfs.list(&parent)?.iter().any(|e| e.name == name);
+    copy_item(registry, src, kind, dst, exists, progress)
+}
+
+/// 폴더 안에서 `name` 을 복제할 때의 새 이름: `이름 - 복사본.확장자`, 있으면 `이름 - 복사본 (2).확장자` …
+pub fn duplicate_name(name: &str, kind: EntryKind, taken: &HashSet<String>) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 && kind == EntryKind::File => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    let first = format!("{stem} - 복사본{ext}");
+    if !taken.contains(&first) {
+        return first;
+    }
+    (2..).map(|n| format!("{stem} - 복사본 ({n}){ext}")).find(|c| !taken.contains(c)).expect("끝없는 후보")
+}
+
 fn copy_item(
     registry: &VfsRegistry,
     src: &Location,
@@ -447,5 +475,26 @@ mod tests {
         assert!(move_into(&reg, &loc("a", "/f"), EntryKind::File, &loc("b", "/d"), &p).is_err());
         move_into(&reg, &loc("a", "/g"), EntryKind::File, &loc("b", "/d"), &p).unwrap();
         assert!(a.has("/f") && !a.has("/g"));
+    }
+
+    #[test]
+    fn copy_as_writes_under_the_new_name() {
+        let (a, _b, reg) = setup(None);
+        a.put("/f.txt", Some(b"data"));
+        let p = Progress::default();
+        copy_as(&reg, &loc("a", "/f.txt"), EntryKind::File, &loc("a", "/f - 복사본.txt"), &p).unwrap();
+        assert_eq!(a.get("/f - 복사본.txt").unwrap(), b"data");
+        assert_eq!(a.get("/f.txt").unwrap(), b"data");
+    }
+
+    #[test]
+    fn duplicate_names_keep_extensions_and_avoid_clashes() {
+        let mut taken: HashSet<String> = HashSet::new();
+        assert_eq!(duplicate_name("a.txt", EntryKind::File, &taken), "a - 복사본.txt");
+        taken.insert("a - 복사본.txt".into());
+        assert_eq!(duplicate_name("a.txt", EntryKind::File, &taken), "a - 복사본 (2).txt");
+        assert_eq!(duplicate_name("docs", EntryKind::Dir, &taken), "docs - 복사본");
+        assert_eq!(duplicate_name("v1.2", EntryKind::Dir, &taken), "v1.2 - 복사본");
+        assert_eq!(duplicate_name(".env", EntryKind::File, &taken), ".env - 복사본");
     }
 }
