@@ -9,6 +9,7 @@ use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -164,16 +165,57 @@ impl Drop for Pidl {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    normalize_path(s).encode_utf16().chain(std::iter::once(0)).collect()
+/// 폴더 경로가 이 글자 수를 넘으면 셸이 그대로는 해석하지 못한다(`MAX_PATH` 에서 8.3 이름 자리를 뺀 값).
+const SHELL_PATH_LIMIT: usize = 247;
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// 8.3 짧은 이름 형태. 존재하지 않거나 짧은 이름이 꺼진 볼륨이면 `None`.
+fn short_form(path: &str) -> Option<String> {
+    let verbatim = match path.strip_prefix("\\\\") {
+        Some(unc) => format!("\\\\?\\UNC\\{unc}"),
+        None => format!("\\\\?\\{path}"),
+    };
+    let w: Vec<u16> = verbatim.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: `w` 는 널 종료 문자열이고 버퍼는 쓸 수 있는 크기다.
+    let len = unsafe { GetShortPathNameW(PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let short = normalize_path(&String::from_utf16_lossy(&buf[..len]));
+    (utf16_len(&short) < utf16_len(path)).then_some(short)
+}
+
+/// 셸에 넘길 경로. 길이가 한도 안이면 그대로이고, 넘으면 상위 폴더만 8.3 형태로(이름은 그대로) 줄이고,
+/// 그래도 길면 통째로 8.3 형태로 줄인다. 줄일 수 없으면 그대로 둔다.
+fn shell_form(norm: &str) -> String {
+    if utf16_len(norm) <= SHELL_PATH_LIMIT {
+        return norm.to_string();
+    }
+    if let Some((parent, name)) = norm.rsplit_once('\\')
+        && let Some(short) = short_form(parent)
+    {
+        let joined = format!("{short}\\{name}");
+        if utf16_len(&joined) <= SHELL_PATH_LIMIT {
+            return joined;
+        }
+    }
+    match short_form(norm) {
+        Some(short) if utf16_len(&short) <= SHELL_PATH_LIMIT => short,
+        _ => norm.to_string(),
+    }
 }
 
 unsafe fn parse(path: &str) -> Result<Pidl, String> {
-    let norm = normalize_path(path);
-    if norm.is_empty() {
+    let original = normalize_path(path);
+    if original.is_empty() {
         return Err(format!("경로가 비어 있습니다(원본 {path:?})"));
     }
-    let w = wide(path);
+    let norm = shell_form(&original);
+    let w: Vec<u16> = norm.encode_utf16().chain(std::iter::once(0)).collect();
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     let mut attrs: u32 = 0;
     // SAFETY: `w` 는 널 종료 문자열이고 `pidl`·`attrs` 는 출력 포인터다. 속성 포인터를 비워 두면
@@ -237,7 +279,9 @@ unsafe fn parse(path: &str) -> Result<Pidl, String> {
     }
     let units: Vec<String> = norm.encode_utf16().map(|u| format!("{u:04x}")).collect();
     Err(format!(
-        "경로를 셸 항목으로 바꾸지 못했습니다(경로 {norm:?}, 원본 {path:?}, UTF-16 {}): {}",
+        "경로를 셸 항목으로 바꾸지 못했습니다(경로 {norm:?}, 원본 {path:?}, 길이 {}자{}, UTF-16 {}): {}",
+        utf16_len(&original),
+        if norm == original { "" } else { ", 8.3 짧은 이름으로 줄여 시도함" },
         units.join(" "),
         why.join("; ")
     ))
