@@ -31,6 +31,40 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
         for click in clicks {
             let mut it = click.split(':');
             let kind = it.next();
+            if kind == Some("k") {
+                // k:키 — 클릭 사이에 키 하나를 누른다(`k:f2`, `k:shift-end`).
+                if let Some(Ok(stroke)) = click.strip_prefix("k:").map(|k| Keystroke::parse_with_os(k, gpui::OperatingSystem::Mac)) {
+                    cx.update_window(handle.into(), |_, window, cx| window.dispatch_keystroke(stroke, cx)).ok();
+                }
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                continue;
+            }
+            if kind == Some("c") {
+                // c:x:y:n — (x,y) 를 n 번 이어서 누른다(더블클릭은 n=2).
+                let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+                if let [x, y, count] = n[..] {
+                    let position = point(px(x), px(y));
+                    for i in 1..=count as usize {
+                        cx.update_window(handle.into(), |_, window, cx| {
+                            let mods = Modifiers::default();
+                            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: mods }), cx);
+                            window.draw(cx).clear(cx);
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, modifiers: mods, click_count: i, first_mouse: false }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers: mods, click_count: i }),
+                                cx,
+                            );
+                        })
+                        .ok();
+                        cx.background_executor().timer(Duration::from_millis(60)).await;
+                    }
+                }
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                continue;
+            }
             if kind == Some("d") {
                 // d:x1:y1:x2:y2 — (x1,y1) 에서 눌러 (x2,y2) 까지 끌어 놓는다.
                 let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();

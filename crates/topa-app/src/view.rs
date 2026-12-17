@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClickEvent, Image, ImageFormat, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    Bounds, ElementInputHandler, EntityInputHandler, MouseButton, MouseDownEvent, NavigationDirection, UTF16Selection, canvas, MouseMoveEvent, Pixels, Point, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
+    Bounds, ElementInputHandler, EntityInputHandler, MouseButton, MouseDownEvent, MouseUpEvent, NavigationDirection, UTF16Selection, canvas, MouseMoveEvent, SharedString, Pixels, Point, ParentElement, Render, Rgba, Styled, Window, WindowControlArea, div, img, prelude::*,
     px, rgb, rgba, uniform_list, ScrollStrategy, UniformListScrollHandle,
 };
 use topa_core::{
@@ -22,6 +22,7 @@ use topa_remote::{FtpProfile, FtpVfs, SftpProfile, SftpVfs};
 use topa_update::Update;
 
 use crate::assets::Icon;
+use crate::edit::{Edit, byte_to_utf16, utf16_to_byte};
 use crate::i18n::{self, tr};
 use crate::listing::{self, SortKey};
 use crate::preset::Preset;
@@ -35,75 +36,6 @@ enum PaneData {
     Loading,
     Ready(Arc<Vec<Entry>>),
     Failed(String),
-}
-
-/// 한 줄 입력 칸의 내용과 커서. 이름 바꾸기 창과 접속 창이 함께 쓴다.
-/// 위치는 모두 UTF-16 단위로, OS 입력기가 쓰는 단위와 같다.
-#[derive(Default)]
-struct Edit {
-    text: String,
-    cursor: usize,
-    /// 입력기가 조합 중인 글자의 범위. 한글처럼 글자를 조합해 쓰는 입력기용.
-    marked: Option<Range<usize>>,
-    /// 처음 열린 상태. 글자를 치면 기본값을 지우고 새로 쓰며, 칸에는 선택된 것처럼 칠한다.
-    fresh: bool,
-}
-
-impl Edit {
-    fn new(text: &str, fresh: bool) -> Self {
-        Self { text: text.into(), cursor: text.encode_utf16().count(), marked: None, fresh }
-    }
-
-    /// `range`(없으면 조합 중인 글자, 그것도 없으면 커서 자리)를 `text` 로 바꾼다.
-    /// 바꾼 자리의 UTF-16 범위를 돌려준다.
-    fn insert(&mut self, text: &str, range: Option<Range<usize>>) -> Range<usize> {
-        if self.fresh {
-            self.text.clear();
-            self.marked = None;
-            self.fresh = false;
-            self.cursor = 0;
-        }
-        let total = self.text.encode_utf16().count();
-        let at = self.cursor.min(total);
-        let range = range.or_else(|| self.marked.clone()).unwrap_or(at..at);
-        let (start, end) = (utf16_to_byte(&self.text, range.start), utf16_to_byte(&self.text, range.end));
-        self.text.replace_range(start..end, text);
-        let first = range.start.min(total);
-        self.cursor = first + text.encode_utf16().count();
-        first..self.cursor
-    }
-
-    /// Backspace·Delete·←·→·Home·End. 처리했으면 true, 조합 중이라 입력기에 맡겨야 하면 false.
-    fn edit_key(&mut self, key: &str) -> bool {
-        if self.marked.is_some() {
-            return false;
-        }
-        if self.fresh && matches!(key, "backspace" | "delete") {
-            self.text.clear();
-            self.cursor = 0;
-        } else {
-            let b = utf16_to_byte(&self.text, self.cursor);
-            match key {
-                "backspace" => {
-                    if let Some(ch) = self.text[..b].chars().next_back() {
-                        self.text.replace_range(b - ch.len_utf8()..b, "");
-                        self.cursor -= ch.len_utf16();
-                    }
-                }
-                "delete" => {
-                    if let Some(ch) = self.text[b..].chars().next() {
-                        self.text.replace_range(b..b + ch.len_utf8(), "");
-                    }
-                }
-                "left" => self.cursor -= self.text[..b].chars().next_back().map_or(0, char::len_utf16),
-                "right" => self.cursor += self.text[b..].chars().next().map_or(0, char::len_utf16),
-                "home" => self.cursor = 0,
-                _ => self.cursor = self.text.encode_utf16().count(),
-            }
-        }
-        self.fresh = false;
-        true
-    }
 }
 
 struct Field {
@@ -353,6 +285,8 @@ pub struct TopaView {
     row_down: bool,
     /// 이름 바꾸기 입력 창.
     renaming: Option<Renaming>,
+    /// 입력 칸 안에서 마우스를 눌러 끄는 중(글자 선택).
+    edit_drag: bool,
     /// 우클릭 메뉴.
     menu: Option<ContextMenu>,
     /// "추가 옵션 보기"로 읽어 온 셸 메뉴.
@@ -936,6 +870,7 @@ impl TopaView {
             confirm_saved: None,
             mouse: gpui::point(px(300.0), px(120.0)),
             renaming: None,
+            edit_drag: false,
             saved: saved::load(),
             confirm_overwrite: None,
             tab_scrolls: HashMap::new(),
@@ -1252,21 +1187,12 @@ impl TopaView {
                     self.run_palette_command(i, cx);
                 }
             }
-            "backspace" | "delete" | "left" | "right" | "home" | "end" if !help && !command => {
-                if let Some(p) = self.palette.as_mut() {
-                    if !p.ed.edit_key(key) {
-                        return;
-                    }
-                    p.sel = 0;
+            _ if !help => {
+                let Some(p) = self.palette.as_mut() else { return };
+                if !handle_edit_key(&mut p.ed, event, false, cx) {
+                    return;
                 }
-            }
-            "v" if command && !help => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
-                    && let Some(p) = self.palette.as_mut()
-                {
-                    p.ed.insert(&text.replace(['\r', '\n'], ""), None);
-                    p.sel = 0;
-                }
+                p.sel = 0;
             }
             _ => return,
         }
@@ -1341,24 +1267,17 @@ impl TopaView {
                     self.clear_filter(id);
                 }
             }
-            "backspace" | "delete" | "left" | "right" | "home" | "end" if !command && !mods.shift => {
+            "f" if command => {}
+            // 거르기 칸이 열려 있어도 이 키들은 파일 목록을 다룬다.
+            "a" | "z" | "y" if command => return false,
+            "c" | "x" if command && !self.filter.as_ref().is_some_and(|f| f.ed.has_selection()) => return false,
+            _ => {
                 let Some(f) = self.filter.as_mut() else { return false };
-                if !f.ed.edit_key(key) {
+                if !handle_edit_key(&mut f.ed, event, false, cx) {
                     return false;
                 }
                 self.refilter(cx);
             }
-            "v" if command => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
-                    && let Some(f) = self.filter.as_mut()
-                {
-                    f.ed.insert(&text.replace(['\r', '\n'], ""), None);
-                }
-                self.refilter(cx);
-            }
-            "f" if command => {}
-            "a" | "c" | "x" if command => return false,
-            _ => return false,
         }
         cx.notify();
         true
@@ -1820,7 +1739,6 @@ impl TopaView {
     }
 
     fn on_path_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let mods = &event.keystroke.modifiers;
         match event.keystroke.key.as_str() {
             "enter" => {
                 cx.stop_propagation();
@@ -1830,38 +1748,13 @@ impl TopaView {
                 cx.stop_propagation();
                 self.path_edit = None;
             }
-            "backspace" | "delete" | "left" | "right" | "home" | "end" => {
+            _ => {
                 let Some(p) = self.path_edit.as_mut() else { return };
-                if !p.ed.edit_key(event.keystroke.key.as_str()) {
+                if !handle_edit_key(&mut p.ed, event, false, cx) {
                     return;
                 }
                 cx.stop_propagation();
             }
-            "v" if mods.platform || mods.control => {
-                cx.stop_propagation();
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
-                    && let Some(p) = self.path_edit.as_mut()
-                {
-                    p.ed.insert(&text.replace(['\r', '\n'], ""), None);
-                }
-            }
-            "c" | "x" if mods.platform || mods.control => {
-                cx.stop_propagation();
-                // 입력 상자에는 선택 범위가 없으므로 전체를 다룬다.
-                if let Some(p) = self.path_edit.as_mut() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(p.ed.text.clone()));
-                    if event.keystroke.key == "x" {
-                        p.ed = Edit::new("", false);
-                    }
-                }
-            }
-            "a" if mods.platform || mods.control => {
-                cx.stop_propagation();
-                if let Some(p) = self.path_edit.as_mut() {
-                    p.ed.fresh = true;
-                }
-            }
-            _ => return,
         }
         cx.notify();
     }
@@ -2587,7 +2480,12 @@ impl TopaView {
         match entries.len() {
             1 => {
                 let entry = entries.remove(0);
-                self.renaming = Some(Renaming { create: false, pane, ed: Edit::new(&entry.name, true), old: entry.name });
+                let ed = match entry.name.rfind('.') {
+                    // 파일은 확장자를 빼고 이름만 먼저 고른다.
+                    Some(dot) if dot > 0 && entry.kind != EntryKind::Dir => Edit::with_selection(&entry.name, 0..byte_to_utf16(&entry.name, dot)),
+                    _ => Edit::new(&entry.name, true),
+                };
+                self.renaming = Some(Renaming { create: false, pane, ed, old: entry.name });
             }
             0 => self.notice = Some(tr("이름을 바꿀 항목을 먼저 선택하세요").into()),
             _ => self.notice = Some(tr("이름 바꾸기는 항목 하나만 선택했을 때 쓸 수 있습니다").into()),
@@ -2662,7 +2560,6 @@ impl TopaView {
     }
 
     fn on_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let mods = &event.keystroke.modifiers;
         // 글자 입력은 OS 입력기를 거쳐 `EntityInputHandler` 로 들어온다(한글 조합 포함).
         // 여기서는 그 밖의 키만 처리하고, 처리한 키는 입력기로 새지 않게 막는다.
         match event.keystroke.key.as_str() {
@@ -2674,41 +2571,38 @@ impl TopaView {
                 cx.stop_propagation();
                 self.renaming = None;
             }
-            "backspace" | "delete" | "left" | "right" | "home" | "end" => {
+            _ => {
                 let Some(r) = self.renaming.as_mut() else { return };
                 // 조합 중인 글자는 입력기가 직접 지운다.
-                if !r.ed.edit_key(event.keystroke.key.as_str()) {
+                if !handle_edit_key(&mut r.ed, event, false, cx) {
                     return;
                 }
                 cx.stop_propagation();
             }
-            "v" if mods.platform || mods.control => {
-                cx.stop_propagation();
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    if let Some(e) = self.editor() {
-                        e.insert(&text.replace(['\r', '\n'], ""), None);
-                    }
-                }
-            }
-            "c" | "x" if mods.platform || mods.control => {
-                cx.stop_propagation();
-                // 입력 칸에는 선택 범위가 없으므로 전체를 다룬다.
-                if let Some(r) = self.renaming.as_mut() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(r.ed.text.clone()));
-                    if event.keystroke.key == "x" {
-                        r.ed = Edit::new("", false);
-                    }
-                }
-            }
-            "a" if mods.platform || mods.control => {
-                cx.stop_propagation();
-                if let Some(r) = self.renaming.as_mut() {
-                    r.ed.fresh = true;
-                }
-            }
-            _ => return,
         }
         cx.notify();
+    }
+
+    /// 입력 칸을 눌렀다: 커서를 옮기고, 두 번이면 단어, 세 번 이상이면 전체를 고른다. Shift 는 선택을 넓힌다.
+    fn edit_mouse_down(&mut self, at: usize, clicks: usize, shift: bool, cx: &mut Context<Self>) {
+        let Some(e) = self.editor() else { return };
+        match clicks {
+            1 => e.place(at, shift),
+            2 => e.select_word_at(at),
+            _ => e.select_all(),
+        }
+        self.edit_drag = clicks == 1;
+        cx.notify();
+    }
+
+    fn edit_mouse_drag(&mut self, at: usize, cx: &mut Context<Self>) {
+        if !self.edit_drag {
+            return;
+        }
+        if let Some(e) = self.editor() {
+            e.place(at, true);
+            cx.notify();
+        }
     }
 
     /// 지금 글자를 받는 입력 칸. 이름 바꾸기 창이 있으면 그것, 아니면 접속 창의 선택된 칸.
@@ -3576,20 +3470,15 @@ impl TopaView {
                 let n = form.visible();
                 form.active = (form.active + if mods.shift { n - 1 } else { 1 }) % n;
             }
-            "backspace" | "delete" | "left" | "right" | "home" | "end" => {
-                if !form.fields[form.active].edit.edit_key(key) {
-                    return;
-                }
-            }
-            "v" if mods.platform || mods.control => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    form.fields[form.active].edit.insert(&text.replace(['\r', '\n'], ""), None);
-                }
-            }
             // 비밀번호 저장 체크박스를 키보드로 켜고 끈다.
             "s" if mods.platform || mods.control => form.remember_password = !form.remember_password,
             // 글자 입력은 OS 입력기를 거쳐 `EntityInputHandler` 로 들어온다(한글 조합 포함).
-            _ => return,
+            _ => {
+                let secret = form.fields[form.active].secret;
+                if !handle_edit_key(&mut form.fields[form.active].edit, event, secret, cx) {
+                    return;
+                }
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -4095,7 +3984,7 @@ impl TopaView {
             .renaming
             .as_ref()
             .filter(|r| !r.create && r.pane == id)
-            .map(|r| (r.old.clone(), r.ed.text.clone(), utf16_to_byte(&r.ed.text, r.ed.cursor), r.ed.fresh));
+            .map(|r| (r.old.clone(), r.ed.text.clone(), r.ed.anchor, r.ed.cursor));
         let pane_w = self.pane_widths.get(&id).copied().unwrap_or(600.0);
         let (show_modified, show_kind, show_size) = visible_columns(pane_w, self.show_cols);
         // 이름 칸에 쓸 수 있는 너비의 어림값(아이콘·여백·다른 열을 뺀 값).
@@ -4212,7 +4101,7 @@ impl TopaView {
                             .into_any_element(),
                     })
                                         .child(match inline_rename.as_ref().filter(|(old, ..)| *old == e.name) {
-                        Some((_, text, b, fresh)) => {
+                        Some((_, text, anchor, cursor)) => {
                             let (focus, entity) = (self.main_focus.clone(), cx.entity());
                             div()
                                 .flex_1()
@@ -4228,26 +4117,7 @@ impl TopaView {
                                 .border_1()
                                 .border_color(t.accent)
                                 .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                                .child(
-                                    canvas(
-                                        |_, _, _| (),
-                                        move |bounds, _, window, cx| {
-                                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                                        },
-                                    )
-                                    .absolute()
-                                    .size_full(),
-                                )
-                                .child(if *fresh {
-                                    div().bg(t.accent_soft).text_color(t.text).child(text.clone())
-                                } else {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .child(text[..*b].to_string())
-                                        .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
-                                        .child(text[*b..].to_string())
-                                })
+                                .child(edit_line(text, *anchor, *cursor, false, None, &t, 14.0, focus, entity))
                                 .into_any_element()
                         }
                         None => div().flex_1().min_w(px(0.0)).truncate().child(middle_ellipsis(&e.name, name_w)).into_any_element(),
@@ -4526,28 +4396,7 @@ impl TopaView {
             );
         if let Some(edit) = editing {
             let (focus, entity) = (self.main_focus.clone(), cx.entity());
-            path_box = path_box
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, cx| {
-                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .child(if edit.ed.fresh {
-                    div().bg(t.accent).text_color(rgb(0xffffff)).child(edit.ed.text.clone())
-                } else {
-                    let b = utf16_to_byte(&edit.ed.text, edit.ed.cursor);
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(edit.ed.text[..b].to_string())
-                        .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
-                        .child(edit.ed.text[b..].to_string())
-                });
+            path_box = path_box.child(edit_line(&edit.ed.text, edit.ed.anchor, edit.ed.cursor, false, None, &t, 14.0, focus, entity));
         } else {
             // 위치의 조상들을 루트부터 늘어놓는다. 조각을 누르면 그 폴더로 이동한다.
             let mut chain = vec![loc.clone()];
@@ -4871,7 +4720,6 @@ impl TopaView {
             .child(list)
             .children(self.filter.as_ref().filter(|f| f.pane == id).map(|f| {
                 let (focus, entity) = (self.main_focus.clone(), cx.entity());
-                let b = utf16_to_byte(&f.ed.text, f.ed.cursor);
                 let shown = match self.data.get(&id) {
                     Some(PaneData::Ready(l)) => l.len(),
                     _ => 0,
@@ -4889,28 +4737,8 @@ impl TopaView {
                     .border_color(t.line)
                     .text_size(px(12.0))
                     .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, cx| {
-                                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
                     .child(widgets::icon(Icon::Search, 13.0, t.accent))
-                    .child(if f.ed.text.is_empty() {
-                        div().flex_1().flex().items_center().child(div().w(px(1.0)).h(px(14.0)).bg(t.accent)).child(div().ml(px(2.0)).text_color(t.text2).child(tr("이름 필터")))
-                    } else {
-                        div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .child(f.ed.text[..b].to_string())
-                            .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
-                            .child(f.ed.text[b..].to_string())
-                    })
+                    .child(edit_line(&f.ed.text, f.ed.anchor, f.ed.cursor, false, Some((tr("이름 필터"), t.text2)), &t, 14.0, focus, entity))
                     .child(div().text_color(t.text2).child(crate::trf!("{shown}/{total}개", shown = shown, total = total)))
                     .child(
                         widgets::tool_button(("filter-close", id as usize), t, true)
@@ -5018,22 +4846,7 @@ impl TopaView {
                             .when(active, |d| {
                                 // 입력기가 이 칸에 글자를 넣도록 연결한다.
                                 let (focus, entity) = (self.form_focus.clone(), cx.entity());
-                                // 비밀번호는 글자마다 점 하나이므로 글자 수로 커서 위치를 구한다.
-                                let before = &f.edit.text[..utf16_to_byte(&f.edit.text, f.edit.cursor)];
-                                let b = if f.secret { before.chars().count() * '•'.len_utf8() } else { before.len() };
-                                d.child(
-                                    canvas(
-                                        |_, _, _| (),
-                                        move |bounds, _, window, cx| {
-                                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                                        },
-                                    )
-                                    .absolute()
-                                    .size_full(),
-                                )
-                                .child(shown[..b].to_string())
-                                .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
-                                .child(shown[b..].to_string())
+                                d.child(edit_line(&f.edit.text, f.edit.anchor, f.edit.cursor, f.secret, None, &t, 14.0, focus, entity))
                             })
                             .when(!active, |d| d.child(shown.clone())),
                     ),
@@ -5274,8 +5087,8 @@ impl EntityInputHandler for TopaView {
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        let end = self.editor()?.cursor;
-        Some(UTF16Selection { range: end..end, reversed: false })
+        let e = self.editor()?;
+        Some(UTF16Selection { range: e.selection(), reversed: e.cursor < e.anchor })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
@@ -5358,16 +5171,136 @@ impl EntityInputHandler for TopaView {
     }
 }
 
-/// UTF-16 위치를 문자열의 바이트 위치로 바꾼다. 범위를 넘으면 끝으로 본다.
-fn utf16_to_byte(text: &str, utf16: usize) -> usize {
-    let mut units = 0;
-    for (byte, ch) in text.char_indices() {
-        if units >= utf16 {
-            return byte;
+/// 입력 칸 안의 글자·선택·커서를 그리고 입력기와 마우스(클릭·끌기·더블클릭)를 연결한다.
+/// 칸의 바탕·테두리·크기는 부르는 쪽이 정한다. 위치는 UTF-16 단위, `secret` 이면 글자마다 점 하나로 보인다.
+#[allow(clippy::too_many_arguments)]
+fn edit_line(
+    text: &str,
+    anchor: usize,
+    cursor: usize,
+    secret: bool,
+    placeholder: Option<(&'static str, Rgba)>,
+    t: &Theme,
+    cursor_h: f32,
+    focus: FocusHandle,
+    entity: gpui::Entity<TopaView>,
+) -> gpui::Div {
+    let shown: String = if secret { "•".repeat(text.chars().count()) } else { text.to_string() };
+    let at = |u: usize| {
+        let before = &text[..utf16_to_byte(text, u)];
+        if secret { before.chars().count() * '•'.len_utf8() } else { before.len() }
+    };
+    let (lo, hi) = (at(anchor.min(cursor)), at(anchor.max(cursor)));
+    let source = text.to_string();
+    let hit = SharedString::from(shown.clone());
+    let mut row = div().flex_1().min_w(px(0.0)).relative().flex().items_center().overflow_hidden();
+    row = row.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                let style = window.text_style();
+                let size = style.font_size.to_pixels(window.rem_size());
+                let line = window.text_system().shape_line(hit.clone(), size, &[style.to_run(hit.len())], None);
+                // 화면 글자 위치(바이트)를 입력 칸 글자의 UTF-16 위치로 바꾼다.
+                let to_utf16 = {
+                    let source = source.clone();
+                    move |byte: usize| {
+                        if secret {
+                            source.chars().take(byte / '•'.len_utf8()).map(char::len_utf16).sum()
+                        } else {
+                            byte_to_utf16(&source, byte)
+                        }
+                    }
+                };
+                let index = {
+                    let (line, to_utf16) = (line.clone(), to_utf16.clone());
+                    move |x: Pixels| to_utf16(line.closest_index_for_x(x - bounds.left()))
+                };
+                let (down, e1) = (index.clone(), entity.clone());
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+                    if phase.bubble() && ev.button == MouseButton::Left && bounds.contains(&ev.position) {
+                        let (at, count, shift) = (down(ev.position.x), ev.click_count, ev.modifiers.shift);
+                        e1.update(cx, |this, cx| this.edit_mouse_down(at, count, shift, cx));
+                    }
+                });
+                let (moved, e2) = (index, entity.clone());
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase.bubble() && ev.pressed_button == Some(MouseButton::Left) {
+                        let at = moved(ev.position.x);
+                        e2.update(cx, |this, cx| this.edit_mouse_drag(at, cx));
+                    }
+                });
+                let e3 = entity.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() && ev.button == MouseButton::Left {
+                        e3.update(cx, |this, _| this.edit_drag = false);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full(),
+    );
+    row = row.child(shown[..lo].to_string());
+    if lo == hi {
+        row = row.child(div().w(px(1.0)).h(px(cursor_h)).flex_none().bg(t.accent));
+        if shown.is_empty()
+            && let Some((hint, color)) = placeholder
+        {
+            row = row.child(div().ml(px(2.0)).text_color(color).child(hint));
         }
-        units += ch.len_utf16();
+    } else {
+        row = row.child(div().bg(t.accent).text_color(rgb(0xffffff)).child(shown[lo..hi].to_string()));
     }
-    text.len()
+    row.child(shown[hi..].to_string())
+}
+
+/// 입력 칸 공통 키 처리(선택·단어 이동·복사·붙여넣기·되돌리기). 처리했으면 true.
+/// 조합 중인 글자는 입력기가 다루므로 처리하지 않는다. `secret` 이면 복사·잘라내기를 막는다.
+fn handle_edit_key(ed: &mut Edit, event: &KeyDownEvent, secret: bool, cx: &mut gpui::App) -> bool {
+    let m = &event.keystroke.modifiers;
+    let mac = cfg!(target_os = "macos");
+    let cmd = if mac { m.platform } else { m.control };
+    let word = if mac { m.alt } else { m.control };
+    let key = event.keystroke.key.as_str();
+    match key {
+        // 맥의 ⌘←/→ 는 줄의 처음·끝.
+        "left" | "right" if mac && m.platform => ed.edit_key(if key == "left" { "home" } else { "end" }, m.shift, false),
+        "backspace" | "delete" | "left" | "right" | "home" | "end" => ed.edit_key(key, m.shift, word),
+        "a" if cmd => {
+            ed.select_all();
+            true
+        }
+        "c" | "x" if cmd => {
+            if !secret {
+                let text = if key == "x" { ed.cut() } else { ed.selected_text().map(str::to_string) };
+                if let Some(text) = text {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
+            true
+        }
+        "v" if cmd => {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                ed.insert(&text.replace(['\r', '\n'], ""), None);
+            }
+            true
+        }
+        "z" if cmd && !m.shift => {
+            ed.undo();
+            true
+        }
+        "y" if cmd && !mac => {
+            ed.redo();
+            true
+        }
+        "z" if cmd => {
+            ed.redo();
+            true
+        }
+        _ => false,
+    }
 }
 
 impl Render for TopaView {
@@ -6020,7 +5953,6 @@ impl Render for TopaView {
             let all = commands();
             let matches = self.palette_matches();
             let sel = p.sel.min(matches.len().saturating_sub(1));
-            let b = utf16_to_byte(&p.ed.text, p.ed.cursor);
             let shown: Vec<usize> = if p.help { (0..all.len()).collect() } else { matches.clone() };
             // 목록이 길면 선택한 줄이 보이는 10줄만 그린다.
             let start = if p.help { 0 } else { sel.saturating_sub(9) };
@@ -6060,26 +5992,7 @@ impl Render for TopaView {
                 .items_center()
                 .border_b_1()
                 .border_color(t.line)
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, cx| {
-                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .child(if p.ed.text.is_empty() {
-                    div().flex().items_center().child(div().w(px(1.0)).h(px(16.0)).bg(t.accent)).child(div().ml(px(2.0)).text_color(t.text2).child(tr("명령 검색…")))
-                } else {
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(p.ed.text[..b].to_string())
-                        .child(div().w(px(1.0)).h(px(16.0)).bg(t.accent))
-                        .child(p.ed.text[b..].to_string())
-                });
+                .child(edit_line(&p.ed.text, p.ed.anchor, p.ed.cursor, false, Some((tr("명령 검색…"), t.text2)), &t, 16.0, focus, entity));
             div()
                 .id("palette-backdrop")
                 .absolute()
@@ -6379,29 +6292,7 @@ impl Render for TopaView {
                                 .overflow_hidden()
                                 .child({
                                     let (focus, entity) = (self.main_focus.clone(), cx.entity());
-                                    canvas(
-                                        |_, _, _| (),
-                                        move |bounds, _, window, cx| {
-                                            window.handle_input(
-                                                &focus,
-                                                ElementInputHandler::new(bounds, entity.clone()),
-                                                cx,
-                                            );
-                                        },
-                                    )
-                                    .absolute()
-                                    .size_full()
-                                })
-                                .child(if r.ed.fresh {
-                                    div().bg(t.accent).text_color(rgb(0xffffff)).child(r.ed.text.clone())
-                                } else {
-                                    let b = utf16_to_byte(&r.ed.text, r.ed.cursor);
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .child(r.ed.text[..b].to_string())
-                                        .child(div().w(px(1.0)).h(px(14.0)).bg(t.accent))
-                                        .child(r.ed.text[b..].to_string())
+                                    edit_line(&r.ed.text, r.ed.anchor, r.ed.cursor, false, None, &t, 14.0, focus, entity)
                                 }),
                         )
                         .child(div().text_size(px(12.0)).text_color(t.text2).child(tr("Enter 확인 · Esc 취소"))),
