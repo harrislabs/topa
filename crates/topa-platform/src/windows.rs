@@ -214,6 +214,15 @@ unsafe fn parse(path: &str) -> Result<Pidl, String> {
     if original.is_empty() {
         return Err(format!("경로가 비어 있습니다(원본 {path:?})"));
     }
+    // 먼저 받은 그대로(앞뒤 공백만 뺀 것) 속성 포인터 없이 해석해 본다. 가공이 오히려 걸림돌인 경우를 거른다.
+    {
+        let raw: Vec<u16> = path.trim().encode_utf16().chain(std::iter::once(0)).collect();
+        let mut p0: *mut ITEMIDLIST = std::ptr::null_mut();
+        // SAFETY: `raw` 는 널 종료 문자열이고 `p0` 는 출력 포인터다.
+        if unsafe { SHParseDisplayName(PCWSTR(raw.as_ptr()), None, &mut p0, 0, None) }.is_ok() && !p0.is_null() {
+            return Ok(Pidl(p0));
+        }
+    }
     let norm = shell_form(&original);
     let w: Vec<u16> = norm.encode_utf16().chain(std::iter::once(0)).collect();
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
