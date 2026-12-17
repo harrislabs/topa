@@ -201,6 +201,32 @@ unsafe fn parse(path: &str) -> Result<Pidl, String> {
         return Ok(Pidl(alt));
     }
     why.push("ILCreateFromPathW null".into());
+    // 어느 구간에서 처음 막히는지, 파일이 실제로 있는지 알아 둔다.
+    why.push(match std::fs::symlink_metadata(&norm) {
+        Ok(m) => format!("파일 시스템에는 있음(링크 {}, 폴더 {})", m.file_type().is_symlink(), m.is_dir()),
+        Err(e) => format!("파일 시스템 조회 실패: {e}"),
+    });
+    let mut acc = String::new();
+    for (i, part) in norm.split('\\').enumerate() {
+        if i > 0 {
+            acc.push('\\');
+        }
+        acc.push_str(part);
+        let probe = if i == 0 { format!("{acc}\\") } else { acc.clone() };
+        let wp: Vec<u16> = probe.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut pp: *mut ITEMIDLIST = std::ptr::null_mut();
+        let mut at: u32 = 0;
+        // SAFETY: `wp` 는 널 종료 문자열이고 나머지는 출력 포인터다.
+        match unsafe { SHParseDisplayName(PCWSTR(wp.as_ptr()), None, &mut pp, 0, Some(&mut at)) } {
+            Ok(()) => {
+                drop(Pidl(pp));
+            }
+            Err(e) => {
+                why.push(format!("처음 막힌 구간 {probe:?}: {e}"));
+                break;
+            }
+        }
+    }
     let units: Vec<String> = norm.encode_utf16().map(|u| format!("{u:04x}")).collect();
     Err(format!(
         "경로를 셸 항목으로 바꾸지 못했습니다(경로 {norm:?}, 원본 {path:?}, UTF-16 {}): {}",
