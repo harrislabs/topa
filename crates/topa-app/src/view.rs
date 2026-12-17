@@ -4399,8 +4399,18 @@ impl TopaView {
                 .drag_over::<DraggedFavorite>(move |style, _, _, _| style.bg(accent_soft))
                 .on_drop(cx.listener(move |this, d: &DraggedFavorite, _, cx| this.move_favorite_to(d.index, i, cx)))
                 .drag_over::<DraggedItems>(move |style, _, _, _| style.bg(accent_soft))
-                .on_drop(cx.listener(move |this, d: &DraggedItems, window, cx| {
-                    this.drop_items(d, drop_loc.clone(), window.modifiers(), cx);
+                .on_drop(cx.listener({
+                    let drop_loc = drop_loc.clone();
+                    move |this, d: &DraggedItems, window, cx| {
+                        this.drop_items(d, drop_loc.clone(), window.modifiers(), cx);
+                    }
+                }))
+                .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(accent_soft))
+                .on_drop(cx.listener({
+                    let drop_loc = drop_loc.clone();
+                    move |this, d: &gpui::ExternalPaths, window, cx| {
+                        this.drop_external(d.paths(), None, drop_loc.clone(), window.modifiers(), cx);
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
@@ -4898,6 +4908,15 @@ impl TopaView {
                     this.open_tab_at(id, dir.join(&e.name), cx);
                 }
             }))
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(accent_soft))
+            .on_drop(cx.listener(move |this, d: &gpui::ExternalPaths, _, cx| {
+                // 폴더 하나를 앱 밖에서 탭 막대의 빈 곳에 놓으면 새 탭으로 연다.
+                if let [p] = d.paths()
+                    && p.is_dir()
+                {
+                    this.open_tab_at(id, Location::local(&p.to_string_lossy()), cx);
+                }
+            }))
             // 탭이 없는 빈 줄을 더블클릭하면 새 탭.
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
@@ -4982,6 +5001,14 @@ impl TopaView {
                     let dst = tab.location.clone();
                     move |this, d: &DraggedItems, window, cx| {
                         this.drop_items(d, dst.clone(), window.modifiers(), cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(accent_soft))
+                .on_drop(cx.listener({
+                    let dst = tab.location.clone();
+                    move |this, d: &gpui::ExternalPaths, window, cx| {
+                        this.drop_external(d.paths(), None, dst.clone(), window.modifiers(), cx);
                         cx.stop_propagation();
                     }
                 }))
