@@ -336,7 +336,9 @@ pub struct TopaView {
     /// 셸 메뉴를 읽기 시작할 때마다 올라가는 번호. 오래된 결과를 가려내는 데 쓴다.
     shell_gen: u64,
     /// 사용자가 켜 둔 열(이름은 항상 보임). 좁은 패널에서는 이와 별개로 더 숨긴다.
-    show_cols: ShowCols,
+    /// 패널별 열 표시. 없으면 `default_cols`.
+    show_cols: HashMap<PaneId, ShowCols>,
+    default_cols: ShowCols,
     /// 상태 표시줄에 남기는 마지막 작업 결과.
     notice: Option<String>,
     path_edit: Option<PathEdit>,
@@ -459,7 +461,7 @@ enum MenuKind {
     /// 목록의 빈 곳: 폴더 자체에 하는 일.
     Background,
     /// 열 머리: 열 표시를 켜고 끈다.
-    Columns,
+    Columns(PaneId),
     /// 사이드바의 즐겨찾기 항목(번호).
     Favorite(usize),
     /// 경로 상자: 경로 복사.
@@ -531,7 +533,7 @@ enum MenuAction {
     Rename,
     Delete,
     SelectAll,
-    ToggleColumn(Column),
+    ToggleColumn(PaneId, Column),
     ToggleFavorite,
     RemoveFavorite(usize),
     MoveFavorite(usize, i8),
@@ -1037,7 +1039,8 @@ impl TopaView {
             menu: None,
             shell: None,
             shell_gen: 0,
-            show_cols: ShowCols::from_hidden(&saved.hidden_columns),
+            show_cols: HashMap::new(),
+            default_cols: ShowCols::from_hidden(&saved.hidden_columns),
             notice: None,
             path_edit: None,
             filter: None,
@@ -1155,6 +1158,12 @@ impl TopaView {
         } else {
             Vec::new()
         };
+        let old_cols: Vec<ShowCols> = if keep_tabs {
+            self.layout.pane_ids().into_iter().map(|id| self.cols(id)).collect()
+        } else {
+            Vec::new()
+        };
+        self.show_cols.clear();
         self.preset = preset;
         self.layout = preset.build(Location::local("."));
         self.filter = None;
@@ -1166,6 +1175,9 @@ impl TopaView {
         let ids = self.layout.pane_ids();
         let last = ids.len().saturating_sub(1);
         for (i, id) in ids.into_iter().enumerate() {
+            if let Some(c) = old_cols.get(i) {
+                self.show_cols.insert(id, *c);
+            }
             let fallback = if self.dirs.is_empty() { &self.home } else { &self.dirs[i % self.dirs.len()] };
             let mut tabs: Vec<Location> = Vec::new();
             let mut active = 0;
@@ -1191,6 +1203,9 @@ impl TopaView {
     /// 저장해 둔 탭을 패널 순서대로 되살린다. 없어졌거나 폴더가 아닌 경로는 건너뛴다.
     fn restore_tabs(&mut self, panes: &[PaneTabs], cx: &mut Context<Self>) {
         for (id, saved) in self.layout.pane_ids().into_iter().zip(panes) {
+            if let Some(h) = &saved.hidden_columns {
+                self.show_cols.insert(id, ShowCols::from_hidden(h));
+            }
             let paths: Vec<&String> = saved.paths.iter().filter(|p| Path::new(p).is_dir()).collect();
             if paths.is_empty() {
                 continue;
@@ -2307,8 +2322,12 @@ impl TopaView {
         }
     }
 
-    fn hidden_columns(&self) -> Vec<String> {
-        let c = self.show_cols;
+    /// 패널의 열 표시 설정. 따로 정하지 않았으면 기본값.
+    fn cols(&self, pane: PaneId) -> ShowCols {
+        self.show_cols.get(&pane).copied().unwrap_or(self.default_cols)
+    }
+
+    fn hidden_columns_of(c: ShowCols) -> Vec<String> {
         [("modified", c.modified), ("kind", c.kind), ("size", c.size)]
             .into_iter()
             .filter(|(_, on)| !on)
@@ -2316,8 +2335,10 @@ impl TopaView {
             .collect()
     }
 
-    fn toggle_column(&mut self, col: Column, cx: &mut Context<Self>) {
-        self.show_cols.toggle(col);
+    fn toggle_column(&mut self, pane: PaneId, col: Column, cx: &mut Context<Self>) {
+        let mut c = self.cols(pane);
+        c.toggle(col);
+        self.show_cols.insert(pane, c);
         self.close_menu();
         self.persist();
         cx.notify();
@@ -2563,13 +2584,13 @@ impl TopaView {
                 rows.push(Some((tr("경로 복사"), "", true, TabCopyPath(pid, ti), None)));
             }
             MenuKind::Path => rows.push(Some((tr("경로 복사"), "", true, CopyBarPath, None))),
-            MenuKind::Columns => {
-                let c = self.show_cols;
+            MenuKind::Columns(pid) => {
+                let c = self.cols(pid);
                 // 이름 열은 항상 보여야 하므로 눌러도 바뀌지 않는 체크 항목으로 둔다.
                 rows.push(Some((tr("이름"), "", false, SelectAll, Some(true))));
-                rows.push(Some((tr("수정한 날짜"), "", true, ToggleColumn(Column::Modified), Some(c.modified))));
-                rows.push(Some((tr("유형"), "", true, ToggleColumn(Column::Kind), Some(c.kind))));
-                rows.push(Some((tr("크기"), "", true, ToggleColumn(Column::Size), Some(c.size))));
+                rows.push(Some((tr("수정한 날짜"), "", true, ToggleColumn(pid, Column::Modified), Some(c.modified))));
+                rows.push(Some((tr("유형"), "", true, ToggleColumn(pid, Column::Kind), Some(c.kind))));
+                rows.push(Some((tr("크기"), "", true, ToggleColumn(pid, Column::Size), Some(c.size))));
             }
             MenuKind::Items => {
                 rows.push(Some((tr("열기"), key(Open), one, Open, None)));
@@ -2670,7 +2691,7 @@ impl TopaView {
             MenuAction::ZoomOut => self.zoom_list(-0.1, cx),
             MenuAction::ZoomReset => self.zoom_list(0.0, cx),
             MenuAction::ClearSelection => self.clear_selection(cx),
-            MenuAction::ToggleColumn(col) => self.toggle_column(col, cx),
+            MenuAction::ToggleColumn(pid, col) => self.toggle_column(pid, col, cx),
             MenuAction::ToggleFavorite => self.toggle_favorite(cx),
             MenuAction::RemoveFavorite(i) => self.remove_favorite(i, cx),
             MenuAction::MoveFavorite(i, by) => self.move_favorite(i, by, cx),
@@ -3705,12 +3726,13 @@ impl TopaView {
                     PaneTabs {
                         active,
                         paths: pane.tabs.iter().filter(local).map(|t| t.location.path().to_string()).collect(),
+                        hidden_columns: Some(Self::hidden_columns_of(self.cols(pane.id))),
                     }
                 })
                 .collect(),
             check_updates: self.check_updates,
             language: self.language.clone(),
-            hidden_columns: self.hidden_columns(),
+            hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,
             column_widths: self.col_widths,
             zoom: self.zoom,
@@ -4614,7 +4636,7 @@ impl TopaView {
             .filter(|r| !r.create && r.batch.is_empty() && r.pane == id)
             .map(|r| (r.old.clone(), r.ed.text.clone(), r.ed.anchor, r.ed.cursor));
         let pane_w = self.pane_widths.get(&id).copied().unwrap_or(600.0);
-        let (show_modified, show_kind, show_size) = visible_columns(pane_w, self.show_cols);
+        let (show_modified, show_kind, show_size) = visible_columns(pane_w, self.cols(id));
         // 이름 칸에 쓸 수 있는 너비의 어림값(아이콘·여백·다른 열을 뺀 값).
         let name_w = pane_w
             - 76.0
@@ -4805,7 +4827,7 @@ impl TopaView {
         let tab = pane.active_tab();
         let loc = tab.location.clone();
         let width = self.pane_widths.get(&id).copied().unwrap_or(600.0);
-        let (show_modified, show_kind, show_size) = visible_columns(width, self.show_cols);
+        let (show_modified, show_kind, show_size) = visible_columns(width, self.cols(id));
 
         // ---- 탭 줄 ----
         let many = pane.tabs.len() > 1;
@@ -5243,7 +5265,7 @@ impl TopaView {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.layout.set_focus(id);
-                    this.open_menu_kind(ev.position, window, MenuKind::Columns);
+                    this.open_menu_kind(ev.position, window, MenuKind::Columns(id));
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -6970,10 +6992,16 @@ impl Render for TopaView {
             }
 
             // 짧은 메뉴는 커서 자리에 그대로 두고, 탐색기 항목이 이어 붙는 긴 메뉴만 위로 끌어올린다.
-            let est_h = menu_height(&rows) + if self.shell.is_some() { 300.0 } else { 0.0 };
-            let top = f32::from(m.pos.y).min((vh - est_h).max(8.0));
             let top_items: &[topa_platform::shell_menu::ShellItem] =
                 self.shell.as_ref().and_then(|s| s.level_items(0)).unwrap_or(&[]);
+            // 탐색기 항목이 아직 없거나 오류면 안내 한 줄(약 34px)만 더한다. 실제로 넘칠 때만 올린다.
+            let shell_h = match self.shell.as_ref() {
+                None => 0.0,
+                Some(s) if s.error.is_none() && s.level_items(0).is_some() => top_items.iter().map(item_h).sum::<f32>(),
+                Some(_) => 34.0,
+            };
+            let est_h = menu_height(&rows) + shell_h;
+            let top = f32::from(m.pos.y).min((vh - est_h - 8.0).max(8.0));
             let width = width_for(top_items, menu_width(m.kind)).min((vw - 16.0).max(200.0));
             let left = f32::from(m.pos.x).min((vw - width - 8.0).max(8.0));
             let mut card = panel("context-menu".into(), left, top, width);

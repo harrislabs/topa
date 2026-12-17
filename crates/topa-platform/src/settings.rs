@@ -48,6 +48,8 @@ pub struct PaneTabs {
     /// `paths` 안에서의 활성 탭 번호.
     pub active: usize,
     pub paths: Vec<String>,
+    /// 이 패널에서 감춘 열. `None` 이면 따로 정하지 않은 것(전역 `hidden_columns` 를 따른다).
+    pub hidden_columns: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +158,14 @@ impl Settings {
                     let mut it = value.split('\t');
                     let active = it.next().and_then(|a| a.parse().ok()).unwrap_or(0);
                     let paths: Vec<String> = it.filter(|p| !p.is_empty()).map(String::from).collect();
-                    s.panes.push(PaneTabs { active, paths });
+                    s.panes.push(PaneTabs { active, paths, hidden_columns: None });
+                }
+                // `pane_hidden=kind,size`. 직전 `pane` 줄의 감춘 열이다.
+                "pane_hidden" => {
+                    if let Some(p) = s.panes.last_mut() {
+                        p.hidden_columns =
+                            Some(value.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect());
+                    }
                 }
                 _ => {}
             }
@@ -195,6 +204,9 @@ impl Settings {
                 out.push_str(&clean);
             }
             out.push('\n');
+            if let Some(h) = &pane.hidden_columns {
+                out.push_str(&format!("pane_hidden={}\n", h.join(",")));
+            }
         }
         out
     }
@@ -235,7 +247,7 @@ mod tests {
             sidebar_width: 301.5,
             preset: "cols3".into(),
             panes: vec![
-                PaneTabs { active: 1, paths: vec!["/a b".into(), "/c".into()] },
+                PaneTabs { active: 1, paths: vec!["/a b".into(), "/c".into()], hidden_columns: Some(vec!["size".into()]) },
                 PaneTabs::default(),
             ],
             check_updates: false,
@@ -247,6 +259,14 @@ mod tests {
             recent: vec!["/a b".into(), "/c=d".into()],
         };
         assert_eq!(Settings::parse(&s.render()), s);
+    }
+
+    #[test]
+    fn pane_columns_and_legacy_global() {
+        let s = Settings::parse("hidden_columns=kind\npane=0\t/a\npane_hidden=\npane=0\t/b\n");
+        assert_eq!(s.hidden_columns, vec!["kind".to_string()]);
+        assert_eq!(s.panes[0].hidden_columns, Some(vec![]));
+        assert_eq!(s.panes[1].hidden_columns, None);
     }
 
     #[test]
