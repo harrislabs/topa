@@ -3350,6 +3350,37 @@ impl TopaView {
         );
     }
 
+    /// 파일 관리자 밖(OS 탐색기 등)에서 끌어온 파일을 `dst_dir` 로 복사한다(Shift·Alt 를 누르면 이동).
+    /// 원래 폴더가 다른 것끼리는 폴더별로 나눠 차례로 요청한다.
+    fn drop_external(&mut self, paths: &[PathBuf], dst_pane: Option<PaneId>, dst_dir: Location, m: gpui::Modifiers, cx: &mut Context<Self>) {
+        let op = if m.shift || m.alt { TransferOp::Move } else { TransferOp::Copy };
+        let mut groups: Vec<(PathBuf, Vec<Entry>)> = Vec::new();
+        for path in paths {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { continue };
+            let Ok(meta) = std::fs::metadata(path) else { continue };
+            let entry = Entry {
+                name: name.to_string_lossy().into_owned(),
+                kind: if meta.is_dir() { EntryKind::Dir } else { EntryKind::File },
+                size: if meta.is_dir() { 0 } else { meta.len() },
+                modified: meta.modified().ok(),
+            };
+            match groups.iter_mut().find(|(d, _)| d == parent) {
+                Some((_, v)) => v.push(entry),
+                None => groups.push((parent.to_path_buf(), vec![entry])),
+            }
+        }
+        if let Some(p) = dst_pane {
+            self.layout.set_focus(p);
+        }
+        for (dir, entries) in groups {
+            let src_dir = Location::local(&dir.to_string_lossy());
+            self.request_transfer(
+                TransferRequest { op, from: PaneId::MAX, to: dst_pane, src_dir, dst_dir: Some(dst_dir.clone()), entries, permanent: false },
+                cx,
+            );
+        }
+    }
+
     /// 탭을 다른 패널로 옮긴다(위치만 옮기고 방문 기록은 새로 시작한다). 마지막 탭은 옮기지 않는다.
     fn move_tab_across(&mut self, from: PaneId, index: usize, to: PaneId, cx: &mut Context<Self>) {
         let Some(loc) = self.tab_location(from, index) else { return };
@@ -4669,14 +4700,21 @@ impl TopaView {
                     .w_full()
                     .on_drag(DraggedItems { pane: id, index: i }, move |_, _, _, cx| cx.new(|_| TabGhost(drag_label.clone())))
                     .when(is_dir, |d| {
-                        d.drag_over::<DraggedItems>(move |style, _, _, _| style.bg(t.accent_soft)).on_drop(cx.listener(
-                            move |this, d: &DraggedItems, window, cx| {
+                        let folder_name2 = folder_name.clone();
+                        d.drag_over::<DraggedItems>(move |style, _, _, _| style.bg(t.accent_soft))
+                            .on_drop(cx.listener(move |this, d: &DraggedItems, window, cx| {
                                 if let Some(dir) = this.pane_location(id) {
                                     this.drop_items(d, dir.join(&folder_name), window.modifiers(), cx);
                                 }
                                 cx.stop_propagation();
-                            },
-                        ))
+                            }))
+                            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(t.accent_soft))
+                            .on_drop(cx.listener(move |this, d: &gpui::ExternalPaths, window, cx| {
+                                if let Some(dir) = this.pane_location(id) {
+                                    this.drop_external(d.paths(), None, dir.join(&folder_name2), window.modifiers(), cx);
+                                }
+                                cx.stop_propagation();
+                            }))
                     })
                     .when(!sel, |d| d.hover(|d| d.bg(Rgba { a: 0.6, ..t.sel_inactive })))
                     .relative()
@@ -5392,6 +5430,12 @@ impl TopaView {
             .on_drop(cx.listener(move |this, d: &DraggedItems, window, cx| {
                 if let Some(dir) = this.pane_location(id) {
                     this.drop_items(d, dir, window.modifiers(), cx);
+                }
+            }))
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.border_color(t.accent))
+            .on_drop(cx.listener(move |this, d: &gpui::ExternalPaths, window, cx| {
+                if let Some(dir) = this.pane_location(id) {
+                    this.drop_external(d.paths(), Some(id), dir, window.modifiers(), cx);
                 }
             }))
             .on_mouse_down(

@@ -99,6 +99,31 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
                 }
                 continue;
             }
+            if kind == Some("f") {
+                // f:x:y:경로 — OS 에서 파일을 끌어와 (x,y) 에 놓는다.
+                let rest: Vec<&str> = click.splitn(4, ':').collect();
+                if let [_, x, y, path] = rest[..]
+                    && let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>())
+                {
+                    use gpui::{ExternalPaths, FileDropEvent};
+                    let position = point(px(x), px(y));
+                    let paths = ExternalPaths(std::iter::once(std::path::PathBuf::from(path)).collect());
+                    for ev in [
+                        FileDropEvent::Entered { position, paths },
+                        FileDropEvent::Pending { position },
+                        FileDropEvent::Submit { position },
+                    ] {
+                        cx.update_window(handle.into(), |_, window, cx| {
+                            window.dispatch_event(PlatformInput::FileDrop(ev), cx);
+                            window.draw(cx).clear(cx);
+                        })
+                        .ok();
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                    }
+                }
+                cx.background_executor().timer(Duration::from_millis(1200)).await;
+                continue;
+            }
             if kind == Some("m") {
                 // m:x:y — 마우스를 그 자리로 옮기기만 한다(hover 모양 확인용).
                 let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
