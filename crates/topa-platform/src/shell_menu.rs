@@ -148,6 +148,11 @@ pub fn normalize_path(path: &str) -> String {
     if b.len() >= 3 && b[0] == b'\\' && b[2] == b':' {
         p.remove(0);
     }
+    // `D:이름` 은 드라이브의 현재 폴더 기준이라 셸이 거부한다. 앱의 경로는 늘 절대 경로이므로 `D:\이름` 으로 본다.
+    let b = p.as_bytes();
+    if b.len() > 2 && b[1] == b':' && b[0].is_ascii_alphabetic() && b[2] != b'\\' {
+        p.insert(2, '\\');
+    }
     let is_drive = |s: &str| s.len() == 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic();
     if is_drive(&p) {
         p.push('\\');
@@ -469,6 +474,7 @@ mod tests {
         assert_eq!(normalize_path("\\\\?\\UNC\\srv\\share\\x"), "\\\\srv\\share\\x");
         assert_eq!(normalize_path("\\C:\\Users"), "C:\\Users");
         assert_eq!(normalize_path("C:"), "C:\\");
+        assert_eq!(normalize_path("D:03_Dev\\07"), "D:\\03_Dev\\07");
         assert_eq!(normalize_path("C:\\"), "C:\\");
         assert_eq!(normalize_path("C:\\Users\\ "), "C:\\Users");
         assert_eq!(normalize_path("\\\\srv\\share"), "\\\\srv\\share");

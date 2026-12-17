@@ -22,10 +22,11 @@ impl Location {
     }
 
     pub fn local(path: &str) -> Self {
-        // 드라이브 문자만 있는 `D:` 는 그 드라이브의 "현재 폴더"를 뜻하고 `join` 하면 `D:이름` 이 되므로 루트로 바로잡는다.
+        // `D:` 나 `D:이름` 은 그 드라이브의 "현재 폴더" 기준이라 하위 경로가 `D:이름` 으로 이어 붙고 셸이 거부한다.
+        // 앱은 늘 절대 경로를 쓰므로 `D:\` 형태로 바로잡는다.
         let b = path.as_bytes();
-        if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
-            return Self::new(format!("local://{path}\\"));
+        if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() && b.get(2).is_none_or(|c| *c != b'\\' && *c != b'/') {
+            return Self::new(format!("local://{}:\\{}", &path[..1], &path[2..]));
         }
         Self::new(format!("local://{path}"))
     }
@@ -216,6 +217,8 @@ mod tests {
         assert_eq!(Location::local("D:").path(), "D:\\");
         assert_eq!(Location::local("d:").path(), "d:\\");
         assert_eq!(Location::local("D:\\x").path(), "D:\\x");
+        assert_eq!(Location::local("D:03_Dev\\07").path(), "D:\\03_Dev\\07");
+        assert_eq!(Location::local("C:/x").path(), "C:/x");
         assert_eq!(Location::local("/tmp").path(), "/tmp");
     }
 
