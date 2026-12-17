@@ -9,12 +9,13 @@ use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{IBindCtx, COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_NORMAL, GCS_VERBW, SEE_MASK_UNICODE, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
-    ILCreateFromPathW, IShellFolder, IShellItem, SHBindToObject, SHBindToParent, SHCreateItemFromParsingName,
+    ILCombine, ILCreateFromPathW, IShellFolder, IShellItem, SHBindToObject, SHBindToParent, SHCreateItemFromParsingName,
     SHGetDesktopFolder, SHGetIDListFromObject, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -63,8 +64,10 @@ pub fn run_shell_host() -> i32 {
         return 0;
     }
     // COM 은 요청을 받은 뒤에 켠다. 미리 띄워 둔 호스트가 아파트 안에서 입력만 기다리지 않게 하려는 것이다.
+    // `CoInitializeEx` 가 아니라 `OleInitialize` 를 쓴다: 폴더에 붙은 셸 확장(네임스페이스 확장 등)이
+    // OLE 를 요구하면 경로 해석이 E_INVALIDARG 로 실패하기 때문이다. 복사·잘라내기 명령도 OLE 클립보드를 쓴다.
     // SAFETY: 이 스레드를 단일 스레드 아파트(STA)로 한 번 초기화한다. 셸 확장이 요구하는 모델이다.
-    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+    if unsafe { OleInitialize(None) }.is_err() {
         println!("ERR\tCOM 을 초기화하지 못했습니다");
         return 1;
     }
@@ -195,6 +198,10 @@ unsafe fn parse(path: &str) -> Result<Pidl, String> {
         Ok(()) => why.push("IShellFolder::ParseDisplayName 결과 없음".into()),
         Err(e) => why.push(format!("IShellFolder::ParseDisplayName {e}")),
     }
+    // 상위 폴더 중 해석되는 가장 깊은 곳을 찾고, 그 아래는 이름 하나씩 폴더에 물어 이어 붙인다(탐색기 방식).
+    if let Some(p) = unsafe { parse_by_walking(&norm) } {
+        return Ok(p);
+    }
     // SAFETY: `w` 는 널 종료 문자열이다.
     let alt = unsafe { ILCreateFromPathW(PCWSTR(w.as_ptr())) };
     if !alt.is_null() {
@@ -233,6 +240,51 @@ unsafe fn parse(path: &str) -> Result<Pidl, String> {
         units.join(" "),
         why.join("; ")
     ))
+}
+
+/// 경로 전체를 한 번에 해석하지 못할 때: 해석되는 가장 깊은 상위 폴더를 구하고, 그 아래 이름을 하나씩 붙인다.
+unsafe fn parse_by_walking(norm: &str) -> Option<Pidl> {
+    let parts: Vec<&str> = norm.split('\\').collect();
+    // 가장 긴 접두부터 줄여 가며 해석되는 곳을 찾는다.
+    let mut start: Option<(usize, Pidl)> = None;
+    for n in (1..parts.len()).rev() {
+        let prefix = if n == 1 { format!("{}\\", parts[0]) } else { parts[..n].join("\\") };
+        let wp: Vec<u16> = prefix.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut pp: *mut ITEMIDLIST = std::ptr::null_mut();
+        let mut at: u32 = 0;
+        // SAFETY: `wp` 는 널 종료 문자열이고 나머지는 출력 포인터다.
+        if unsafe { SHParseDisplayName(PCWSTR(wp.as_ptr()), None, &mut pp, 0, Some(&mut at)) }.is_ok() {
+            start = Some((n, Pidl(pp)));
+            break;
+        }
+    }
+    let (n, mut item) = start?;
+    // SAFETY: 인자 없음. COM 은 호출한 쪽에서 켜 두었다.
+    let desktop = unsafe { SHGetDesktopFolder() }.ok()?;
+    // SAFETY: 바탕 화면 폴더는 절대 ID 목록을 묶을 수 있고, `item` 은 호출 동안 살아 있다.
+    let mut folder: IShellFolder = unsafe { desktop.BindToObject(item.0, None::<&IBindCtx>) }.ok()?;
+    for (ix, name) in parts[n..].iter().enumerate() {
+        let wn: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+        let mut at: u32 = 0;
+        // SAFETY: `wn` 는 널 종료 문자열이고 `child`·`at` 는 출력 포인터다.
+        unsafe {
+            folder.ParseDisplayName(HWND::default(), None::<&IBindCtx>, PCWSTR(wn.as_ptr()), None, &mut child, &mut at)
+        }
+        .ok()?;
+        let child = Pidl(child);
+        // SAFETY: 두 목록 모두 유효하고, 결과는 새로 할당된 목록이다.
+        let combined = unsafe { ILCombine(Some(item.0), Some(child.0)) };
+        if combined.is_null() {
+            return None;
+        }
+        item = Pidl(combined);
+        if ix + 1 < parts[n..].len() {
+            // SAFETY: `child` 는 `folder` 안의 상대 ID 목록이다.
+            folder = unsafe { folder.BindToObject(child.0, None::<&IBindCtx>) }.ok()?;
+        }
+    }
+    Some(item)
 }
 
 /// 선택한 항목들(또는 폴더의 빈 곳)의 `IContextMenu` 를 얻어 메뉴를 채운다.
