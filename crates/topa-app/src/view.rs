@@ -3346,6 +3346,7 @@ impl TopaView {
                 return;
             }
             self.drag_out_active = true;
+            topa_platform::append_log("drag-out.log", &format!("창 밖으로 나감 at=({:?},{:?}) 항목 {}개", p.x, p.y, paths.len()));
             let (handle, at) = (window.window_handle(), p);
             cx.spawn(async move |this, cx| {
                 // 앱 안의 끌기는 끝내고(놓을 곳은 이제 OS 가 정한다) OS 끌기를 돌린다.

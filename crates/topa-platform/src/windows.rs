@@ -8,10 +8,14 @@ use std::ffi::c_void;
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, S_OK, WPARAM};
-use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, IDropSource, IDropSource_Impl};
+use windows::Win32::Foundation::{GlobalFree, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, S_OK, WPARAM};
+use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, IDropSource_Impl};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
+use windows::Win32::System::Com::{STGMEDIUM, STGMEDIUM_0};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_HDROP;
+use windows::core::IUnknown;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
@@ -22,7 +26,8 @@ use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_NORMAL, GCS_VERBW, SEE_MASK_UNICODE, CMINVOKECOMMANDINFOEX, IContextMenu, IContextMenu2, IContextMenu3,
     ILCombine, ILCreateFromPathW, IShellFolder, IShellItem, SHBindToObject, SHBindToParent, SHCreateItemFromParsingName,
     SHGDN_FORPARSING, SHGDN_INFOLDER, SHGDNF, SHCreateDataObject, SHGetDesktopFolder, SHGetIDListFromObject, SHParseDisplayName, SHCONTF_FOLDERS,
-    SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, StrRetToBufW, IEnumIDList,
+    SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS, StrRetToBufW, IEnumIDList, ILFindLastID, IPersistFolder2, SHCreateThreadRef,
+    SHDoDragDrop, SHGetThreadRef, SHSetThreadRef,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, DispatchMessageW, EnumWindows, GetMenuItemCount, GetMenuItemInfoW,
@@ -652,44 +657,166 @@ impl IDropSource_Impl for FileDropSource_Impl {
     }
 }
 
-/// 파일을 창 밖으로 끌어내 다른 프로그램(탐색기·메신저 등)에 건넨다. 시스템의 끌기 루프(`DoDragDrop`)를 돌리므로
-/// 사용자가 놓거나 취소할 때까지 돌아오지 않는다. 앱의 이벤트 처리 한가운데가 아니라 바깥에서 불러야 한다
-/// (루프 안에서 창 메시지가 처리되기 때문). 놓은 곳이 받았으면 받은 방식을, 취소·실패면 `None`.
-pub fn drag_files_out(paths: &[String]) -> Option<DragOutEffect> {
-    if paths.is_empty() {
-        return None;
-    }
+fn drag_log(msg: &str) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    eprintln!("끌어내기: {msg}");
+    crate::append_log("drag-out.log", &format!("{secs} {msg}"));
+}
+
+/// 빈 ID 목록(바탕 화면): 널 종결자만.
+static DESKTOP_PIDL: [u16; 1] = [0];
+
+/// 경로들로 셸 데이터 개체를 만든다. 같은 폴더의 항목이면 부모 폴더 ID + 자식 ID 로(탐색기가 내놓는 모양),
+/// 아니면 바탕 화면을 부모로 두고 전체 ID 로 만든다. 어느 단계든 실패하면 빈 개체를 돌려주고, 이유는 `why` 에 남긴다.
+fn shell_data_object(paths: &[String], why: &mut Vec<String>) -> Option<IDataObject> {
+    let plain = || -> Option<IDataObject> {
+        // SAFETY: 항목 없는 빈 셸 데이터 개체.
+        unsafe { SHCreateDataObject::<_, IDataObject>(None, None, None::<&IDataObject>) }.ok()
+    };
     let mut keep: Vec<Pidl> = Vec::new();
     for p in paths {
         // SAFETY: PIDL 은 `keep` 이 이 함수가 끝날 때까지 살려 둔다.
         match unsafe { parse(p) } {
             Ok(pidl) => keep.push(pidl),
-            Err(_) => return None,
+            Err(e) => {
+                why.push(format!("PIDL 실패({p}): {e}"));
+                return plain();
+            }
         }
     }
-    let items: Vec<*const ITEMIDLIST> = keep.iter().map(|p| p.0 as *const ITEMIDLIST).collect();
-    // SAFETY: 절대 PIDL 목록으로 파일 데이터 개체를 만든다. 목록은 `keep` 이 살려 둔다.
-    let data: IDataObject = match unsafe { SHCreateDataObject(None, Some(&items), None::<&IDataObject>) } {
-        Ok(d) => d,
-        Err(_) => return None,
+    let norm: Vec<String> = paths.iter().map(|p| normalize_path(p)).collect();
+    let parent_of = |p: &String| p.rsplit_once('\\').map(|(d, _)| d.to_lowercase());
+    let same = norm.iter().all(|p| parent_of(p).is_some() && parent_of(p) == parent_of(&norm[0]));
+    let mut folder: Option<Pidl> = None;
+    if same {
+        // SAFETY: 첫 항목의 PIDL 은 `keep` 이 살려 둔다.
+        let parent = unsafe { SHBindToParent::<IPersistFolder2>(keep[0].0 as *const ITEMIDLIST, None) };
+        // SAFETY: 폴더 자신의 ID 사본은 CoTaskMemAlloc 이고 `Pidl` 이 해제한다.
+        folder = parent.and_then(|f| unsafe { f.GetCurFolder() }).ok().map(Pidl);
+    }
+    let (folder_ptr, list): (*const ITEMIDLIST, Vec<*const ITEMIDLIST>) = match &folder {
+        // SAFETY: 모두 `keep` 이 살려 둔 유효한 ID 목록이다.
+        Some(f) => (f.0 as *const ITEMIDLIST, keep.iter().map(|p| unsafe { ILFindLastID(p.0 as *const ITEMIDLIST) } as *const ITEMIDLIST).collect()),
+        None => (DESKTOP_PIDL.as_ptr().cast::<ITEMIDLIST>(), keep.iter().map(|p| p.0 as *const ITEMIDLIST).collect()),
     };
-    let source: IDropSource = FileDropSource.into();
-    let mut effect = DROPEFFECT_NONE;
-    // SAFETY: 마우스 캡처는 창이 쥐고 있으므로 놓아 줘야 OLE 가 끌기를 이어받는다. 이 스레드는 OLE 가 초기화되어 있다.
-    let hr = unsafe {
-        let _ = ReleaseCapture();
-        DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect)
-    };
-    if hr != DRAGDROP_S_DROP {
+    // SAFETY: 폴더·항목 ID 는 호출 동안 살아 있고 데이터 개체가 자기 사본을 둔다.
+    match unsafe { SHCreateDataObject::<_, IDataObject>(Some(folder_ptr), Some(&list), None::<&IDataObject>) } {
+        Ok(d) => Some(d),
+        Err(e) => {
+            why.push(format!("SHCreateDataObject {e}"));
+            plain()
+        }
+    }
+}
+
+/// `CF_HDROP`(파일 목록)를 데이터 개체에 얹는다. 브라우저·메신저 등 대부분의 받는 쪽이 이 형식만 읽는다.
+fn add_hdrop(data: &IDataObject, paths: &[String]) -> Result<(), String> {
+    let bytes = crate::shell_menu::hdrop_bytes(paths);
+    // SAFETY: 움직일 수 있는 전역 메모리를 잡아 내용을 복사한다. SetData 가 성공하면 소유권이 개체로 넘어간다.
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| format!("GlobalAlloc {e}"))?;
+        let ptr = GlobalLock(h).cast::<u8>();
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(h));
+            return Err("GlobalLock 실패".into());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let _ = GlobalUnlock(h);
+        let format = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let medium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: h },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        };
+        match data.SetData(&format, &medium, true) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = GlobalFree(Some(h));
+                Err(format!("SetData {e}"))
+            }
+        }
+    }
+}
+
+/// 끌기 동안 이 스레드에 스레드 참조를 두어, 받는 탐색기가 복사를 놓는 호출 안에서 하지 않고 백그라운드로 하게 한다.
+/// 끝나면 이전 값으로 되돌린다.
+struct BackgroundDrop(Option<IUnknown>);
+
+impl BackgroundDrop {
+    fn allow() -> Self {
+        thread_local! {
+            static REFERENCE: std::cell::OnceCell<Option<IUnknown>> = const { std::cell::OnceCell::new() };
+        }
+        // SAFETY: 이 스레드의 스레드 참조를 묻는 호출. 없으면 실패한다.
+        let before = unsafe { SHGetThreadRef() }.ok();
+        REFERENCE.with(|r| {
+            let r = r.get_or_init(|| {
+                let count: &'static mut i32 = Box::leak(Box::new(0));
+                let mut made: Option<IUnknown> = None;
+                // SAFETY: 카운터는 해제하지 않으므로 참조보다 오래 산다.
+                unsafe { SHCreateThreadRef(count, &mut made) }.ok()?;
+                made
+            });
+            // SAFETY: 이 스레드가 쥐고 있는 유효한 참조. 실패해도 끌기는 된다(복사가 백그라운드가 아닐 뿐).
+            let _ = unsafe { SHSetThreadRef(r.as_ref()) };
+        });
+        Self(before)
+    }
+}
+
+impl Drop for BackgroundDrop {
+    fn drop(&mut self) {
+        // SAFETY: 끌기 전에 이 스레드가 가졌던 참조(없으면 없음)로 되돌린다.
+        let _ = unsafe { SHSetThreadRef(self.0.as_ref()) };
+    }
+}
+
+/// 파일을 창 밖으로 끌어내 다른 프로그램(탐색기·메신저 등)에 건넨다. 시스템의 끌기 루프를 돌리므로
+/// 사용자가 놓거나 취소할 때까지 돌아오지 않는다. 앱의 이벤트 처리 한가운데가 아니라 바깥에서 불러야 한다
+/// (루프 안에서 창 메시지가 처리되기 때문). 놓은 곳이 받았으면 받은 방식을, 취소·실패면 `None`.
+/// 데이터 개체는 셸 ID 목록(탐색기용)과 `CF_HDROP`(그 밖의 프로그램용)을 함께 내놓는다. 과정은 `drag-out.log` 에 남긴다.
+pub fn drag_files_out(paths: &[String]) -> Option<DragOutEffect> {
+    if paths.is_empty() {
         return None;
     }
-    if effect == DROPEFFECT_MOVE {
-        Some(DragOutEffect::Move)
-    } else if effect == DROPEFFECT_COPY {
-        Some(DragOutEffect::Copy)
-    } else if effect == DROPEFFECT_LINK {
-        Some(DragOutEffect::Link)
-    } else {
-        None
+    let mut why = Vec::new();
+    let Some(data) = shell_data_object(paths, &mut why) else {
+        drag_log(&format!("데이터 개체를 만들지 못했습니다: {}", why.join("; ")));
+        return None;
+    };
+    if let Err(e) = add_hdrop(&data, paths) {
+        why.push(format!("CF_HDROP: {e}"));
+    }
+    let source: IDropSource = FileDropSource.into();
+    let _background = BackgroundDrop::allow();
+    // SAFETY: 마우스 캡처는 창이 쥐고 있으므로 놓아 줘야 OLE 가 끌기를 이어받는다. 이 스레드는 OLE 가 초기화되어 있다.
+    let result = unsafe {
+        let _ = ReleaseCapture();
+        SHDoDragDrop(None, &data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)
+    };
+    let issues = if why.is_empty() { String::new() } else { format!(" (문제: {})", why.join("; ")) };
+    match result {
+        Ok(effect) => {
+            drag_log(&format!("항목 {}개, 효과 {:#x}{issues}", paths.len(), effect.0));
+            if effect == DROPEFFECT_MOVE {
+                Some(DragOutEffect::Move)
+            } else if effect == DROPEFFECT_COPY {
+                Some(DragOutEffect::Copy)
+            } else if effect == DROPEFFECT_LINK {
+                Some(DragOutEffect::Link)
+            } else {
+                None
+            }
+        }
+        Err(e) => {
+            drag_log(&format!("끌기 실패 {e}{issues}"));
+            None
+        }
     }
 }

@@ -135,6 +135,25 @@ pub fn clean_label(label: &str) -> String {
     label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
+/// 파일 목록을 끌기·클립보드에 실을 `CF_HDROP` 내용: `DROPFILES` 머리(20바이트, 와이드) + 널로 끝나는 경로들 + 마지막 널.
+/// 대부분의 프로그램(브라우저·메신저·메일 등)은 셸 ID 목록이 아니라 이 형식만 읽는다.
+pub fn hdrop_bytes(paths: &[String]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(20 + paths.iter().map(|p| p.len() * 2 + 2).sum::<usize>() + 2);
+    bytes.extend_from_slice(&20u32.to_le_bytes()); // pFiles: 목록이 시작하는 위치
+    bytes.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    bytes.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // fWide
+    for p in paths {
+        for u in normalize_path(p).encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
 /// 셸이 받는 형태로 경로를 정리한다: `/` 를 `\` 로 바꾸고, `\\?\` 접두와 `\C:\…` 앞의 군더더기를 걷어 내며,
 /// 드라이브만 있는 `C:` 는 `C:\` 로, 끝의 공백·점·`\`(루트 제외)는 지운다. UNC(`\\서버\공유`)는 그대로 둔다.
 pub fn normalize_path(path: &str) -> String {
@@ -465,6 +484,16 @@ fn run_fake_host() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hdrop_layout() {
+        let b = hdrop_bytes(&["C:/a/b.txt".to_string(), "C:\\c.txt".to_string()]);
+        assert_eq!(&b[..4], &20u32.to_le_bytes());
+        assert_eq!(&b[16..20], &1u32.to_le_bytes());
+        let u: Vec<u16> = b[20..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let text = String::from_utf16(&u).unwrap();
+        assert_eq!(text, "C:\\a\\b.txt\0C:\\c.txt\0\0");
+    }
+
     use super::*;
 
     #[test]
