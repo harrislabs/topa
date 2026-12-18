@@ -316,6 +316,8 @@ pub struct TopaView {
     confirm_overwrite: Option<PendingOverwrite>,
     /// 패널별 탭 막대 스크롤. 탭이 많을 때 활성 탭을 보이는 곳으로 옮기는 데 쓴다.
     tab_scrolls: HashMap<PaneId, gpui::ScrollHandle>,
+    /// 우클릭 메뉴 카드의 스크롤(탐색기 항목이 길어 넘칠 때).
+    menu_scroll: gpui::ScrollHandle,
     /// 복사·잘라 두기로 담아 둔 항목(붙여넣기용).
     file_clip: Option<FileClip>,
     /// 최근에 닫은 탭(패널, 위치). 마지막이 가장 최근이다.
@@ -683,6 +685,9 @@ fn menu_width(kind: MenuKind) -> f32 {
     }
 }
 
+/// 우클릭 메뉴를 클릭 자리에 둘 때 아래쪽에 최소한 남겨 두는 탐색기 줄 높이(약 3줄).
+const KEEP_SHELL_H: f32 = 84.0;
+
 /// 우클릭 메뉴 상자의 세로 길이(항목 28, 구분선 9, 위아래 여백과 테두리 14).
 fn menu_height(rows: &[Option<MenuRow>]) -> f32 {
     rows.iter().map(|r| if r.is_some() { 28.0 } else { 9.0 }).sum::<f32>() + 14.0
@@ -1035,6 +1040,7 @@ impl TopaView {
             saved: saved::load(),
             confirm_overwrite: None,
             tab_scrolls: HashMap::new(),
+            menu_scroll: gpui::ScrollHandle::new(),
             file_clip: None,
             closed_tabs: Vec::new(),
             last_pick: HashMap::new(),
@@ -2176,6 +2182,7 @@ impl TopaView {
         let x: f32 = pos.x.into();
         let y: f32 = pos.y.into();
         let (w, h): (f32, f32) = (size.width.into(), size.height.into());
+        self.menu_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         self.menu = Some(ContextMenu {
             // 세로는 메뉴 내용 높이를 아는 그리는 쪽에서 맞춘다.
             pos: gpui::point(px(x.min(w - menu_width(kind) - 8.0).max(0.0)), px(y.min(h - 8.0).max(0.0))),
@@ -7141,11 +7148,13 @@ impl Render for TopaView {
                 Some(s) if s.error.is_none() && s.level_items(0).is_some() => top_items.iter().map(item_h).sum::<f32>(),
                 Some(_) => 34.0,
             };
-            let est_h = menu_height(&rows) + shell_h;
-            let top = f32::from(m.pos.y).min((vh - est_h - 8.0).max(8.0));
+            // 위치는 탐색기 항목이 몇 개든(늦게 읽혀도) 바뀌지 않게 클릭 자리에 고정한다. 우리 메뉴와 탐색기 줄 몇 개가 보일 만큼만
+            // 아래쪽 여백을 지키고, 그보다 긴 부분은 카드 안에서 스크롤한다.
+            let keep_shell = if self.shell.is_some() { shell_h.min(KEEP_SHELL_H) } else { 0.0 };
+            let top = f32::from(m.pos.y).min((vh - menu_height(&rows) - keep_shell - 8.0).max(8.0));
             let width = width_for(top_items, menu_width(m.kind)).min((vw - 16.0).max(200.0));
             let left = f32::from(m.pos.x).min((vw - width - 8.0).max(8.0));
-            let mut card = panel("context-menu".into(), left, top, width);
+            let mut card = panel("context-menu".into(), left, top, width).track_scroll(&self.menu_scroll);
             {
             for (n, row) in rows.into_iter().enumerate() {
                 card = match row {
@@ -7200,7 +7209,8 @@ impl Render for TopaView {
                 for (k, &row) in trail.iter().enumerate() {
                     let (Some(parent), Some(children)) = (state.level_items(k), state.level_items(k + 1)) else { break };
                     let above: f32 = parent[..row.min(parent.len())].iter().map(item_h).sum();
-                    let row_top = pt + 7.0 + above + if k == 0 { main_rows_h + 9.0 } else { 0.0 };
+                    let scrolled = if k == 0 { f32::from(self.menu_scroll.offset().y) } else { 0.0 };
+                    let row_top = pt + 7.0 + above + scrolled + if k == 0 { main_rows_h + 9.0 } else { 0.0 };
                     let est = 14.0 + if children.is_empty() { 28.0 } else { children.iter().map(item_h).sum::<f32>() };
                     let sw = width_for(children, 180.0);
                     let sl = if pl + pw - 2.0 + sw <= vw - 8.0 { pl + pw - 2.0 } else { (pl - sw + 2.0).max(8.0) };
