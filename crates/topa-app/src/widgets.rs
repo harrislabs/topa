@@ -47,3 +47,31 @@ pub fn dialog_button(id: &'static str, label: &'static str, hint: &'static str, 
         .child(div().child(label))
         .when(!hint.is_empty(), |d| d.child(div().text_size(px(11.0)).opacity(0.75).child(format!("({hint})"))))
 }
+
+/// 켜고 끄는 스위치(40×22). 켜짐은 강조색, 꺼짐은 회색 바탕에 동그라미가 왼쪽에 있다.
+pub fn switch(id: impl Into<ElementId>, on: bool, t: Theme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .w(px(40.0))
+        .h(px(22.0))
+        .flex_none()
+        .rounded(px(11.0))
+        .cursor_pointer()
+        .bg(if on { t.accent } else { t.press })
+        .child(div().absolute().top(px(2.0)).left(px(if on { 20.0 } else { 2.0 })).w(px(18.0)).h(px(18.0)).rounded(px(9.0)).bg(gpui::rgb(0xffffff)))
+}
+
+/// 분할 버튼 안의 한 칸. 고른 칸은 본문색 바탕에 굵게, 나머지는 옅게 그린다.
+pub fn segment(id: impl Into<ElementId>, label: &'static str, on: bool, t: Theme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .when(on, |d| d.bg(t.bg).text_color(t.text).font_weight(gpui::FontWeight::SEMIBOLD).shadow_sm())
+        .when(!on, |d| d.text_color(t.text2).hover(|d| d.text_color(t.text)))
+        .child(label)
+}

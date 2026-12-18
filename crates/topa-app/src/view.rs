@@ -26,6 +26,9 @@ use crate::edit::{Edit, byte_to_utf16, utf16_to_byte};
 use crate::i18n::{self, tr};
 use crate::listing::{self, SortKey};
 use crate::preset::Preset;
+#[path = "settings_page.rs"]
+mod settings_page;
+use settings_page::SettingsState;
 use crate::theme::Theme;
 use crate::widgets;
 
@@ -367,7 +370,7 @@ pub struct TopaView {
     check_updates: bool,
     /// 화면 언어 설정: `system` / `ko` / `en`.
     language: String,
-    settings_open: bool,
+    settings: Option<SettingsState>,
     update: Option<UpdateState>,
     update_check: UpdateCheck,
     /// OS 기본 아이콘. 키는 즐겨찾기 폴더 경로, 네트워크는 `NETWORK_ICON`.
@@ -529,6 +532,7 @@ enum SidebarOpen {
 #[derive(Clone, Copy, PartialEq)]
 enum MenuAction {
     Open,
+    OpenSettings,
     NewFolder,
     NewFile,
     Properties,
@@ -751,6 +755,7 @@ fn commands() -> Vec<Command> {
         c("전송 작업 보기/숨기기", "", "", ToggleTransfers),
         c("명령 팔레트", "⇧⌘P", "Ctrl+Shift+P", Palette),
         c("단축키 도움말", "⌘/", "Ctrl+/", Help),
+        c("설정", "⌘,", "Ctrl+,", OpenSettings),
     ]
 }
 
@@ -1064,7 +1069,7 @@ impl TopaView {
             pane_widths: HashMap::new(),
             check_updates: saved.check_updates,
             language: saved.language.clone(),
-            settings_open: false,
+            settings: None,
             update_check: UpdateCheck::Idle,
             update: None,
             icons,
@@ -2687,6 +2692,7 @@ impl TopaView {
             }
             MenuAction::Palette => self.open_palette(false, cx),
             MenuAction::Help => self.open_palette(true, cx),
+            MenuAction::OpenSettings => self.toggle_settings(cx),
             MenuAction::Open => self.open_cursor(cx),
             MenuAction::NewFolder => self.ask_new_folder(cx),
             MenuAction::NewFile => self.ask_new_file(cx),
@@ -3041,6 +3047,9 @@ impl TopaView {
 
     /// 지금 글자를 받는 입력 칸. 이름 바꾸기 창이 있으면 그것, 아니면 접속 창의 선택된 칸.
     fn editor(&mut self) -> Option<&mut Edit> {
+        if let Some(s) = self.settings.as_mut() {
+            return Some(&mut s.ed);
+        }
         if let Some(p) = self.palette.as_mut() {
             return (!p.help).then_some(&mut p.ed);
         }
@@ -3939,11 +3948,12 @@ impl TopaView {
         if self.form.is_some() {
             return;
         }
-        if self.settings_open {
-            if event.keystroke.key == "escape" {
-                self.settings_open = false;
-                cx.notify();
-            }
+        if command && event.keystroke.key == "," {
+            self.toggle_settings(cx);
+            return;
+        }
+        if self.settings.is_some() && self.confirm_saved.is_none() {
+            self.on_settings_key(event, cx);
             return;
         }
         if self.palette.is_some() {
@@ -4286,8 +4296,7 @@ impl TopaView {
                 div().px(px(10.0)).child(
                     widgets::tool_button("open-settings", t, true)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_open = true;
-                            cx.notify();
+                            this.toggle_settings(cx);
                         }))
                         .child(widgets::icon(Icon::Gear, 16.0, t.text)),
                 ),
@@ -6600,129 +6609,6 @@ impl Render for TopaView {
                         ),
                 )
         });
-        let settings_dialog = self.settings_open.then(|| {
-            let option = |id: &'static str, label: &'static str, value: &'static str| {
-                let on = self.language == value;
-                div()
-                    .id(id)
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if on { t.accent } else { t.line })
-                    .bg(if on { t.accent_soft } else { t.bg })
-                    .text_color(if on { t.accent } else { t.text })
-                    .hover(|d| d.bg(t.sel_inactive))
-                    .active(|d| d.bg(t.press))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_language(value, cx)))
-                    .child(label)
-            };
-            let on = self.check_updates;
-            div()
-                .id("settings-overlay")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x00000059))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings_open = false;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("settings-card")
-                        .w(px(420.0))
-                        .max_w(gpui::relative(0.92))
-                        .p(px(20.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .rounded(px(12.0))
-                        .bg(t.bg)
-                        .border_1()
-                        .border_color(t.line)
-                        .shadow_lg()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(16.0)).child(tr("설정")))
-                        .child(div().text_color(t.text2).text_size(px(12.0)).child(tr("언어")))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(8.0))
-                                .child(option("lang-system", tr("시스템 설정 따름"), "system"))
-                                .child(option("lang-ko", "한국어", "ko"))
-                                .child(option("lang-en", "English", "en")),
-                        )
-                        .child(
-                            div()
-                                .id("set-updates")
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_check_updates(cx)))
-                                .child(div().text_color(if on { t.accent } else { t.text2 }).child(if on { "☑" } else { "☐" }))
-                                .child(tr("시작할 때 새 버전 확인")),
-                        )
-                        .child({
-                            let (text, color) = match &self.update_check {
-                                UpdateCheck::Idle => (String::new(), t.text2),
-                                UpdateCheck::Checking => (tr("확인하는 중…").to_string(), t.text2),
-                                UpdateCheck::Latest => (
-                                    crate::trf!("최신 버전입니다 ({v})", v = env!("CARGO_PKG_VERSION")),
-                                    t.text2,
-                                ),
-                                UpdateCheck::Found(v) => (crate::trf!("새 버전 {v} 이(가) 있습니다", v = v), t.accent),
-                                UpdateCheck::Failed(e) => (crate::trf!("확인 실패: {err}", err = e.trim_start_matches("업데이트 확인 실패: ")), rgb(ERROR_COLOR)),
-                            };
-                            let found = matches!(self.update_check, UpdateCheck::Found(_));
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            widgets::dialog_button(
-                                                "settings-check",
-                                                if found { tr("지금 업데이트") } else { tr("지금 업데이트 확인") },
-                                                "",
-                                                t.sel_inactive,
-                                                t.text,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if found {
-                                                    this.start_update(cx);
-                                                } else {
-                                                    this.check_for_update(cx);
-                                                }
-                                            })),
-                                        ),
-                                )
-                                .when(!text.is_empty(), |d| {
-                                    d.child(div().text_size(px(12.0)).text_color(color).child(text))
-                                })
-                        })
-                        .child(
-                            div().flex().justify_end().child(
-                                widgets::dialog_button("settings-close", tr("닫기"), "Esc", t.accent, rgb(0xffffff))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                        ),
-                )
-        });
         let overwrite_dialog = self.confirm_overwrite.as_ref().map(|p| {
             let shown: Vec<&str> = p.names.iter().take(3).map(String::as_str).collect();
             let more = p.names.len().saturating_sub(3);
@@ -7446,8 +7332,8 @@ impl Render for TopaView {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .child(self.sidebar(cx))
-                    .child(div().flex_1().min_w(px(0.0)).bg(t.bg).child(root)),
+                    .when(self.settings.is_none(), |d| d.child(self.sidebar(cx)).child(div().flex_1().min_w(px(0.0)).bg(t.bg).child(root)))
+                    .when(self.settings.is_some(), |d| d.child(self.settings_page(cx))),
             )
             .child(
                 div()
@@ -7487,7 +7373,6 @@ impl Render for TopaView {
             .children(confirm)
             .children(confirm_saved)
             .children(overwrite_dialog)
-            .children(settings_dialog)
             .children(rename)
             .children(props)
             .children(menu)
