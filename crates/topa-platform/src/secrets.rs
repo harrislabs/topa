@@ -8,7 +8,7 @@ pub fn account_key(proto: &str, user: &str, host: &str, port: u16) -> String {
     format!("{proto}://{user}@{host}:{port}")
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod imp {
     use super::SERVICE;
 
@@ -31,6 +31,79 @@ mod imp {
     }
 }
 
+/// 저장소 대상 이름. 예전 방식과 같아서 이미 저장된 항목도 그대로 읽힌다.
+pub fn target_name(key: &str) -> String {
+    format!("{key}.{SERVICE}")
+}
+
+/// 비밀번호를 저장소에 넣는 바이트(UTF-16 리틀엔디언). 한도는 2560바이트.
+pub fn password_blob(password: &str) -> Result<Vec<u8>, String> {
+    let blob: Vec<u8> = password.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    if blob.len() > 2560 {
+        return Err("비밀번호가 너무 깁니다(최대 1280자)".into());
+    }
+    Ok(blob)
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{password_blob, target_name};
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::Security::Credentials::{
+        CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+    };
+    use windows::core::PWSTR;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn last_error(what: &str) -> String {
+        let err = unsafe { GetLastError() };
+        let msg = windows::core::Error::from(err.to_hresult()).message();
+        format!("{what} 실패(코드 {}): {}", err.0, msg.trim())
+    }
+
+    /// 이 컴퓨터에만 남는 일반 자격 증명으로 쓴다(도메인·로밍 세션이 없어도 된다).
+    pub fn save(key: &str, password: &str) -> Result<(), String> {
+        let mut blob = password_blob(password)?;
+        let mut target = wide(&target_name(key));
+        let mut user = wide(key);
+        let credential = CREDENTIALW {
+            Flags: CRED_FLAGS(0),
+            Type: CRED_TYPE_GENERIC,
+            TargetName: PWSTR(target.as_mut_ptr()),
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: PWSTR(user.as_mut_ptr()),
+            ..Default::default()
+        };
+        let result = unsafe { CredWriteW(&credential, 0) }.map_err(|_| last_error("CredWrite"));
+        blob.fill(0);
+        result
+    }
+
+    pub fn load(key: &str) -> Option<String> {
+        let target = wide(&target_name(key));
+        let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
+        unsafe { CredReadW(windows::core::PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut ptr) }.ok()?;
+        let text = unsafe {
+            let c = &*ptr;
+            let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
+            let units: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            String::from_utf16(&units).ok()
+        };
+        unsafe { CredFree(ptr as *const _) };
+        text
+    }
+
+    pub fn delete(key: &str) {
+        let target = wide(&target_name(key));
+        let _ = unsafe { CredDeleteW(windows::core::PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) };
+    }
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod imp {
     pub fn save(_: &str, _: &str) -> Result<(), String> {
@@ -42,7 +115,16 @@ mod imp {
     pub fn delete(_: &str) {}
 }
 
-pub use imp::{delete, load, save};
+/// 저장. 실패하면 이유를 `secrets.log` 에 남긴다(비밀번호는 쓰지 않는다).
+pub fn save(key: &str, password: &str) -> Result<(), String> {
+    let result = imp::save(key, password);
+    if let Err(err) = &result {
+        crate::append_log("secrets.log", &format!("저장 실패 {key}: {err}"));
+    }
+    result
+}
+
+pub use imp::{delete, load};
 
 #[cfg(test)]
 mod tests {
@@ -51,5 +133,13 @@ mod tests {
     #[test]
     fn key_identifies_server_and_user() {
         assert_eq!(account_key("sftp", "me", "a.example", 22), "sftp://me@a.example:22");
+    }
+
+    #[test]
+    fn target_and_blob() {
+        assert_eq!(target_name("sftp://me@h:22"), "sftp://me@h:22.topa");
+        assert_eq!(password_blob("aé").unwrap(), vec![b'a', 0, 0xe9, 0]);
+        assert!(password_blob(&"x".repeat(1280)).is_ok());
+        assert!(password_blob(&"x".repeat(1281)).is_err());
     }
 }

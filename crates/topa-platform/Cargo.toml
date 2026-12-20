@@ -21,6 +21,7 @@ objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSImage", "NSImag
 windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_Globalization",
     "Win32_System_LibraryLoader",
@@ -37,8 +38,8 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
-keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+keyring = { version = "3", features = ["apple-native", "linux-native"] }
 
 [lints]
 workspace = true

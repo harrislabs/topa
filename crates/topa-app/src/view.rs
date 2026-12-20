@@ -4196,10 +4196,11 @@ impl TopaView {
                     Ok(root) => {
                         this.form = None;
                         let key = secrets::account_key(&remember.proto, &remember.user, &remember.host, remember.port);
+                        let mut save_error = None;
                         match password {
                             Some(pw) => {
                                 if let Err(err) = secrets::save(&key, &pw) {
-                                    this.notice = Some(crate::trf!("비밀번호를 저장하지 못했습니다: {err}", err = err));
+                                    save_error = Some(crate::trf!("비밀번호를 저장하지 못했습니다: {err}", err = err));
                                 }
                             }
                             None => secrets::delete(&key),
@@ -4210,6 +4211,10 @@ impl TopaView {
                         }
                         let focus = this.layout.focus();
                         this.navigate(focus, root, cx);
+                        // 이동하면 알림이 지워지므로 이동한 뒤에 남긴다.
+                        if save_error.is_some() {
+                            this.notice = save_error;
+                        }
                     }
                     Err(err) => {
                         if let Some(form) = this.form.as_mut() {
