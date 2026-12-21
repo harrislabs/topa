@@ -20,8 +20,8 @@ like local folders.
   presets (1, 2 or 3 columns, 2 rows, 2×2, main + side panes). Each pane has
   its own tabs; tabs remember their selection and scroll position and are
   restored on the next launch.
-- **Copy / move target is the last focused other pane** – press `F5` / `F6`
-  and the items go to the pane you were in just before.
+- **Drag between panes** – drag items onto another pane, a folder, a tab or a
+  sidebar entry to copy them (hold `Shift` or `Alt` to move).
 - **Local, FTP and SFTP behind one interface** – browse, copy (including
   server to server), move, rename, delete and create folders the same way
   everywhere. SFTP supports password and key-file login and remembers host
@@ -43,7 +43,7 @@ like local folders.
 | `Enter` / double click | Open a folder, or open a local file with the default app |
 | `Backspace` | Go to the parent folder |
 | `Tab` / `Shift+Tab` | Switch pane |
-| `F5` / `F6` | Copy / move to the target pane |
+| `F5` / `Ctrl/Cmd+R` | Refresh |
 | `F2` / `F7` | Rename / new folder |
 | `F8` / `Delete` | Delete (`Shift` = permanently) |
 | `Ctrl/Cmd+A` | Select all |

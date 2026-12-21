@@ -189,8 +189,6 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "폴더를 자기 자신 안으로는 옮길 수 없습니다" => "A folder cannot be moved into itself",
         "새 탭에서 열기" => "Open in New Tab",
         "반대편 패널에서 열기" => "Open in Other Pane",
-        "반대편 패널로 복사" => "Copy to Other Pane",
-        "반대편 패널로 이동" => "Move to Other Pane",
         "현재 폴더 경로 복사" => "Copy Folder Path",
         "휴지통으로 이동" => {
             if cfg!(target_os = "macos") { "Move to Trash" } else { "Move to Recycle Bin" }

@@ -537,8 +537,6 @@ enum MenuAction {
     NewFile,
     Properties,
     Duplicate,
-    Copy,
-    Move,
     Rename,
     Delete,
     SelectAll,
@@ -739,8 +737,6 @@ fn commands() -> Vec<Command> {
         c("복사해 두기", "⌘C", "Ctrl+C", ClipCopy),
         c("잘라 두기", "⌘X", "Ctrl+X", ClipCut),
         c("붙여넣기", "⌘V", "Ctrl+V", Paste),
-        c("반대편 패널로 복사", "F5", "F5", Copy),
-        c("반대편 패널로 이동", "F6", "F6", Move),
         c("이름 바꾸기", "F2", "F2", Rename),
         c("새 폴더", "⇧⌘N", "Ctrl+Shift+N", NewFolder),
         c("새 파일", "⌥⌘N", "Ctrl+Alt+N", NewFile),
@@ -2620,8 +2616,6 @@ impl TopaView {
                 rows.push(Some((tr("잘라 두기"), key(ClipCut), any, ClipCut, None)));
                 rows.push(Some((tr("붙여넣기"), key(Paste), self.file_clip.is_some(), Paste, None)));
                 rows.push(None);
-                rows.push(Some((tr("반대편 패널로 복사"), key(Copy), any && other_ok, Copy, None)));
-                rows.push(Some((tr("반대편 패널로 이동"), key(Move), any && other_ok, Move, None)));
                 rows.push(Some((tr("이름 바꾸기"), key(Rename), any, Rename, None)));
                 rows.push(Some((tr("복제"), key(Duplicate), any && local, Duplicate, None)));
                 rows.push(None);
@@ -2698,8 +2692,6 @@ impl TopaView {
             MenuAction::NewFile => self.ask_new_file(cx),
             MenuAction::Properties => self.ask_properties(cx),
             MenuAction::Duplicate => self.duplicate_selected(cx),
-            MenuAction::Copy => self.start_transfer(TransferOp::Copy, None, cx),
-            MenuAction::Move => self.start_transfer(TransferOp::Move, None, cx),
             MenuAction::Rename => self.ask_rename(cx),
             MenuAction::Delete => self.ask_delete(false, cx),
             MenuAction::SelectAll => self.select_all(cx),
@@ -4122,8 +4114,7 @@ impl TopaView {
                 let pane = self.layout.focus();
                 self.go_up(pane, cx);
             }
-            "f5" => self.start_transfer(TransferOp::Copy, None, cx),
-            "f6" => self.start_transfer(TransferOp::Move, None, cx),
+            "f5" => self.refresh(self.layout.focus(), cx),
             "f10" if mods.shift => self.open_menu_by_key(window, cx),
             "menu" => self.open_menu_by_key(window, cx),
             "f2" => self.ask_rename(cx),
@@ -4825,7 +4816,6 @@ impl TopaView {
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.row_down = true))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
                     .px(px(10.0))
                     .py(px(3.0 * zoom))
                     .text_size(px(13.0 * zoom))
@@ -4886,11 +4876,12 @@ impl TopaView {
                         cx.notify();
                     }))
                     .child(match icon {
-                        Some(icon) => img(icon).w(px(18.0 * zoom)).h(px(18.0 * zoom)).flex_none().into_any_element(),
+                        Some(icon) => img(icon).w(px(18.0 * zoom)).h(px(18.0 * zoom)).flex_none().mr(px(8.0)).into_any_element(),
                         None => div()
                             .w(px(if is_dir { 14.0 } else { 11.0 }))
                             .h(px(if is_dir { 11.0 } else { 14.0 }))
-                            .mx(px(2.0))
+                            .ml(px(2.0))
+                            .mr(px(10.0))
                             .flex_none()
                             .rounded(px(2.0))
                             .bg(if is_dir { t.folder } else { t.file })
@@ -5402,7 +5393,7 @@ impl TopaView {
                                 }),
                             ),
                     ),
-                None => cell.flex_1().min_w(px(0.0)).pl(px(26.0)),
+                None => cell.flex_1().min_w(px(0.0)).pl(px(18.0 * self.zoom + 8.0)),
             }
         };
         let header = div()
