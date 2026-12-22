@@ -220,7 +220,7 @@ fn path_suggestions(text: &str, home: &Path) -> Vec<String> {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.to_lowercase().starts_with(&prefix) && (cfg!(windows) || !n.starts_with('.') || prefix.starts_with('.')))
+        .filter(|n| n.to_lowercase().starts_with(&prefix) && (!n.starts_with('.') || prefix.starts_with('.')))
         .take(2000)
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
