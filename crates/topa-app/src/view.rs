@@ -220,7 +220,7 @@ fn path_suggestions(text: &str, home: &Path) -> Vec<String> {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.to_lowercase().starts_with(&prefix) && (!n.starts_with('.') || prefix.starts_with('.')))
+        .filter(|n| n.to_lowercase().starts_with(&prefix) && (cfg!(windows) || !n.starts_with('.') || prefix.starts_with('.')))
         .take(2000)
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
@@ -1263,7 +1263,7 @@ impl TopaView {
                 .spawn(async move {
                     let mut list = vfs.list(&requested)?;
                     if !show_hidden {
-                        list.retain(|e| !e.name.starts_with('.'));
+                        list.retain(|e| !e.hidden);
                     }
                     listing::sort_entries(&mut list, sort_key, ascending);
                     let free = (requested.scheme() == "local")
@@ -3136,7 +3136,7 @@ impl TopaView {
         let mut entries = self.selected_entries(pane);
         let here = entries.is_empty();
         if here {
-            entries.push(Entry { name: dir.display_name(), kind: EntryKind::Dir, size: 0, modified: None });
+            entries.push(Entry { name: dir.display_name(), kind: EntryKind::Dir, size: 0, modified: None, hidden: false });
         }
         let local = dir.scheme() == "local";
         let mut rows: Vec<(&'static str, String)> = Vec::new();
@@ -3167,7 +3167,7 @@ impl TopaView {
                     }
                     rows.push((tr("읽기 전용"), if meta.permissions().readonly() { tr("예") } else { tr("아니요") }.to_string()));
                 }
-                let hidden = e.name.starts_with('.');
+                let hidden = e.hidden;
                 rows.push((tr("숨김"), if hidden { tr("예") } else { tr("아니요") }.to_string()));
             }
         }
@@ -3441,6 +3441,7 @@ impl TopaView {
                 kind: if meta.is_dir() { EntryKind::Dir } else { EntryKind::File },
                 size: if meta.is_dir() { 0 } else { meta.len() },
                 modified: meta.modified().ok(),
+                hidden: false,
             };
             match groups.iter_mut().find(|(d, _)| d == parent) {
                 Some((_, v)) => v.push(entry),
@@ -7394,7 +7395,7 @@ mod tests {
     }
 
     fn file(name: &str) -> Entry {
-        Entry { name: name.into(), kind: EntryKind::File, size: 1, modified: None }
+        Entry { name: name.into(), kind: EntryKind::File, size: 1, modified: None, hidden: false }
     }
 
     #[test]

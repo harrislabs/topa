@@ -205,7 +205,7 @@ impl TopaView {
         add(Appearance, tr("목록"), tr("목록 확대"), tr("Ctrl+휠, Ctrl+ +/-/0 과 같은 값입니다 (80%–180%)."), Control::Stepper(format!("{}%", (self.zoom * 100.0).round())));
         add(Appearance, tr("레이아웃"), tr("레이아웃"), tr("패널 배치를 바꿉니다. 열어 둔 탭은 최대한 유지됩니다."), Control::Presets);
         add(Appearance, tr("레이아웃"), tr("사이드바 접기"), "", Control::Switch(self.sidebar_collapsed, Act::Sidebar));
-        add(Files, tr("표시"), tr("숨김 파일 표시"), tr("이름이 . 으로 시작하는 항목입니다."), Control::Switch(self.show_hidden, Act::Hidden));
+        add(Files, tr("표시"), tr("숨김 파일 표시"), if cfg!(windows) { tr("숨김·시스템 속성이 있는 항목입니다.") } else { tr("이름이 . 으로 시작하는 항목입니다.") }, Control::Switch(self.show_hidden, Act::Hidden));
         add(Files, tr("열"), tr("열 표시"), tr("열 머리를 우클릭해 패널마다 따로 고릅니다."), Control::Text(tr("패널별").to_string()));
         add(Files, tr("열"), tr("열 너비"), tr("열 머리 경계를 끌어 바꾼 너비입니다."), Control::Button(tr("기본값으로"), Act::ResetWidths));
         if self.saved.is_empty() {

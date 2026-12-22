@@ -24,6 +24,27 @@ impl FileWriter for LocalWriter {
     }
 }
 
+/// Windows 의 숨김·시스템 속성 비트.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_hidden_attr(attrs: u32) -> bool {
+    attrs & (0x2 | 0x4) != 0
+}
+
+/// 기본 목록에서 숨길 항목인가. Windows 는 속성, 그 밖은 점으로 시작하는 이름.
+fn is_hidden(name: &str, meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = name;
+        is_hidden_attr(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        topa_core::is_dot_hidden(name)
+    }
+}
+
 fn to_vfs_error(err: std::io::Error) -> VfsError {
     VfsError::new(err.to_string())
 }
@@ -38,8 +59,10 @@ impl Vfs for LocalVfs {
         for item in fs::read_dir(location.path()).map_err(to_vfs_error)? {
             let item = item.map_err(to_vfs_error)?;
             let meta = item.metadata().map_err(to_vfs_error)?;
+            let name = item.file_name().to_string_lossy().into_owned();
             out.push(Entry {
-                name: item.file_name().to_string_lossy().into_owned(),
+                hidden: is_hidden(&name, &meta),
+                name,
                 kind: if meta.is_dir() { EntryKind::Dir } else { EntryKind::File },
                 size: meta.len(),
                 modified: meta.modified().ok(),
@@ -79,6 +102,14 @@ impl Vfs for LocalVfs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_attribute_bits() {
+        assert!(super::is_hidden_attr(0x2));
+        assert!(super::is_hidden_attr(0x4 | 0x20));
+        assert!(!super::is_hidden_attr(0x10));
+        assert!(!super::is_hidden_attr(0x20));
+    }
+
     use super::*;
 
     #[test]

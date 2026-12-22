@@ -73,6 +73,7 @@ mod tests {
             kind: EntryKind::File,
             size,
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(mtime)),
+            hidden: false,
         }
     }
 

@@ -6,4 +6,4 @@ pub mod vfs;
 
 pub use layout::{Axis, Child, Layout, LayoutNode, Pane, PaneId, Tab};
 pub use transfer::{Progress, copy_as, copy_into, delete_tree, duplicate_name, move_into};
-pub use vfs::{Entry, EntryKind, FileWriter, Location, Vfs, VfsError, VfsRegistry};
+pub use vfs::{Entry, EntryKind, FileWriter, Location, Vfs, VfsError, VfsRegistry, is_dot_hidden};

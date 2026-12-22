@@ -262,6 +262,7 @@ async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<Entry>, ListErro
             _ => (false, meta.len()),
         };
         out.push(Entry {
+            hidden: topa_core::is_dot_hidden(&name),
             name,
             kind: if is_dir { EntryKind::Dir } else { EntryKind::File },
             size,

@@ -305,6 +305,7 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "표시" => "Display",
         "숨김 파일 표시" => "Show hidden files",
         "이름이 . 으로 시작하는 항목입니다." => "Items whose names start with a dot.",
+        "숨김·시스템 속성이 있는 항목입니다." => "Items with the hidden or system attribute.",
         "열" => "Columns",
         "열 표시" => "Visible columns",
         "열 머리를 우클릭해 패널마다 따로 고릅니다." => "Right-click a column header to choose per pane.",

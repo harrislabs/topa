@@ -123,6 +123,13 @@ pub struct Entry {
     pub size: u64,
     /// 마지막으로 고친 시각. 알 수 없으면 `None`.
     pub modified: Option<std::time::SystemTime>,
+    /// 기본 목록에서 숨길 항목인지. 규칙은 `Vfs` 마다 다르다(점 이름, Windows 는 속성).
+    pub hidden: bool,
+}
+
+/// 이름이 `.` 으로 시작하면 숨김인 관례(macOS·Linux·원격 서버).
+pub fn is_dot_hidden(name: &str) -> bool {
+    name.starts_with('.')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

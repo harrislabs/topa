@@ -160,6 +160,7 @@ impl Vfs for FtpVfs {
                 kind: if file.is_directory() { EntryKind::Dir } else { EntryKind::File },
                 size: file.size() as u64,
                 modified: Some(file.modified()),
+                hidden: topa_core::is_dot_hidden(file.name()),
             });
         }
         Ok(out)

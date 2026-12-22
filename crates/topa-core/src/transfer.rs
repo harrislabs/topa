@@ -284,6 +284,7 @@ mod tests {
                         kind: if d.is_some() { EntryKind::File } else { EntryKind::Dir },
                         size: d.as_ref().map_or(0, |d| d.len() as u64),
                         modified: None,
+                        hidden: false,
                     })
                 })
                 .collect())
