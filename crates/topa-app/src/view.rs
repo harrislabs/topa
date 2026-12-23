@@ -6470,7 +6470,7 @@ impl Render for TopaView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(tr("삭제할까요?")),
                                         )
-                                        .child(div().text_size(px(12.5)).text_color(if permanent { danger } else { t.text2 }).child(desc)),
+                                        .child(div().min_h(px(36.0)).text_size(px(12.5)).text_color(if permanent { danger } else { t.text2 }).child(desc)),
                                 ),
                         )
                         .child(
@@ -6487,21 +6487,22 @@ impl Render for TopaView {
                                 .when(is_dir, |d| d.child(widgets::icon(Icon::Folder, 16.0, t.accent)))
                                 .child(div().flex_1().min_w(px(0.0)).truncate().child(name)),
                         )
+                        // Shift 로 바뀌어도 크기·버튼 자리가 그대로이도록 안내 줄은 늘 같은 높이, 확인 버튼은 고정 너비.
+                        .child(
+                            div()
+                                .h(px(16.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(t.text2)
+                                .child(if can_trash && !shift { tr("Shift 를 누르면 영구 삭제") } else { "" }),
+                        )
                         .child(
                             div()
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
                                 .justify_end()
                                 .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(150.0))
-                                        .text_size(px(11.0))
-                                        .text_color(t.text2)
-                                        .child(if can_trash && !shift { tr("Shift 를 누르면 영구 삭제") } else { "" }),
-                                )
                                 .child(
                                     div()
                                         .flex()
@@ -6521,6 +6522,8 @@ impl Render for TopaView {
                                                 accent,
                                                 rgb(0xffffff),
                                             )
+                                            .w(px(176.0))
+                                            .justify_center()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 if window.modifiers().shift && let Some(p) = this.confirm_delete.as_mut() {
                                                     p.permanent = true;
