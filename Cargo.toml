@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/topa-core", "crates/topa-platform", "crates/topa-remote", "crates/topa-update", "crates/topa-app"]
 
 [workspace.package]
-version = "0.9.8"
+version = "0.9.9"
 edition = "2024"
 rust-version = "1.85"
 publish = false
