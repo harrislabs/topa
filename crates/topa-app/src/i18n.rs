@@ -241,7 +241,7 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "새 버전 {v} · 업데이트" => "New version {v} · Update",
         "{v} 내려받는 중…" => "Downloading {v}…",
         "영구적으로 삭제합니다. 되돌릴 수 없습니다." => "Deletes permanently. This cannot be undone.",
-        "휴지통으로 보냅니다. 휴지통에서 되돌릴 수 있습니다." => {
+        "휴지통으로 보냅니다. 되돌릴 수 있습니다." => {
             if cfg!(target_os = "macos") {
                 "Moves to the Trash. You can restore it from there."
             } else {
@@ -249,7 +249,9 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
             }
         }
         "삭제할까요?" => "Delete this?",
-        "Shift 를 누르면 영구 삭제" => "Hold Shift to delete permanently",
+        "Enter 휴지통으로 · Shift+Enter 영구 삭제 · Esc 취소" => "Enter Recycle · Shift+Enter Delete permanently · Esc Cancel",
+        "Shift+Enter 영구 삭제 · Esc 취소" => "Shift+Enter Delete permanently · Esc Cancel",
+        "Enter 영구 삭제 · Esc 취소" => "Enter Delete permanently · Esc Cancel",
         "영구 삭제" => "Delete permanently",
         "휴지통으로" => {
             if cfg!(target_os = "macos") { "Move to Trash" } else { "Move to Recycle Bin" }

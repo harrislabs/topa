@@ -6417,7 +6417,7 @@ impl Render for TopaView {
             let desc = if permanent {
                 tr("영구적으로 삭제합니다. 되돌릴 수 없습니다.").to_string()
             } else {
-                tr("휴지통으로 보냅니다. 휴지통에서 되돌릴 수 있습니다.").to_string()
+                tr("휴지통으로 보냅니다. 되돌릴 수 있습니다.").to_string()
             };
             div()
                 .absolute()
@@ -6470,7 +6470,7 @@ impl Render for TopaView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(tr("삭제할까요?")),
                                         )
-                                        .child(div().min_h(px(36.0)).text_size(px(12.5)).text_color(if permanent { danger } else { t.text2 }).child(desc)),
+                                        .child(div().h(px(40.0)).overflow_hidden().text_size(px(12.5)).text_color(if permanent { danger } else { t.text2 }).child(desc)),
                                 ),
                         )
                         .child(
@@ -6495,7 +6495,11 @@ impl Render for TopaView {
                                 .whitespace_nowrap()
                                 .text_size(px(11.0))
                                 .text_color(t.text2)
-                                .child(if can_trash && !shift { tr("Shift 를 누르면 영구 삭제") } else { "" }),
+                                .child(match (can_trash, shift) {
+                                    (true, false) => tr("Enter 휴지통으로 · Shift+Enter 영구 삭제 · Esc 취소"),
+                                    (true, true) => tr("Shift+Enter 영구 삭제 · Esc 취소"),
+                                    (false, _) => tr("Enter 영구 삭제 · Esc 취소"),
+                                }),
                         )
                         .child(
                             div()
@@ -6508,7 +6512,7 @@ impl Render for TopaView {
                                         .flex()
                                         .gap(px(8.0))
                                         .child(
-                                            widgets::dialog_button("delete-cancel", tr("취소"), "Esc", t.sel_inactive, t.text)
+                                            widgets::dialog_button("delete-cancel", tr("취소"), "", t.sel_inactive, t.text)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.confirm_delete = None;
                                                     cx.notify();
@@ -6518,11 +6522,11 @@ impl Render for TopaView {
                                             widgets::dialog_button(
                                                 "delete-ok",
                                                 if permanent { tr("영구 삭제") } else { tr("휴지통으로") },
-                                                if permanent && can_trash { "Shift+Enter" } else { "Enter" },
+                                                "",
                                                 accent,
                                                 rgb(0xffffff),
                                             )
-                                            .w(px(160.0))
+                                            .w(px(104.0))
                                             .justify_center()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 if window.modifiers().shift && let Some(p) = this.confirm_delete.as_mut() {
