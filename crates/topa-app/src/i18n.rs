@@ -249,9 +249,8 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
             }
         }
         "삭제할까요?" => "Delete this?",
-        "Enter 휴지통으로 · Shift+Enter 영구 삭제 · Esc 취소" => "Enter Recycle · Shift+Enter Delete permanently · Esc Cancel",
-        "Shift+Enter 영구 삭제 · Esc 취소" => "Shift+Enter Delete permanently · Esc Cancel",
-        "Enter 영구 삭제 · Esc 취소" => "Enter Delete permanently · Esc Cancel",
+        "⇧ 영구 삭제" => "⇧ Delete permanently",
+        "Shift 영구 삭제" => "Shift Delete permanently",
         "영구 삭제" => "Delete permanently",
         "휴지통으로" => {
             if cfg!(target_os = "macos") { "Move to Trash" } else { "Move to Recycle Bin" }

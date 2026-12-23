@@ -6496,9 +6496,11 @@ impl Render for TopaView {
                                 .text_size(px(11.0))
                                 .text_color(t.text2)
                                 .child(match (can_trash, shift) {
-                                    (true, false) => tr("Enter 휴지통으로 · Shift+Enter 영구 삭제 · Esc 취소"),
-                                    (true, true) => tr("Shift+Enter 영구 삭제 · Esc 취소"),
-                                    (false, _) => tr("Enter 영구 삭제 · Esc 취소"),
+                                    // 기본 버튼 강조와 Esc 취소는 따로 적지 않고, 영구 삭제로 바꾸는 방법만 알린다.
+                                    (true, false) => {
+                                        if cfg!(target_os = "macos") { tr("⇧ 영구 삭제") } else { tr("Shift 영구 삭제") }
+                                    }
+                                    _ => "",
                                 }),
                         )
                         .child(
