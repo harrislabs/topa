@@ -154,6 +154,13 @@ pub fn hdrop_bytes(paths: &[String]) -> Vec<u8> {
     bytes
 }
 
+/// `SHFileOperationW` 가 받는 경로 목록: 정리한 경로의 UTF-16 뒤에 NUL 두 개.
+pub fn double_nul_path(path: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = normalize_path(path).encode_utf16().collect();
+    v.extend([0, 0]);
+    v
+}
+
 /// 셸이 받는 형태로 경로를 정리한다: `/` 를 `\` 로 바꾸고, `\\?\` 접두와 `\C:\…` 앞의 군더더기를 걷어 내며,
 /// 드라이브만 있는 `C:` 는 `C:\` 로, 끝의 공백·점·`\`(루트 제외)는 지운다. UNC(`\\서버\공유`)는 그대로 둔다.
 pub fn normalize_path(path: &str) -> String {
@@ -484,6 +491,13 @@ fn run_fake_host() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn double_nul_path_ends_with_two_nuls() {
+        let v = super::double_nul_path("C:/a b/한글.txt");
+        assert_eq!(&v[v.len() - 2..], &[0, 0]);
+        assert_eq!(String::from_utf16(&v[..v.len() - 2]).unwrap(), "C:\\a b\\한글.txt");
+    }
+
     #[test]
     fn hdrop_layout() {
         let b = hdrop_bytes(&["C:/a/b.txt".to_string(), "C:\\c.txt".to_string()]);

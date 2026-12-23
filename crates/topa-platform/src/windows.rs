@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, Interface, PCSTR, PCWSTR, PSTR, PWSTR};
 
-use crate::shell_menu::{FLAG_CHECKED, FLAG_DISABLED, FLAG_SUBMENU, clean_label, normalize_path};
+use crate::shell_menu::{FLAG_CHECKED, FLAG_DISABLED, FLAG_SUBMENU, clean_label, double_nul_path, normalize_path};
 
 /// 메뉴 명령 번호의 시작과 끝. 확장들이 이 범위 안에서 번호를 나눠 쓴다.
 const ID_FIRST: u32 = 1;
@@ -819,4 +819,24 @@ pub fn drag_files_out(paths: &[String]) -> Option<DragOutEffect> {
             None
         }
     }
+}
+
+/// 파일·폴더를 휴지통으로 보낸다(탐색기와 같은 셸 API). 프로세스를 띄우지 않아 창이 번쩍이지 않고 빠르다.
+pub fn move_to_trash(path: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW, SHFileOperationW};
+    let from = double_nul_path(&path.to_string_lossy());
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        return Err(format!("휴지통으로 옮기지 못했습니다(코드 {code:#x})"));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("휴지통으로 옮기기가 취소되었습니다".into());
+    }
+    Ok(())
 }
