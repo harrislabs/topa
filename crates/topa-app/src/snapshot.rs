@@ -39,6 +39,24 @@ pub fn schedule(window: Task<anyhow_result::Result<WindowHandle<TopaView>>>, cx:
                 cx.background_executor().timer(Duration::from_millis(300)).await;
                 continue;
             }
+            if kind == Some("m") {
+                // m:x:y[:대기ms] — 누르지 않고 마우스만 (x,y) 로 옮기고, 그 뒤 대기ms(기본 80) 동안 기다린다.
+                let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+                if let [x, y, ..] = n[..] {
+                    let position = point(px(x), px(y));
+                    cx.update_window(handle.into(), |_, window, cx| {
+                        window.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }),
+                            cx,
+                        );
+                        window.draw(cx).clear(cx);
+                    })
+                    .ok();
+                }
+                let wait = n.get(2).copied().unwrap_or(80.0) as u64;
+                cx.background_executor().timer(Duration::from_millis(wait)).await;
+                continue;
+            }
             if kind == Some("c") {
                 // c:x:y:n — (x,y) 를 n 번 이어서 누른다(더블클릭은 n=2).
                 let n: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();

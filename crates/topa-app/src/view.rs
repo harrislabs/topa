@@ -493,6 +493,38 @@ struct ShellState {
     handle: Option<topa_platform::shell_menu::ShellHandle>,
     /// 읽는 중인 하위 메뉴의 경로(`trail` 과 같은 형태).
     loading: Option<Vec<usize>>,
+    /// 더 깊은 하위 메뉴가 열려 있는데 마우스가 얕은 단계의 다른 줄에 들어와 닫기를 잠시 미뤄 둔 것
+    /// (단계, 줄 번호 — 우클릭 메뉴 자체의 줄이면 `OWN_ROW`, 번호표). 깊은 상자로 가는 길에 다른 줄을 스치는 것이라
+    /// 그 안에 깊은 상자에 들어오면 취소한다.
+    pending: Option<(usize, usize, u64)>,
+    /// `pending` 번호표를 매기는 값.
+    ticks: u64,
+}
+
+/// `ShellState::pending` 에서 "우클릭 메뉴 자체의 줄"을 가리키는 줄 번호.
+const OWN_ROW: usize = usize::MAX;
+/// 하위 메뉴가 열려 있을 때 다른 줄에 들어와도 닫지 않고 기다리는 시간.
+const SHELL_CLOSE_DELAY_MS: u64 = 300;
+
+/// 마우스가 `level` 단계의 `n` 번째 줄에 들어왔을 때 열려 있는 하위 메뉴(`trail`)를 어떻게 할지.
+#[derive(Debug, PartialEq, Eq)]
+enum HoverPlan {
+    /// 이미 이 줄에서 펼쳐진 하위 메뉴: 그대로 둔다.
+    Keep,
+    /// 더 깊이 열린 게 없다: 바로 이 줄로 옮긴다.
+    Now,
+    /// 더 깊은 하위 메뉴가 열려 있다: 깊은 상자로 가는 길일 수 있어 잠시 뒤 옮긴다.
+    Later,
+}
+
+fn hover_plan(trail: &[usize], level: usize, n: usize, has_sub: bool) -> HoverPlan {
+    if has_sub && trail.get(level) == Some(&n) {
+        HoverPlan::Keep
+    } else if trail.len() > level {
+        HoverPlan::Later
+    } else {
+        HoverPlan::Now
+    }
 }
 
 impl ShellState {
@@ -2367,20 +2399,101 @@ impl TopaView {
         }
     }
 
-    /// 마우스가 `level` 단계의 `n` 번째 탐색기 줄에 올라왔다. 더 안쪽 하위 메뉴는 닫고,
-    /// 하위 메뉴 줄이면 잠시 뒤 그 옆에 펼친다. 이미 그 줄에서 펼쳐진 하위 메뉴는 그대로 둔다.
+    /// 마우스가 `level` 단계의 `n` 번째 탐색기 줄에 올라왔다. 더 안쪽 하위 메뉴가 없으면 바로, 있으면
+    /// 잠시 뒤(그 사이 깊은 상자로 들어가면 취소) 그 안쪽을 닫고, 하위 메뉴 줄이면 그 옆에 펼친다.
+    /// 이미 그 줄에서 펼쳐진 하위 메뉴는 그대로 둔다.
     fn shell_row_hover(&mut self, level: usize, n: usize, has_sub: bool, base: usize, cx: &mut Context<Self>) {
-        let keep = has_sub && self.shell.as_ref().is_some_and(|s| s.trail.get(level) == Some(&n));
-        if !keep && let Some(s) = self.shell.as_mut() {
-            s.trail.truncate(level);
+        let Some(s) = self.shell.as_mut() else { return };
+        let plan = hover_plan(&s.trail, level, n, has_sub);
+        // 더 깊은 단계 상자에 들어왔으면(또는 펼쳐 둔 줄로 돌아왔으면) 미뤄 둔 닫기는 취소한다.
+        if s.pending.is_some_and(|(pl, _, _)| level > pl || (level == pl && plan == HoverPlan::Keep)) {
+            s.pending = None;
         }
-        if let Some(m) = self.menu.as_mut() {
-            m.hover = if keep { None } else { Some(base + n) };
-        }
-        if has_sub && !keep {
-            self.drill_shell_after_hover(base + n, n, cx);
+        match plan {
+            HoverPlan::Keep => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.hover = None;
+                }
+            }
+            HoverPlan::Now => {
+                s.trail.truncate(level);
+                s.pending = None;
+                if let Some(m) = self.menu.as_mut() {
+                    m.hover = Some(base + n);
+                }
+                if has_sub {
+                    self.drill_shell_after_hover(base + n, n, cx);
+                }
+            }
+            HoverPlan::Later => {
+                self.shell_close_later(level, n, base, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// 줄에서 마우스가 나갔다. 가장 깊은 단계의 줄일 때만 강조를 거둔다(단계마다 번호가 겹쳐, 얕은 단계의
+    /// "나감"이 방금 깊은 단계 줄에 준 강조를 지우지 않게 한다). 이 줄 때문에 미뤄 둔 닫기도 취소한다.
+    fn shell_row_leave(&mut self, level: usize, n: usize, base: usize, cx: &mut Context<Self>) {
+        let deepest = self.shell.as_ref().map_or(0, |s| s.trail.len());
+        if let Some(s) = self.shell.as_mut()
+            && s.pending.is_some_and(|(pl, pn, _)| pl == level && pn == n)
+        {
+            s.pending = None;
+        }
+        if level == deepest {
+            self.set_menu_hover(base + n, false, cx);
+        }
+    }
+
+    /// 마우스가 우클릭 메뉴 자체의 줄에 올라왔다: 열려 있는 탐색기 하위 메뉴가 있으면 잠시 뒤 모두 닫는다.
+    fn shell_own_row_hover(&mut self, cx: &mut Context<Self>) {
+        if self.shell.as_ref().is_some_and(|s| !s.trail.is_empty()) {
+            self.shell_close_later(0, OWN_ROW, 0, cx);
+        }
+    }
+
+    /// 우클릭 메뉴 자체의 줄에서 마우스가 나갔다: 그 줄 때문에 미뤄 둔 닫기를 취소한다.
+    fn shell_own_row_leave(&mut self) {
+        if let Some(s) = self.shell.as_mut()
+            && s.pending.is_some_and(|(_, pn, _)| pn == OWN_ROW)
+        {
+            s.pending = None;
+        }
+    }
+
+    /// `level` 단계의 `n` 번째 줄(`OWN_ROW` 면 우클릭 메뉴 자체의 줄)로 옮기는 일을 잠시 미룬다. 그 사이 마우스가
+    /// 같은 줄에 머물러 있으면 `level` 보다 안쪽을 닫고 하위 메뉴 줄이면 그 옆에 펼친다.
+    fn shell_close_later(&mut self, level: usize, n: usize, base: usize, cx: &mut Context<Self>) {
+        let Some(s) = self.shell.as_mut() else { return };
+        if s.pending.is_some_and(|(pl, pn, _)| pl == level && pn == n) {
+            return; // 이미 기다리는 중이다.
+        }
+        s.ticks += 1;
+        let tick = s.ticks;
+        s.pending = Some((level, n, tick));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(SHELL_CLOSE_DELAY_MS)).await;
+            this.update(cx, |this, cx| {
+                let sub = {
+                    let Some(s) = this.shell.as_mut() else { return };
+                    if s.pending != Some((level, n, tick)) {
+                        return;
+                    }
+                    s.pending = None;
+                    s.trail.truncate(level);
+                    n != OWN_ROW && s.level_items(level).and_then(|items| items.get(n)).is_some_and(|i| i.submenu && !i.disabled)
+                };
+                if sub {
+                    this.drill_shell(n, cx);
+                } else if n != OWN_ROW && let Some(m) = this.menu.as_mut() {
+                    m.hover = Some(base + n);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 하위 메뉴 줄을 눌렀다: `level` 단계의 `n` 번째 줄의 하위 메뉴를 옆에 펼친다.
@@ -2392,13 +2505,6 @@ impl TopaView {
             s.trail.truncate(level);
         }
         self.drill_shell(n, cx);
-    }
-
-    /// 열려 있는 탐색기 하위 메뉴를 모두 닫는다.
-    fn shell_close_subs(&mut self) {
-        if let Some(s) = self.shell.as_mut() {
-            s.trail.clear();
-        }
     }
 
     /// 하위 메뉴 줄에 마우스가 잠시 머물면 그 하위 메뉴로 들어간다.
@@ -6956,7 +7062,7 @@ impl Render for TopaView {
                                         if *on {
                                             this.shell_row_hover(level, n, has_sub, base, cx);
                                         } else {
-                                            this.set_menu_hover(base + n, false, cx);
+                                            this.shell_row_leave(level, n, base, cx);
                                         }
                                     }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -7068,7 +7174,9 @@ impl Render for TopaView {
                                 d.active(|d| d.bg(t.press))
                                     .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                                     if *on {
-                                        this.shell_close_subs();
+                                        this.shell_own_row_hover(cx);
+                                    } else {
+                                        this.shell_own_row_leave();
                                     }
                                     this.set_menu_hover(n, *on, cx);
                                 }))
@@ -7392,6 +7500,23 @@ impl Render for TopaView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_plan_waits_before_closing_deeper_submenus() {
+        // 열린 길: 최상위 3번 줄 → 그 안의 2번 줄.
+        let trail = [3, 2];
+        // 펼쳐 둔 줄로 돌아오면 그대로.
+        assert_eq!(hover_plan(&trail, 0, 3, true), HoverPlan::Keep);
+        assert_eq!(hover_plan(&trail, 1, 2, true), HoverPlan::Keep);
+        // 깊은 상자로 가는 길에 다른 줄을 스치면 닫기를 미룬다.
+        assert_eq!(hover_plan(&trail, 1, 4, false), HoverPlan::Later);
+        assert_eq!(hover_plan(&trail, 0, 5, true), HoverPlan::Later);
+        // 같은 번호라도 하위 메뉴가 아닌 줄이면 펼친 줄이 아니다.
+        assert_eq!(hover_plan(&trail, 1, 2, false), HoverPlan::Later);
+        // 가장 깊은 단계의 다른 줄이나 아무것도 안 열렸을 때는 바로 옮긴다.
+        assert_eq!(hover_plan(&trail, 2, 0, true), HoverPlan::Now);
+        assert_eq!(hover_plan(&[], 0, 1, true), HoverPlan::Now);
+    }
 
     #[test]
     fn middle_ellipsis_keeps_both_ends() {

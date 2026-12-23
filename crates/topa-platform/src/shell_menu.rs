@@ -477,9 +477,15 @@ fn run_fake_host() -> i32 {
                 }
                 break;
             }
-            Some(("EXPAND", _)) => {
+            Some(("EXPAND", token)) => {
                 std::thread::sleep(Duration::from_millis(300));
-                print!("M\t10\t0\t0\t\t바탕 화면(바로 가기 만들기)\nM\t11\t0\t1\t\t압축(zip) 폴더\nS\t0\nM\t12\t0\t0\t\t메일 받는 사람\nEND\n");
+                // 보내기(0) 안에 하위 메뉴 줄 둘(번호 50·60)을, 그 안에 또 하위 메뉴 줄(번호 70)을 둔다(단계가 깊은 메뉴 시험용).
+                let reply = match token.trim() {
+                    "50" | "60" => "M\t20\t0\t0\t\t안쪽 항목 하나\nM\t70\t0\t4\t\t더 안쪽 메뉴\nM\t21\t0\t0\t\t안쪽 항목 둘\nEND\n",
+                    "70" => "M\t30\t0\t0\t\t가장 안쪽 하나\nM\t31\t0\t0\t\t가장 안쪽 둘\nEND\n",
+                    _ => "M\t10\t0\t0\t\t바탕 화면(바로 가기 만들기)\nM\t50\t0\t4\t\t문서 폴더\nM\t11\t0\t1\t\t압축(zip) 폴더\nM\t60\t0\t4\t\t다른 곳으로\nS\t0\nM\t12\t0\t0\t\t메일 받는 사람\nEND\n",
+                };
+                print!("{reply}");
                 let _ = std::io::stdout().flush();
             }
             _ if line == "QUIT" => break,
