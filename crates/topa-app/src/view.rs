@@ -6522,7 +6522,7 @@ impl Render for TopaView {
                                                 accent,
                                                 rgb(0xffffff),
                                             )
-                                            .w(px(176.0))
+                                            .w(px(160.0))
                                             .justify_center()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 if window.modifiers().shift && let Some(p) = this.confirm_delete.as_mut() {
