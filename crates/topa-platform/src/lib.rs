@@ -94,6 +94,21 @@ pub fn free_space(path: &std::path::Path) -> Option<u64> {
     }
 }
 
+/// 하위 메뉴가 열리기 전에 줄 위에 머무는 시간(ms). Windows 는 사용자 설정(`SPI_GETMENUSHOWDELAY`)을 따르고
+/// 그 밖은 Windows 기본값(400)이다.
+pub fn menu_show_delay_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        windows::menu_show_delay_ms()
+    }
+    #[cfg(not(windows))]
+    {
+        DEFAULT_MENU_SHOW_DELAY_MS
+    }
+}
+
+pub const DEFAULT_MENU_SHOW_DELAY_MS: u64 = 400;
+
 /// 현재 빌드 대상 OS 이름.
 pub fn os_name() -> &'static str {
     if cfg!(windows) {

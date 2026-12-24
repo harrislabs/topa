@@ -43,8 +43,39 @@ use crate::shell_menu::{FLAG_CHECKED, FLAG_DISABLED, FLAG_SUBMENU, clean_label, 
 const ID_FIRST: u32 = 1;
 const ID_LAST: u32 = 0x7FFF;
 
+/// 사용자가 정한 하위 메뉴 지연(ms). 읽지 못하거나 터무니없으면 기본값.
+pub fn menu_show_delay_ms() -> u64 {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETMENUSHOWDELAY, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut v: u32 = 0;
+    // SAFETY: `SPI_GETMENUSHOWDELAY` 는 `u32` 하나를 쓴다.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETMENUSHOWDELAY, 0, Some(&mut v as *mut u32 as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    }
+    .is_ok();
+    if ok && v <= 4000 { u64::from(v) } else { crate::DEFAULT_MENU_SHOW_DELAY_MS }
+}
+
 /// 호스트 프로세스의 진입점. 종료 코드를 돌려준다.
 pub fn run_shell_host() -> i32 {
+    // 미리 띄운 호스트(`--warm`)는 요청이 오기 전에 COM 을 켜고, 임시 폴더의 빈 곳 메뉴를 한 번 만들어 둔다.
+    // 확장 DLL 이 이 프로세스에 올라 있으면 진짜 요청에서 로드 시간이 줄어든다. 결과는 버린다.
+    let mut ole_ready = false;
+    if std::env::args().any(|a| a == "--warm") {
+        // SAFETY: 이 스레드를 STA 로 한 번 초기화한다. 이후 요청도 같은 스레드에서 처리한다.
+        ole_ready = unsafe { OleInitialize(None) }.is_ok();
+        if ole_ready {
+            let dir = normalize_path(&std::env::temp_dir().to_string_lossy());
+            // 확장이 패닉해도 요청 응답 줄에 섞이지 않게(패닉 훅은 아래에서 깔린다) 여기서 삼킨다.
+            let _ = std::panic::catch_unwind(|| {
+                // SAFETY: 만든 메뉴는 바로 해제한다.
+                unsafe {
+                    if let Ok((_cm, hmenu, _pidls)) = build_menu(Some(&dir), &[]) {
+                        let _ = DestroyMenu(hmenu);
+                    }
+                }
+            });
+        }
+    }
     // 확장 쪽에서 패닉이 나도 앱이 이유를 알 수 있게 표준 출력에도 남긴다.
     std::panic::set_hook(Box::new(|info| {
         let msg = clean_label(&format!("호스트 패닉: {info}"));
@@ -74,11 +105,11 @@ pub fn run_shell_host() -> i32 {
     if !got_go {
         return 0;
     }
-    // COM 은 요청을 받은 뒤에 켠다. 미리 띄워 둔 호스트가 아파트 안에서 입력만 기다리지 않게 하려는 것이다.
+    // 미리 띄운 호스트는 위에서 이미 켰다. 그렇지 않으면 요청을 받은 뒤에 켠다.
     // `CoInitializeEx` 가 아니라 `OleInitialize` 를 쓴다: 폴더에 붙은 셸 확장(네임스페이스 확장 등)이
     // OLE 를 요구하면 경로 해석이 E_INVALIDARG 로 실패하기 때문이다. 복사·잘라내기 명령도 OLE 클립보드를 쓴다.
     // SAFETY: 이 스레드를 단일 스레드 아파트(STA)로 한 번 초기화한다. 셸 확장이 요구하는 모델이다.
-    if unsafe { OleInitialize(None) }.is_err() {
+    if !ole_ready && unsafe { OleInitialize(None) }.is_err() {
         println!("ERR\tCOM 을 초기화하지 못했습니다");
         return 1;
     }

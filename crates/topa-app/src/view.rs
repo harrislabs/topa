@@ -2247,12 +2247,14 @@ impl TopaView {
         self.shell = Some(ShellState::default());
         self.shell_gen += 1;
         let generation = self.shell_gen;
+        let started = std::time::Instant::now();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { topa_platform::shell_menu::ShellMenu::open(&dir, &paths) })
                 .await;
+            topa_platform::append_log("shell.log", &format!("우클릭 → 탐색기 항목 도착: {}ms", started.elapsed().as_millis()));
             this.update(cx, |this, cx| {
                 // 기다리는 사이 메뉴가 닫혔거나 다시 열렸으면 결과(와 호스트)를 버린다.
                 if this.shell_gen != generation {
@@ -2510,8 +2512,9 @@ impl TopaView {
     /// 하위 메뉴 줄에 마우스가 잠시 머물면 그 하위 메뉴로 들어간다.
     fn drill_shell_after_hover(&mut self, pos: usize, n: usize, cx: &mut Context<Self>) {
         let depth = self.shell.as_ref().map_or(0, |s| s.trail.len());
+        let delay = topa_platform::menu_show_delay_ms();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            cx.background_executor().timer(std::time::Duration::from_millis(delay)).await;
             this.update(cx, |this, cx| {
                 let same = this.menu.as_ref().is_some_and(|m| m.hover == Some(pos))
                     && this.shell.as_ref().is_some_and(|s| s.trail.len() == depth);

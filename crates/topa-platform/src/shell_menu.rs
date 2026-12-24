@@ -211,10 +211,14 @@ struct Host {
 }
 
 impl Host {
-    fn spawn() -> Result<Arc<Self>, String> {
+    fn spawn(warm: bool) -> Result<Arc<Self>, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
-        cmd.arg("--shell-host").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg("--shell-host");
+        if warm {
+            cmd.arg("--warm");
+        }
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -340,11 +344,17 @@ pub fn prewarm() {
         return;
     }
     std::thread::spawn(|| {
-        let Ok(mut warm) = WARM.lock() else { return };
-        if warm.as_ref().is_some_and(|h| h.alive()) {
+        // 프로세스를 띄우는 동안 락을 잡고 있으면 그사이 우클릭이 막히므로, 확인과 보관만 락 안에서 한다.
+        // 동시에 둘이 떠도 나중 것은 버려진다(떨어지면서 `QUIT`).
+        if WARM.lock().ok().is_some_and(|w| w.as_ref().is_some_and(|h| h.alive())) {
             return;
         }
-        *warm = Host::spawn().ok();
+        let Ok(host) = Host::spawn(true) else { return };
+        if let Ok(mut warm) = WARM.lock() {
+            if !warm.as_ref().is_some_and(|h| h.alive()) {
+                *warm = Some(host);
+            }
+        }
     });
 }
 
@@ -398,7 +408,7 @@ impl ShellMenu {
                 Err(e) => crate::append_log("shell.log", &format!("미리 띄운 호스트 실패, 새로 시도: {e}")),
             }
         }
-        let host = Host::spawn()?;
+        let host = Host::spawn(false)?;
         let items = host.query(&request, "메뉴 열기")?;
         Ok(Self { items, host })
     }
