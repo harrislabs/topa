@@ -65,15 +65,22 @@ pub fn run_shell_host() -> i32 {
         ole_ready = unsafe { OleInitialize(None) }.is_ok();
         if ole_ready {
             let dir = normalize_path(&std::env::temp_dir().to_string_lossy());
-            // 확장이 패닉해도 요청 응답 줄에 섞이지 않게(패닉 훅은 아래에서 깔린다) 여기서 삼킨다.
-            let _ = std::panic::catch_unwind(|| {
-                // SAFETY: 만든 메뉴는 바로 해제한다.
-                unsafe {
-                    if let Ok((_cm, hmenu, _pidls)) = build_menu(Some(&dir), &[]) {
-                        let _ = DestroyMenu(hmenu);
+            let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let file = normalize_path(&format!("{sys}\\System32\\notepad.exe"));
+            // 폴더 빈 곳, 폴더 항목, 파일 항목 순으로 한 번씩 만들어 각 종류에 붙는 확장이 미리 올라오게 한다.
+            let probes: [(Option<&str>, Vec<String>); 3] =
+                [(Some(&dir), Vec::new()), (None, vec![dir.clone()]), (None, vec![file])];
+            for (d, p) in &probes {
+                // 확장이 패닉해도 요청 응답 줄에 섞이지 않게(패닉 훅은 아래에서 깔린다) 여기서 삼킨다.
+                let _ = std::panic::catch_unwind(|| {
+                    // SAFETY: 만든 메뉴는 바로 해제한다.
+                    unsafe {
+                        if let Ok((_cm, hmenu, _pidls)) = build_menu(*d, p) {
+                            let _ = DestroyMenu(hmenu);
+                        }
                     }
-                }
-            });
+                });
+            }
         }
     }
     // 확장 쪽에서 패닉이 나도 앱이 이유를 알 수 있게 표준 출력에도 남긴다.
@@ -85,6 +92,8 @@ pub fn run_shell_host() -> i32 {
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
 
+    // 메뉴를 고르지 않고 닫으면(`CLOSE`) 같은 프로세스가 다음 요청을 받는다. 확장 DLL 이 이미 올라 있어 두 번째부터 빠르다.
+    loop {
     // 미리 띄워 둔 호스트는 요청을 기다리다가 앱이 끝나면 `GO` 없이 입력이 닫힌다. 그때는 조용히 끝낸다.
     let mut dir: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
@@ -113,6 +122,7 @@ pub fn run_shell_host() -> i32 {
         println!("ERR\tCOM 을 초기화하지 못했습니다");
         return 1;
     }
+    ole_ready = true;
 
     let t0 = Instant::now();
     // SAFETY: 아래 함수들은 셸 COM 객체를 다루며, 포인터는 이 호출 안에서만 쓰고 짝을 맞춰 해제한다.
@@ -146,6 +156,7 @@ pub fn run_shell_host() -> i32 {
 
     // 앱이 고를 때까지 기다린다. 끊기거나 QUIT 이면 아무것도 실행하지 않는다.
     let mut chosen: Option<u32> = None;
+    let mut closed = false;
     for line in lines.by_ref() {
         let Ok(line) = line else { break };
         match line.split_once('\t') {
@@ -179,6 +190,10 @@ pub fn run_shell_host() -> i32 {
                     break;
                 }
             }
+            _ if line == "CLOSE" => {
+                closed = true;
+                break;
+            }
             _ if line == "QUIT" => break,
             _ => {}
         }
@@ -187,12 +202,20 @@ pub fn run_shell_host() -> i32 {
         // SAFETY: `cm` 는 메뉴를 만든 바로 그 객체이고, `id` 는 읽어 낸 번호다.
         unsafe { invoke(&cm, id) };
         pump_until_idle();
+        // SAFETY: 위에서 만든 메뉴를 한 번만 해제한다.
+        unsafe {
+            let _ = DestroyMenu(hmenu);
+        }
+        return 0;
     }
     // SAFETY: 위에서 만든 메뉴를 한 번만 해제한다.
     unsafe {
         let _ = DestroyMenu(hmenu);
     }
-    0
+    if !closed {
+        return 0;
+    }
+    }
 }
 
 /// `SHParseDisplayName` 으로 얻은 PIDL. 떨어질 때 해제한다.

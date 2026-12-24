@@ -208,6 +208,8 @@ struct Host {
     /// 응답 한 건을 읽는 동안 잡고 있어, 요청이 서로 섞이지 않는다.
     lines: Mutex<mpsc::Receiver<String>>,
     stderr: Mutex<mpsc::Receiver<String>>,
+    /// 메뉴를 닫아 호스트를 재활용할 때마다 올라간다. 지난 메뉴의 손잡이가 새 메뉴에 요청을 보내지 못하게 한다.
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Host {
@@ -252,6 +254,7 @@ impl Host {
             stdin: Mutex::new(Some(stdin)),
             lines: Mutex::new(rx),
             stderr: Mutex::new(err_rx),
+            epoch: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -376,15 +379,37 @@ fn take_warm() -> Option<Arc<Host>> {
 pub struct ShellMenu {
     pub items: Vec<ShellItem>,
     host: Arc<Host>,
+    epoch: u64,
+}
+
+impl Drop for ShellMenu {
+    /// 항목을 고르지 않고 닫았으면 호스트를 죽이지 않고 다음 우클릭에 다시 쓴다(확장이 이미 올라 있어 빠르다).
+    fn drop(&mut self) {
+        if !self.host.alive() {
+            return; // 항목을 실행해 호스트가 스스로 끝나는 중
+        }
+        self.host.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.host.send("CLOSE\n").is_err() {
+            return;
+        }
+        if let Ok(mut warm) = WARM.lock()
+            && !warm.as_ref().is_some_and(|h| h.alive())
+        {
+            *warm = Some(self.host.clone());
+        }
+    }
 }
 
 /// 하위 메뉴를 백그라운드에서 펼치려고 `ShellMenu` 의 호스트를 빌려 쓰는 손잡이.
 #[derive(Clone)]
-pub struct ShellHandle(Arc<Host>);
+pub struct ShellHandle(Arc<Host>, u64);
 
 impl ShellHandle {
     /// 하위 메뉴 줄의 번호(`ShellItem::id`)로 그 하위 메뉴의 항목을 읽는다. 블로킹이므로 백그라운드에서 부른다.
     pub fn expand(&self, token: u32) -> Result<Vec<ShellItem>, String> {
+        if self.0.epoch.load(std::sync::atomic::Ordering::SeqCst) != self.1 {
+            return Err("메뉴가 이미 닫혔습니다".into());
+        }
         self.0.query(&format!("EXPAND\t{token}\n"), &format!("하위 메뉴 {token}"))
     }
 }
@@ -404,17 +429,20 @@ impl ShellMenu {
         // 미리 띄운 호스트가 실패하면(응답 없음 제외) 새 호스트로 한 번 더 시도한다.
         if let Some(warm) = take_warm() {
             match warm.query(&request, "메뉴 열기(미리 띄운 호스트)") {
-                Ok(items) => return Ok(Self { items, host: warm }),
+                Ok(items) => {
+                    let epoch = warm.epoch.load(std::sync::atomic::Ordering::SeqCst);
+                    return Ok(Self { items, host: warm, epoch });
+                }
                 Err(e) => crate::append_log("shell.log", &format!("미리 띄운 호스트 실패, 새로 시도: {e}")),
             }
         }
         let host = Host::spawn(false)?;
         let items = host.query(&request, "메뉴 열기")?;
-        Ok(Self { items, host })
+        Ok(Self { items, host, epoch: 0 })
     }
 
     pub fn handle(&self) -> ShellHandle {
-        ShellHandle(self.host.clone())
+        ShellHandle(self.host.clone(), self.epoch)
     }
 
     /// 항목을 실행한다. 호스트는 명령이 끝날 때까지 스스로 살아 있다가 끝난다.
@@ -453,6 +481,7 @@ pub fn run_host() -> i32 {
 fn run_fake_host() -> i32 {
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
+    loop {
     let mut got_go = false;
     for line in lines.by_ref() {
         match line {
@@ -479,7 +508,8 @@ fn run_fake_host() -> i32 {
     };
     print!("{menu}");
     let _ = std::io::stdout().flush();
-    for line in lines.map_while(Result::ok) {
+    let mut again = false;
+    for line in lines.by_ref().map_while(Result::ok) {
         match line.split_once('\t') {
             Some(("INVOKE", id)) => {
                 if let Some(path) = std::env::var_os("TOPA_FAKE_SHELL_LOG") {
@@ -498,11 +528,18 @@ fn run_fake_host() -> i32 {
                 print!("{reply}");
                 let _ = std::io::stdout().flush();
             }
+            _ if line == "CLOSE" => {
+                again = true;
+                break;
+            }
             _ if line == "QUIT" => break,
             _ => {}
         }
     }
-    0
+    if !again {
+        return 0;
+    }
+    }
 }
 
 #[cfg(test)]
