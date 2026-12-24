@@ -43,6 +43,18 @@ use crate::shell_menu::{FLAG_CHECKED, FLAG_DISABLED, FLAG_SUBMENU, clean_label, 
 const ID_FIRST: u32 = 1;
 const ID_LAST: u32 = 0x7FFF;
 
+/// 사용자가 정한 하위 메뉴 지연(ms). 읽지 못하거나 터무니없으면 기본값.
+pub fn menu_show_delay_ms() -> u64 {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETMENUSHOWDELAY, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut v: u32 = 0;
+    // SAFETY: `SPI_GETMENUSHOWDELAY` 는 `u32` 하나를 쓴다.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETMENUSHOWDELAY, 0, Some(&mut v as *mut u32 as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    }
+    .is_ok();
+    if ok && v <= 4000 { u64::from(v) } else { crate::DEFAULT_MENU_SHOW_DELAY_MS }
+}
+
 /// 호스트 프로세스의 진입점. 종료 코드를 돌려준다.
 pub fn run_shell_host() -> i32 {
     // 미리 띄운 호스트(`--warm`)는 요청이 오기 전에 COM 을 켜고, 임시 폴더의 빈 곳 메뉴를 한 번 만들어 둔다.
