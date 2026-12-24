@@ -515,6 +515,8 @@ struct ShellState {
 const OWN_ROW: usize = usize::MAX;
 /// 하위 메뉴가 열려 있을 때 다른 줄에 들어와도 닫지 않고 기다리는 시간.
 const SHELL_CLOSE_DELAY_MS: u64 = 300;
+/// 하위 메뉴 줄에 머문 뒤 그 하위 메뉴가 열리기까지의 시간(ms).
+const SHELL_OPEN_DELAY_MS: u64 = 200;
 
 /// 마우스가 `level` 단계의 `n` 번째 줄에 들어왔을 때 열려 있는 하위 메뉴(`trail`)를 어떻게 할지.
 #[derive(Debug, PartialEq, Eq)]
@@ -2536,7 +2538,7 @@ impl TopaView {
     /// 하위 메뉴 줄에 마우스가 잠시 머물면 그 하위 메뉴로 들어간다.
     fn drill_shell_after_hover(&mut self, pos: usize, n: usize, cx: &mut Context<Self>) {
         let depth = self.shell.as_ref().map_or(0, |s| s.trail.len());
-        let delay = topa_platform::menu_show_delay_ms();
+        let delay = SHELL_OPEN_DELAY_MS;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(delay)).await;
             this.update(cx, |this, cx| {
