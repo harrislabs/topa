@@ -63,6 +63,8 @@ pub struct Settings {
     pub panes: Vec<PaneTabs>,
     /// 실행할 때 새 버전이 있는지 확인할지.
     pub check_updates: bool,
+    /// 우클릭 메뉴를 앱 창 밖(OS 팝업 창)으로 띄운다.
+    pub menu_outside: bool,
     /// 목록에서 감춘 열(`modified`, `kind`, `size`). 이름 열은 항상 보인다.
     pub hidden_columns: Vec<String>,
     /// 화면 언어. `system`(OS 설정을 따름), `ko`, `en` 중 하나.
@@ -94,6 +96,7 @@ impl Default for Settings {
             preset: "grid".into(),
             panes: Vec::new(),
             check_updates: true,
+            menu_outside: true,
             hidden_columns: Vec::new(),
             language: "system".into(),
             show_hidden: false,
@@ -147,6 +150,11 @@ impl Settings {
                         s.check_updates = v;
                     }
                 }
+                "menu_outside" => {
+                    if let Ok(v) = value.parse() {
+                        s.menu_outside = v;
+                    }
+                }
                 "hidden_columns" => {
                     s.hidden_columns =
                         value.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect();
@@ -181,6 +189,9 @@ impl Settings {
         out.push_str(&format!("language={}\n", self.language));
         if self.show_hidden {
             out.push_str("show_hidden=true\n");
+        }
+        if !self.menu_outside {
+            out.push_str("menu_outside=false\n");
         }
         if (self.zoom - 1.0).abs() > 0.001 {
             out.push_str(&format!("zoom={}\n", self.zoom));
@@ -251,6 +262,7 @@ mod tests {
                 PaneTabs::default(),
             ],
             check_updates: false,
+            menu_outside: false,
             hidden_columns: vec!["kind".into(), "size".into()],
             language: "en".into(),
             show_hidden: true,

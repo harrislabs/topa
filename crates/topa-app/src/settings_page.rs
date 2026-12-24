@@ -69,6 +69,7 @@ impl SettingsState {
 pub(super) enum Act {
     Language(&'static str),
     Updates,
+    MenuOutside,
     Sidebar,
     Hidden,
     ResetWidths,
@@ -142,6 +143,7 @@ impl TopaView {
         match act {
             Act::Language(v) => self.set_language(v, cx),
             Act::Updates => self.toggle_check_updates(cx),
+            Act::MenuOutside => self.toggle_menu_outside(cx),
             Act::Sidebar => self.toggle_sidebar(cx),
             Act::Hidden => self.toggle_hidden(cx),
             Act::ResetWidths => {
@@ -202,6 +204,7 @@ impl TopaView {
             ]),
         );
         add(General, tr("업데이트"), tr("시작할 때 새 버전 확인"), "", Control::Switch(self.check_updates, Act::Updates));
+        add(General, tr("우클릭 메뉴"), tr("메뉴를 앱 창 밖까지 표시"), tr("끄면 메뉴가 앱 창 안에서만 그려집니다."), Control::Switch(self.menu_outside, Act::MenuOutside));
         add(Appearance, tr("목록"), tr("목록 확대"), tr("Ctrl+휠, Ctrl+ +/-/0 과 같은 값입니다 (80%–180%)."), Control::Stepper(format!("{}%", (self.zoom * 100.0).round())));
         add(Appearance, tr("레이아웃"), tr("레이아웃"), tr("패널 배치를 바꿉니다. 열어 둔 탭은 최대한 유지됩니다."), Control::Presets);
         add(Appearance, tr("레이아웃"), tr("사이드바 접기"), "", Control::Switch(self.sidebar_collapsed, Act::Sidebar));
