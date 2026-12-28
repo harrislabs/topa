@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 topa-core.workspace = true
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

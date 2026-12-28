@@ -334,6 +334,8 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "시스템 설정 따름" => "Follow system",
         "시작할 때 새 버전 확인" => "Check for updates at startup",
         "우클릭 메뉴" => "Context menu",
+        "폴더 변경을 자동으로 반영" => "Update the list automatically",
+        "다른 프로그램에서 파일이 바뀌면 새로 고침 없이 목록을 갱신합니다." => "Refreshes the list when files change elsewhere, without pressing refresh.",
         "메뉴를 앱 창 밖까지 표시" => "Show menus outside the app window",
         "끄면 메뉴가 앱 창 안에서만 그려집니다." => "When off, menus are drawn only inside the app window.",
         "닫기" => "Close",

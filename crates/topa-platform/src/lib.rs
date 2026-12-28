@@ -13,6 +13,7 @@ pub mod secrets;
 pub mod settings;
 pub mod shell_menu;
 pub mod volumes;
+pub mod watch;
 #[cfg(windows)]
 pub mod windows;
 

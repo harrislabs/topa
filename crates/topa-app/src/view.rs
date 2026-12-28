@@ -330,6 +330,9 @@ pub struct TopaView {
     popup_uid: u64,
     popup_dead: HashSet<u64>,
     popup_want: Vec<menu_popup::PanelGeo>,
+    /// 보이는 로컬 폴더가 바뀌면 자동으로 다시 읽는다(`watch_tick`).
+    auto_refresh: bool,
+    watch: Option<WatchState>,
     main_window: Option<gpui::AnyWindowHandle>,
     /// 복사·잘라 두기로 담아 둔 항목(붙여넣기용).
     file_clip: Option<FileClip>,
@@ -447,6 +450,24 @@ fn rows_between(a: f32, b: f32, item_h: f32, rows: usize) -> Option<(usize, usiz
     let first = (lo.max(0.0) / item_h) as usize;
     let last = ((hi.min(total - 0.01)) / item_h) as usize;
     Some((first.min(rows - 1), last.min(rows - 1)))
+}
+
+/// 폴더 변경 감시 상태. 이벤트는 모아 두었다가 잠잠해지면(또는 오래 이어지면) 한 번에 처리한다.
+struct WatchState {
+    watcher: topa_platform::watch::DirWatcher,
+    rx: std::sync::mpsc::Receiver<PathBuf>,
+    /// 현재 감시 중인 (패널, 정규화한 폴더).
+    panes: Vec<(PaneId, PathBuf)>,
+    /// 감시를 건 원래 경로 목록(바뀌었는지 비교용).
+    raw: Vec<PathBuf>,
+    dirty: HashSet<PathBuf>,
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+/// 경로 비교용: 심볼릭 링크 표기 차이를 걷어 낸다(없는 경로는 그대로).
+fn norm_path(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// 패널 하나의 선택. `anchor` 는 Shift 로 범위를 잡을 때의 기준 행.
@@ -1092,6 +1113,8 @@ impl TopaView {
             popup_uid: 0,
             popup_dead: HashSet::new(),
             popup_want: Vec::new(),
+            auto_refresh: saved.auto_refresh,
+            watch: None,
             main_window: None,
             file_clip: None,
             closed_tabs: Vec::new(),
@@ -1127,6 +1150,15 @@ impl TopaView {
         };
         view.build_layout(preset, false, cx);
         view.restore_tabs(&saved.panes, cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                if this.update(cx, |this, cx| this.watch_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         if view.check_updates {
             view.check_for_update(cx);
         }
@@ -1283,6 +1315,73 @@ impl TopaView {
         self.layout.pane(id).map(|p| p.active_tab().location.clone())
     }
 
+    /// 150ms 마다 불린다: 감시 대상을 보이는 로컬 폴더에 맞추고, 모인 변경을 처리한다.
+    fn watch_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_refresh {
+            self.watch = None;
+            return;
+        }
+        let locals: Vec<(PaneId, PathBuf)> = self
+            .layout
+            .pane_ids()
+            .into_iter()
+            .filter_map(|id| self.pane_location(id).filter(|l| l.scheme() == "local").map(|l| (id, PathBuf::from(l.path()))))
+            .collect();
+        if self.watch.is_none() {
+            let Some((watcher, rx)) = topa_platform::watch::DirWatcher::new() else { return };
+            self.watch = Some(WatchState {
+                watcher,
+                rx,
+                panes: Vec::new(),
+                raw: Vec::new(),
+                dirty: HashSet::new(),
+                first: None,
+                last: None,
+            });
+        }
+        let Some(w) = self.watch.as_mut() else { return };
+        let raw: Vec<PathBuf> = locals.iter().map(|(_, p)| p.clone()).collect();
+        if raw != w.raw {
+            w.watcher.set(&raw);
+            w.panes = locals.iter().map(|(id, p)| (*id, norm_path(p))).collect();
+            w.raw = raw;
+        }
+        let now = Instant::now();
+        while let Ok(p) = w.rx.try_recv() {
+            // 변경된 항목의 폴더(폴더 자신이 바뀐 경우는 그 폴더)를 모은다.
+            let dir = if w.panes.iter().any(|(_, d)| *d == norm_path(&p)) { Some(p) } else { p.parent().map(Path::to_path_buf) };
+            if let Some(dir) = dir {
+                w.dirty.insert(norm_path(&dir));
+                w.first.get_or_insert(now);
+                w.last = Some(now);
+            }
+        }
+        let (Some(first), Some(last)) = (w.first, w.last) else { return };
+        // 300ms 동안 조용해지면 처리하고, 계속 바뀌어도 1초에는 한 번 처리한다.
+        if now.duration_since(last) < Duration::from_millis(300) && now.duration_since(first) < Duration::from_secs(1) {
+            return;
+        }
+        let dirty = std::mem::take(&mut w.dirty);
+        w.first = None;
+        w.last = None;
+        let targets: Vec<PaneId> = w.panes.iter().filter(|(_, d)| dirty.contains(d)).map(|(id, _)| *id).collect();
+        for id in targets {
+            self.load_with(id, true, cx);
+        }
+    }
+
+    /// 창이 다시 활성화될 때: 감시가 놓친 변화를 잡도록 보이는 로컬 폴더를 한 번 조용히 다시 읽는다.
+    pub fn reload_local_panes(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_refresh {
+            return;
+        }
+        for id in self.layout.pane_ids() {
+            if self.pane_location(id).is_some_and(|l| l.scheme() == "local") && matches!(self.data.get(&id), Some(PaneData::Ready(_))) {
+                self.load_with(id, true, cx);
+            }
+        }
+    }
+
     /// 패널의 현재 위치 목록을 백그라운드에서 읽어 온다. 읽는 동안 화면은 멈추지 않는다.
     fn load(&mut self, id: PaneId, cx: &mut Context<Self>) {
         self.load_with(id, false, cx);
@@ -1343,11 +1442,33 @@ impl TopaView {
                             }
                             None => list,
                         };
-                        // 선택해 둔 행이 목록 끝을 넘으면 걷어 낸다.
+                        // 선택은 이름으로 따라간다(항목이 생기거나 없어져도 같은 파일이 골라진 채 남는다).
+                        let old_names = match (this.selected.get(&id), this.data.get(&id)) {
+                            (Some(sel), Some(PaneData::Ready(old))) => {
+                                let name = |i: usize| old.get(i).map(|e| e.name.clone());
+                                Some((
+                                    sel.items.iter().filter_map(|&i| name(i)).collect::<Vec<_>>(),
+                                    name(sel.cursor),
+                                    name(sel.anchor),
+                                ))
+                            }
+                            _ => None,
+                        };
                         if let Some(sel) = this.selected.get_mut(&id) {
-                            sel.items.retain(|&i| i < list.len());
-                            sel.cursor = sel.cursor.min(list.len().saturating_sub(1));
-                            sel.anchor = sel.anchor.min(list.len().saturating_sub(1));
+                            match old_names {
+                                Some((items, cursor, anchor)) => {
+                                    let at = |n: &str| list.iter().position(|e| e.name == n);
+                                    let last = list.len().saturating_sub(1);
+                                    sel.items = items.iter().filter_map(|n| at(n)).collect();
+                                    sel.cursor = cursor.as_deref().and_then(at).unwrap_or(sel.cursor.min(last));
+                                    sel.anchor = anchor.as_deref().and_then(at).unwrap_or(sel.anchor.min(last));
+                                }
+                                None => {
+                                    sel.items.retain(|&i| i < list.len());
+                                    sel.cursor = sel.cursor.min(list.len().saturating_sub(1));
+                                    sel.anchor = sel.anchor.min(list.len().saturating_sub(1));
+                                }
+                            }
                         }
                         // 상위로 올라오거나 뒤로 왔을 때 기억해 둔 항목을 고르고 그 자리로 스크롤한다.
                         if let Some(at) = this.pending_select.remove(&id).and_then(|n| list.iter().position(|e| e.name == n)) {
@@ -3946,6 +4067,12 @@ impl TopaView {
         cx.notify();
     }
 
+    fn toggle_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        self.auto_refresh = !self.auto_refresh;
+        self.persist();
+        cx.notify();
+    }
+
     fn toggle_check_updates(&mut self, cx: &mut Context<Self>) {
         self.check_updates = !self.check_updates;
         self.persist();
@@ -3981,6 +4108,7 @@ impl TopaView {
                 .collect(),
             check_updates: self.check_updates,
             menu_outside: self.menu_outside,
+            auto_refresh: self.auto_refresh,
             language: self.language.clone(),
             hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,

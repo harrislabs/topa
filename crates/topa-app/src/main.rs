@@ -43,7 +43,13 @@ fn main() {
                 cx.new(|cx| {
                     let view = view::TopaView::new(theme::Theme::from_env(), cx);
                     // 창이 활성·비활성이 될 때 다시 그려 포커스 강조를 켜고 끈다.
-                    cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
+                    cx.observe_window_activation(window, |this, window, cx| {
+                        if window.is_window_active() {
+                            this.reload_local_panes(cx);
+                        }
+                        cx.notify();
+                    })
+                    .detach();
                     view
                 })
             },

@@ -65,6 +65,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// 우클릭 메뉴를 앱 창 밖(OS 팝업 창)으로 띄운다.
     pub menu_outside: bool,
+    /// 보이는 폴더가 바뀌면 자동으로 다시 읽는다.
+    pub auto_refresh: bool,
     /// 목록에서 감춘 열(`modified`, `kind`, `size`). 이름 열은 항상 보인다.
     pub hidden_columns: Vec<String>,
     /// 화면 언어. `system`(OS 설정을 따름), `ko`, `en` 중 하나.
@@ -97,6 +99,7 @@ impl Default for Settings {
             panes: Vec::new(),
             check_updates: true,
             menu_outside: true,
+            auto_refresh: true,
             hidden_columns: Vec::new(),
             language: "system".into(),
             show_hidden: false,
@@ -155,6 +158,11 @@ impl Settings {
                         s.menu_outside = v;
                     }
                 }
+                "auto_refresh" => {
+                    if let Ok(v) = value.parse() {
+                        s.auto_refresh = v;
+                    }
+                }
                 "hidden_columns" => {
                     s.hidden_columns =
                         value.split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect();
@@ -192,6 +200,9 @@ impl Settings {
         }
         if !self.menu_outside {
             out.push_str("menu_outside=false\n");
+        }
+        if !self.auto_refresh {
+            out.push_str("auto_refresh=false\n");
         }
         if (self.zoom - 1.0).abs() > 0.001 {
             out.push_str(&format!("zoom={}\n", self.zoom));
@@ -263,6 +274,7 @@ mod tests {
             ],
             check_updates: false,
             menu_outside: false,
+            auto_refresh: false,
             hidden_columns: vec!["kind".into(), "size".into()],
             language: "en".into(),
             show_hidden: true,
