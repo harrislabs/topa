@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 
 /// 메뉴를 읽는 데 기다리는 최대 시간. 넘으면 호스트를 죽이고 포기한다.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// 호스트가 한 번의 읽기에 쓸 수 있는 시간의 상한(감시자). 앱의 응답 대기(`QUERY_TIMEOUT`)보다 길어야
+/// 멈춤 판정은 앱 한 곳에서만 하고, 읽는 도중 호스트가 스스로 죽는 일이 없다.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const HOST_BUDGET: Duration = Duration::from_secs(30);
 
 /// 메뉴 읽기가 시간 안에 끝나지 않았을 때의 오류 문장.
 pub const TIMEOUT_MSG: &str = "셸 메뉴가 10초 안에 준비되지 않아 취소했습니다";
@@ -413,6 +417,7 @@ impl Host {
                 }
             }
         }
+        crate::crash::crumb("호스트 응답 END");
         let idle = self.last_done.lock().ok().and_then(|l| *l).map(|t| format!("직전 요청 후 {}초", started.saturating_duration_since(t).as_secs()));
         crate::append_log(
             "shell.log",
@@ -426,8 +431,12 @@ impl Host {
         if let Ok(mut l) = self.last_done.lock() {
             *l = Some(Instant::now());
         }
+        crate::crash::crumb("파싱 시작");
         match parse_menu(lines) {
-            Ok(items) => Ok(items),
+            Ok(items) => {
+                crate::crash::crumb("파싱 끝");
+                Ok(items)
+            }
             Err(e) => {
                 drop(rx);
                 self.kill();
@@ -615,6 +624,11 @@ impl ShellMenu {
     /// 호스트에 `paths` 의 메뉴를 묻는다(최상위 항목만, 하위 메뉴는 `expand` 로).
     /// `paths` 가 비면 `dir` 폴더의 빈 곳 메뉴. 블로킹이므로 백그라운드에서 부른다.
     pub fn open(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
+        // 읽는 도중 패닉이 나도 결과를 기다리는 화면까지 같이 죽지 않게 오류로 바꾼다.
+        guard_panic(|| Self::open_inner(dir, paths))
+    }
+
+    fn open_inner(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
         let _busy = RealGuard::new();
         let key = prefetch_key(dir, paths);
         if let Some(slot) = claim_prefetch(&key) {
@@ -724,7 +738,12 @@ impl ShellMenu {
                         }
                     }
                 }
-                crate::shell_cache::save_menu(&kind, &menu.items, &avoid);
+                crate::crash::crumb("저장 시작");
+                let items = menu.items.clone();
+                let k = kind.clone();
+                // 저장이 실패(패닉)해도 메뉴 표시는 막지 않는다.
+                let _ = std::panic::catch_unwind(move || crate::shell_cache::save_menu(&k, &items, &avoid));
+                crate::crash::crumb("저장 끝");
             }
             Err(e) if e == TIMEOUT_MSG => crate::shell_cache::mark_stuck(&kind),
             Err(_) => {}
@@ -773,6 +792,17 @@ impl ShellMenu {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
+        }
+    }
+}
+
+/// 읽기 작업 중 패닉을 오류로 바꾼다(기록은 `crash.log`).
+fn guard_panic<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::append_log("crash.log", &format!("탐색기 메뉴 읽기 중 패닉(오류로 바꿈) | 직전: {}", crate::crash::recent()));
+            Err("탐색기 메뉴를 읽다 오류가 났습니다. 다시 우클릭해 보세요.".into())
         }
     }
 }
@@ -865,6 +895,19 @@ fn run_fake_host() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn host_budget_outlasts_the_app_timeout() {
+        assert!(HOST_BUDGET > QUERY_TIMEOUT);
+    }
+
+    #[test]
+    fn a_panic_while_reading_becomes_an_error() {
+        let r: Result<u8, String> = guard_panic(|| panic!("boom"));
+        assert!(r.is_err());
+        let ok: Result<u8, String> = guard_panic(|| Ok(3));
+        assert_eq!(ok, Ok(3));
+    }
+
     /// 셸 확장은 탐색기가 부르는 경로(`IShellFolder`/`IContextMenu`)로만 부른다. 확장을 직접 만들거나 등록 정보를
     /// 뒤져 부르는 코드는 v0.9.19 에서 서드파티 확장을 망가뜨린 일이 있어 다시 들이지 않는다.
     #[test]

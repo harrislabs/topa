@@ -1165,7 +1165,7 @@ impl TopaView {
             default_cols: ShowCols::from_hidden(&saved.hidden_columns),
             notice: MENU_RECOVERY
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
-                .then(|| tr("지난 우클릭 중 앱이 멈춰서 안전한 방식으로 바꿨습니다. 설정에서 다시 켤 수 있습니다").to_string()),
+                .then(|| tr("지난 우클릭 중 앱이 멈추거나 종료되어 안전한 방식(창 안에서 그리기)으로 바꿨습니다. 설정에서 다시 켤 수 있습니다").to_string()),
             path_edit: None,
             filter: None,
             unfiltered: HashMap::new(),

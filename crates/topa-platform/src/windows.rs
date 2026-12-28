@@ -291,9 +291,9 @@ fn warm_probe(ext: &str) {
 // ---- 감시자와 작업 묶음 ----
 
 /// 메뉴 한 번을 만드는 데 줄 수 있는 시간. 앱 쪽 제한(10초)보다 조금 짧게, 앱이 없어도 호스트가 스스로 끝나게 한다.
-const QUERY_BUDGET: Duration = Duration::from_secs(9);
+const QUERY_BUDGET: Duration = crate::shell_menu::HOST_BUDGET;
 /// 데우기 한 번에 줄 수 있는 시간.
-const WARM_BUDGET: Duration = Duration::from_secs(20);
+const WARM_BUDGET: Duration = crate::shell_menu::HOST_BUDGET;
 
 static HOST_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 /// 지금 하는 일의 마감(호스트가 뜬 뒤 ms). 0 이면 쉬는 중.
