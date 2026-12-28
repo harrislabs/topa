@@ -333,6 +333,14 @@ pub struct TopaView {
     /// 보이는 로컬 폴더가 바뀌면 자동으로 다시 읽는다(`watch_tick`).
     auto_refresh: bool,
     watch: Option<WatchState>,
+    /// 우클릭 전에 탐색기 메뉴를 미리 읽어 둔다.
+    shell_prefetch: bool,
+    /// 마우스가 올라가 있는 목록 행(패널, 번호).
+    hover_row: Option<(PaneId, usize)>,
+    /// 미리 읽으려는 대상과 그 대상이 바뀐 시각, 이미 요청했는지.
+    pf_want: Option<(String, Vec<PathBuf>)>,
+    pf_since: Instant,
+    pf_done: bool,
     main_window: Option<gpui::AnyWindowHandle>,
     /// 복사·잘라 두기로 담아 둔 항목(붙여넣기용).
     file_clip: Option<FileClip>,
@@ -1115,6 +1123,11 @@ impl TopaView {
             popup_want: Vec::new(),
             auto_refresh: saved.auto_refresh,
             watch: None,
+            shell_prefetch: saved.shell_prefetch,
+            hover_row: None,
+            pf_want: None,
+            pf_since: Instant::now(),
+            pf_done: false,
             main_window: None,
             file_clip: None,
             closed_tabs: Vec::new(),
@@ -1153,7 +1166,12 @@ impl TopaView {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(150)).await;
-                if this.update(cx, |this, cx| this.watch_tick(cx)).is_err() {
+                if this.update(cx, |this, cx| {
+                    this.watch_tick(cx);
+                    this.prefetch_tick();
+                })
+                .is_err()
+                {
                     break;
                 }
             }
@@ -1313,6 +1331,55 @@ impl TopaView {
 
     fn pane_location(&self, id: PaneId) -> Option<Location> {
         self.layout.pane(id).map(|p| p.active_tab().location.clone())
+    }
+
+    /// 150ms 마다 불린다: 우클릭할 만한 대상(마우스가 올라간 행, 없으면 선택, 그것도 없으면 현재 폴더)이
+    /// 한 틱 이상 그대로면 그 대상의 탐색기 메뉴를 미리 읽어 둔다. 우클릭 때 바로 쓴다.
+    fn prefetch_tick(&mut self) {
+        use topa_platform::shell_menu::ShellMenu;
+        let enabled = self.shell_prefetch
+            && topa_platform::shell_menu::supported()
+            && self.window_active
+            && self.menu.is_none()
+            && self.transfer.is_none();
+        if !enabled {
+            self.pf_want = None;
+            return;
+        }
+        let pane = self.hover_row.map(|(p, _)| p).unwrap_or_else(|| self.layout.focus());
+        let want = self.prefetch_target(pane);
+        if want != self.pf_want {
+            self.pf_want = want;
+            self.pf_since = Instant::now();
+            self.pf_done = false;
+            return;
+        }
+        if self.pf_done || self.pf_since.elapsed() < Duration::from_millis(140) {
+            return;
+        }
+        self.pf_done = true;
+        if let Some((dir, paths)) = self.pf_want.clone() {
+            std::thread::spawn(move || ShellMenu::prefetch(&dir, &paths));
+        }
+    }
+
+    /// 지금 우클릭하면 읽게 될 대상. 로컬 폴더가 아니거나 목록이 아직 없으면 `None`.
+    fn prefetch_target(&self, pane: PaneId) -> Option<(String, Vec<PathBuf>)> {
+        let dir = self.pane_location(pane).filter(|l| l.scheme() == "local")?;
+        let Some(PaneData::Ready(list)) = self.data.get(&pane) else { return None };
+        let path_of = |e: &Entry| PathBuf::from(dir.join(&e.name).path());
+        let selected = self.selected.get(&pane);
+        let paths: Vec<PathBuf> = match self.hover_row.filter(|(p, _)| *p == pane) {
+            Some((_, i)) if selected.is_some_and(|s| s.items.contains(&i)) => {
+                selected.map(|s| s.items.iter().filter_map(|&k| list.get(k)).map(path_of).collect()).unwrap_or_default()
+            }
+            Some((_, i)) => list.get(i).map(path_of).into_iter().collect(),
+            None if self.layout.focus() == pane => {
+                selected.map(|s| s.items.iter().filter_map(|&k| list.get(k)).map(path_of).collect()).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        Some((dir.path().to_string(), paths))
     }
 
     /// 150ms 마다 불린다: 감시 대상을 보이는 로컬 폴더에 맞추고, 모인 변경을 처리한다.
@@ -1476,6 +1543,17 @@ impl TopaView {
                             if let Some(h) = this.scrolls.get(&id) {
                                 h.scroll_to_item(at, ScrollStrategy::Center);
                             }
+                        }
+                        // 폴더 내용이 달라졌으면 미리 읽어 둔 메뉴는 낡았다.
+                        let changed = match this.data.get(&id) {
+                            Some(PaneData::Ready(old)) => {
+                                old.len() != list.len() || old.iter().zip(list.iter()).any(|(a, b)| a.name != b.name)
+                            }
+                            _ => true,
+                        };
+                        if changed {
+                            topa_platform::shell_menu::discard_prefetch();
+                            this.pf_done = false;
                         }
                         PaneData::Ready(Arc::new(list))
                     }
@@ -2373,6 +2451,8 @@ impl TopaView {
     fn close_menu(&mut self) {
         self.menu = None;
         self.shell = None;
+        // 쓰고 난 호스트가 돌아오면 같은 대상을 다시 미리 읽을 수 있게 한다.
+        self.pf_done = false;
     }
 
     /// "추가 옵션 보기": 선택한 항목(없으면 폴더의 빈 곳)의 탐색기 메뉴를 백그라운드에서 읽어 온다.
@@ -2388,6 +2468,17 @@ impl TopaView {
         let paths: Vec<PathBuf> =
             self.selected_entries(pane).iter().map(|e| PathBuf::from(dir.join(&e.name).path())).collect();
         let dir = dir.path().to_string();
+        // 미리 읽어 둔 메뉴가 있으면 처음부터 완성된 모습으로 연다.
+        if self.shell_prefetch
+            && let Some(mut menu) = topa_platform::shell_menu::ShellMenu::take_prefetched(&dir, &paths)
+        {
+            menu.items = topa_platform::shell_menu::prune(&menu.items, SHELL_HIDE_VERBS);
+            self.shell = Some(ShellState { handle: Some(menu.handle()), menu: Some(menu), ..Default::default() });
+            self.shell_gen += 1;
+            topa_platform::append_log("shell.log", "우클릭 → 탐색기 항목 도착: 0ms(미리 읽음)");
+            cx.notify();
+            return;
+        }
         // 우클릭 메뉴는 바로 보여 주고, 탐색기 항목은 읽는 대로 아래에 이어 붙인다.
         self.shell = Some(ShellState::default());
         self.shell_gen += 1;
@@ -4067,6 +4158,15 @@ impl TopaView {
         cx.notify();
     }
 
+    fn toggle_shell_prefetch(&mut self, cx: &mut Context<Self>) {
+        self.shell_prefetch = !self.shell_prefetch;
+        if !self.shell_prefetch {
+            topa_platform::shell_menu::discard_prefetch();
+        }
+        self.persist();
+        cx.notify();
+    }
+
     fn toggle_auto_refresh(&mut self, cx: &mut Context<Self>) {
         self.auto_refresh = !self.auto_refresh;
         self.persist();
@@ -4109,6 +4209,7 @@ impl TopaView {
             check_updates: self.check_updates,
             menu_outside: self.menu_outside,
             auto_refresh: self.auto_refresh,
+            shell_prefetch: self.shell_prefetch,
             language: self.language.clone(),
             hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,
@@ -5078,6 +5179,13 @@ impl TopaView {
                             }))
                     })
                     .when(!sel, |d| d.hover(|d| d.bg(Rgba { a: 0.6, ..t.sel_inactive })))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
+                        if *hovered {
+                            this.hover_row = Some((id, i));
+                        } else if this.hover_row == Some((id, i)) {
+                            this.hover_row = None;
+                        }
+                    }))
                     .relative()
                     .when(ring == Some(i), |d| {
                         d.child(div().absolute().top_0().left_0().size_full().border_1().border_color(if sel && active { rgb(0xffffff) } else { t.accent }))

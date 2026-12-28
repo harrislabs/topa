@@ -75,7 +75,7 @@ pub fn run_shell_host() -> i32 {
                 let _ = std::panic::catch_unwind(|| {
                     // SAFETY: 만든 메뉴는 바로 해제한다.
                     unsafe {
-                        if let Ok((_cm, hmenu, _pidls)) = build_menu(*d, p) {
+                        if let Ok((_cm, hmenu, _pidls)) = build_menu(*d, p, &mut Vec::new()) {
                             let _ = DestroyMenu(hmenu);
                         }
                     }
@@ -126,7 +126,8 @@ pub fn run_shell_host() -> i32 {
 
     let t0 = Instant::now();
     // SAFETY: 아래 함수들은 셸 COM 객체를 다루며, 포인터는 이 호출 안에서만 쓰고 짝을 맞춰 해제한다.
-    let query = unsafe { build_menu(dir.as_deref(), &paths) };
+    let mut steps: Vec<(&'static str, u128)> = Vec::new();
+    let query = unsafe { build_menu(dir.as_deref(), &paths, &mut steps) };
     let (cm, hmenu, _pidls) = match query {
         Ok(v) => v,
         Err(e) => {
@@ -144,6 +145,9 @@ pub fn run_shell_host() -> i32 {
     unsafe { read_menu(hmenu, &cm, &mut subs, &mut out) };
     let t_read = t0.elapsed() - t_query;
     out.push_str(&format!("T\t메뉴 만들기(확장 로드 포함)\t{}\n", t_query.as_millis()));
+    for (name, ms) in &steps {
+        out.push_str(&format!("T\t  └ {name}\t{ms}\n"));
+    }
     out.push_str(&format!("T\t최상위 항목 읽기\t{}\n", t_read.as_millis()));
     out.push_str("END\n");
     {
@@ -445,7 +449,12 @@ unsafe fn find_child_by_enum(folder: &IShellFolder, name: &str) -> Option<Pidl> 
 }
 
 /// 선택한 항목들(또는 폴더의 빈 곳)의 `IContextMenu` 를 얻어 메뉴를 채운다.
-unsafe fn build_menu(dir: Option<&str>, paths: &[String]) -> Result<(IContextMenu, HMENU, Vec<Pidl>), String> {
+unsafe fn build_menu(
+    dir: Option<&str>,
+    paths: &[String],
+    steps: &mut Vec<(&'static str, u128)>,
+) -> Result<(IContextMenu, HMENU, Vec<Pidl>), String> {
+    let t = Instant::now();
     let mut keep: Vec<Pidl> = Vec::new();
     let cm: IContextMenu = if paths.is_empty() {
         let dir = dir.ok_or("폴더가 지정되지 않았습니다")?;
@@ -481,6 +490,8 @@ unsafe fn build_menu(dir: Option<&str>, paths: &[String]) -> Result<(IContextMen
         keep = full;
         cm
     };
+    steps.push(("경로 해석·셸 객체 얻기", t.elapsed().as_millis()));
+    let t = Instant::now();
     // SAFETY: 빈 팝업 메뉴를 만들고 확장이 항목을 채우게 한다. 화면에는 띄우지 않는다.
     let hmenu = unsafe { CreatePopupMenu() }.map_err(|e| format!("메뉴를 만들지 못했습니다: {e}"))?;
     let shift = false;
@@ -488,6 +499,7 @@ unsafe fn build_menu(dir: Option<&str>, paths: &[String]) -> Result<(IContextMen
     unsafe { cm.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, flags) }
         .ok()
         .map_err(|e| format!("메뉴 항목을 채우지 못했습니다: {e}"))?;
+    steps.push(("항목 채우기(QueryContextMenu)", t.elapsed().as_millis()));
     Ok((cm, hmenu, keep))
 }
 

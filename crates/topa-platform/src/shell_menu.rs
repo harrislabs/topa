@@ -15,8 +15,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 /// 메뉴를 읽는 데 기다리는 최대 시간. 넘으면 호스트를 죽이고 포기한다.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -363,6 +363,7 @@ pub fn prewarm() {
 
 /// 앱을 끝낼 때: 미리 띄운 호스트를 거둔다(떨어지면서 `QUIT` 을 보낸다).
 pub fn shutdown() {
+    discard_prefetch();
     if let Ok(mut warm) = WARM.lock() {
         *warm = None;
     }
@@ -373,6 +374,42 @@ fn take_warm() -> Option<Arc<Host>> {
     let warm = WARM.lock().ok().and_then(|mut w| w.take()).filter(|h| h.alive());
     prewarm();
     warm
+}
+
+/// 미리 읽은 메뉴를 얼마나 믿을지. 확장이 만든 항목은 시간이 지나면 낡을 수 있다.
+const PREFETCH_TTL: Duration = Duration::from_secs(20);
+
+type PrefetchSlot = Arc<(Mutex<Option<Result<ShellMenu, String>>>, Condvar)>;
+
+struct PrefetchEntry {
+    key: String,
+    at: Instant,
+    slot: PrefetchSlot,
+}
+
+/// 우클릭 전에 미리 읽어 둔 메뉴 하나. 떨어지면(`ShellMenu::drop`) 호스트를 돌려놓는다.
+static PREFETCH: Mutex<Option<PrefetchEntry>> = Mutex::new(None);
+
+/// 대상(폴더 빈 곳 또는 항목 목록)을 가리키는 키. 항목 순서는 상관없다.
+fn prefetch_key(dir: &str, paths: &[PathBuf]) -> String {
+    if paths.is_empty() {
+        return format!("D\t{}", clean_label(dir));
+    }
+    let mut all: Vec<String> = paths.iter().map(|p| clean_label(&p.to_string_lossy())).collect();
+    all.sort();
+    format!("P\t{}", all.join("\t"))
+}
+
+/// 같은 키의 신선한 미리 읽기가 있으면 그 칸을 꺼낸다. 다른 것이거나 낡았으면 버린다.
+fn claim_prefetch(key: &str) -> Option<PrefetchSlot> {
+    let entry = PREFETCH.lock().ok()?.take()?;
+    (entry.key == key && entry.at.elapsed() <= PREFETCH_TTL).then_some(entry.slot)
+}
+
+/// 미리 읽은 메뉴를 버린다(폴더 내용이 바뀌었을 때, 앱을 끝낼 때).
+pub fn discard_prefetch() {
+    let old = PREFETCH.lock().ok().and_then(|mut g| g.take());
+    drop(old);
 }
 
 /// 읽어 둔 셸 메뉴. 호스트 프로세스가 같은 메뉴 객체를 쥐고 기다리므로, 항목을 고르거나 버릴 때까지 산다.
@@ -418,6 +455,92 @@ impl ShellMenu {
     /// 호스트에 `paths` 의 메뉴를 묻는다(최상위 항목만, 하위 메뉴는 `expand` 로).
     /// `paths` 가 비면 `dir` 폴더의 빈 곳 메뉴. 블로킹이므로 백그라운드에서 부른다.
     pub fn open(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
+        let key = prefetch_key(dir, paths);
+        if let Some(slot) = claim_prefetch(&key) {
+            let started = Instant::now();
+            // 진행 중이면 끝날 때까지 기다린다(처음부터 새로 읽는 것보다 빠르다).
+            let (lock, cv) = &*slot;
+            let mut guard = lock.lock().map_err(|_| "미리 읽기 상태가 잠겼습니다")?;
+            while guard.is_none() {
+                let left = QUERY_TIMEOUT.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                guard = cv.wait_timeout(guard, left).map_err(|_| "미리 읽기 상태가 잠겼습니다")?.0;
+            }
+            match guard.take() {
+                Some(Ok(menu)) => {
+                    crate::append_log("shell.log", &format!("미리 읽은 메뉴 사용(기다린 시간 {}ms)", started.elapsed().as_millis()));
+                    return Ok(menu);
+                }
+                Some(Err(e)) => crate::append_log("shell.log", &format!("미리 읽기 실패, 새로 시도: {e}")),
+                None => crate::append_log("shell.log", "미리 읽기가 끝나지 않아 새로 시도"),
+            }
+        }
+        Self::open_uncached(dir, paths)
+    }
+
+    /// 기다리지 않고, 이미 다 읽어 둔 같은 대상의 메뉴가 있으면 꺼낸다(우클릭 순간 화면 스레드에서 쓴다).
+    pub fn take_prefetched(dir: &str, paths: &[PathBuf]) -> Option<Self> {
+        let key = prefetch_key(dir, paths);
+        let mut guard = PREFETCH.lock().ok()?;
+        let entry = guard.as_ref()?;
+        if entry.key != key || entry.at.elapsed() > PREFETCH_TTL {
+            return None;
+        }
+        let ready = {
+            let mut slot = entry.slot.0.lock().ok()?;
+            match slot.take() {
+                Some(Ok(menu)) => Some(menu),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        };
+        let age = entry.at.elapsed().as_millis();
+        if ready.is_some() {
+            *guard = None;
+            crate::append_log("shell.log", &format!("미리 읽은 메뉴 사용({age}ms 전에 읽음)"));
+        }
+        ready
+    }
+
+    /// 우클릭 전에 미리 읽어 둔다. 같은 대상이 이미 있으면 그대로 두고, 여유 호스트가 없으면 건너뛴다.
+    pub fn prefetch(dir: &str, paths: &[PathBuf]) {
+        if !supported() {
+            return;
+        }
+        let key = prefetch_key(dir, paths);
+        let old = {
+            let Ok(mut guard) = PREFETCH.lock() else { return };
+            if guard.as_ref().is_some_and(|e| e.key == key && e.at.elapsed() <= PREFETCH_TTL) {
+                return;
+            }
+            guard.take()
+        };
+        // 낡거나 다른 대상의 것은 버린다(떨어지면서 호스트를 돌려놓아 아래에서 다시 쓸 수 있다).
+        drop(old);
+        // 우클릭 경로를 방해하지 않도록, 지금 쉬고 있는 호스트가 있을 때만 한다.
+        if !WARM.lock().ok().is_some_and(|w| w.as_ref().is_some_and(|h| h.alive())) {
+            return;
+        }
+        let slot: PrefetchSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let Ok(mut guard) = PREFETCH.lock() else { return };
+        *guard = Some(PrefetchEntry { key, at: Instant::now(), slot: slot.clone() });
+        drop(guard);
+        let (dir, paths) = (dir.to_string(), paths.to_vec());
+        std::thread::spawn(move || {
+            let result = Self::open_uncached(&dir, &paths);
+            let (lock, cv) = &*slot;
+            if let Ok(mut s) = lock.lock() {
+                *s = Some(result);
+            }
+            cv.notify_all();
+        });
+    }
+
+    fn open_uncached(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
         let mut request = String::new();
         if paths.is_empty() {
             request.push_str(&format!("DIR\t{}\n", clean_label(dir)));
@@ -496,6 +619,10 @@ fn run_fake_host() -> i32 {
     }
     if !got_go {
         return 0;
+    }
+    // 느린 확장을 흉내 내려고 응답 전에 기다릴 수 있다.
+    if let Some(ms) = std::env::var("TOPA_FAKE_SHELL_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(Duration::from_millis(ms));
     }
     let menu = "M\t1\t0\t0\topen\t열기\nM\t2\t0\t0\topenas\t연결 프로그램 선택…\nS\t0\nM\t13\t0\t0\tcut\t잘라내기\nM\t14\t0\t0\tcopy\t복사\nS\t0\nM\t0\t0\t4\t\t보내기\nM\t3\t0\t0\t\t압축 풀기\nM\t4\t0\t2\t\t항상 이 앱으로 열기\nS\t0\nM\t15\t0\t0\tdelete\t삭제\nM\t9\t0\t0\tproperties\t속성\nEND\n";
     // 항목이 아주 많을 때의 모양을 시험하려고 늘릴 수 있다.
@@ -640,6 +767,16 @@ mod tests {
         assert_eq!(normalize_path("\\\\?\\C:\\x"), "C:\\x");
         assert_eq!(normalize_path("/C:/x"), "C:\\x");
         assert_eq!(normalize_path("\\\\server\\share"), "\\\\server\\share");
+    }
+
+    #[test]
+    fn prefetch_key_ignores_order_and_separates_kinds() {
+        use std::path::PathBuf;
+        let a = [PathBuf::from("/x/a"), PathBuf::from("/x/b")];
+        let b = [PathBuf::from("/x/b"), PathBuf::from("/x/a")];
+        assert_eq!(super::prefetch_key("/x", &a), super::prefetch_key("/x", &b));
+        assert_ne!(super::prefetch_key("/x", &[]), super::prefetch_key("/x", &a));
+        assert_ne!(super::prefetch_key("/x", &[]), super::prefetch_key("/y", &[]));
     }
 
     #[test]
