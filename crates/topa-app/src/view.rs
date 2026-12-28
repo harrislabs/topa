@@ -4332,8 +4332,6 @@ impl TopaView {
             auto_refresh: self.auto_refresh,
             shell_prefetch: self.shell_prefetch,
             shell_recall: self.shell_recall,
-            // 설정 화면에 없는 숨은 스위치는 파일에 있던 값을 그대로 둔다.
-            shell_parallel_warm: Settings::load().shell_parallel_warm,
             language: self.language.clone(),
             hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,

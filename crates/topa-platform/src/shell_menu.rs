@@ -229,9 +229,6 @@ impl Host {
             cmd.arg("--warm");
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if !crate::settings::Settings::load().shell_parallel_warm {
-            cmd.env("TOPA_NO_PARALLEL_WARM", "1");
-        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
