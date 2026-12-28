@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 /// 메뉴를 읽는 데 기다리는 최대 시간. 넘으면 호스트를 죽이고 포기한다.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 메뉴 읽기가 시간 안에 끝나지 않았을 때의 오류 문장.
+pub const TIMEOUT_MSG: &str = "셸 메뉴가 10초 안에 준비되지 않아 취소했습니다";
+
 pub const FLAG_DISABLED: u32 = 1;
 pub const FLAG_CHECKED: u32 = 2;
 pub const FLAG_SUBMENU: u32 = 4;
@@ -212,6 +215,9 @@ struct Host {
     epoch: std::sync::atomic::AtomicU64,
     /// 이 호스트에 미리 데우라고 알린 파일 종류(확장자).
     warmed: Mutex<std::collections::HashSet<String>>,
+    /// 호스트를 띄운 시각과 마지막 요청을 마친 시각(느린 읽기가 유휴 뒤 첫 요청인지 가리려는 진단용).
+    born: Instant,
+    last_done: Mutex<Option<Instant>>,
 }
 
 impl Host {
@@ -258,6 +264,8 @@ impl Host {
             stderr: Mutex::new(err_rx),
             epoch: std::sync::atomic::AtomicU64::new(0),
             warmed: Mutex::new(std::collections::HashSet::new()),
+            born: Instant::now(),
+            last_done: Mutex::new(None),
         }))
     }
 
@@ -302,11 +310,23 @@ impl Host {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     drop(rx);
                     self.kill();
-                    return Err("셸 메뉴가 10초 안에 준비되지 않아 취소했습니다".into());
+                    return Err(TIMEOUT_MSG.into());
                 }
             }
         }
-        crate::append_log("shell.log", &format!("{what}: 전체 {}ms", started.elapsed().as_millis()));
+        let idle = self.last_done.lock().ok().and_then(|l| *l).map(|t| format!("직전 요청 후 {}초", started.saturating_duration_since(t).as_secs()));
+        crate::append_log(
+            "shell.log",
+            &format!(
+                "{what}: 전체 {}ms (호스트 나이 {}초, {})",
+                started.elapsed().as_millis(),
+                started.saturating_duration_since(self.born).as_secs(),
+                idle.unwrap_or_else(|| "이 호스트의 첫 요청".into())
+            ),
+        );
+        if let Ok(mut l) = self.last_done.lock() {
+            *l = Some(Instant::now());
+        }
         match parse_menu(lines) {
             Ok(items) => Ok(items),
             Err(e) => {
@@ -356,10 +376,18 @@ pub fn prewarm() {
             return;
         }
         let Ok(host) = Host::spawn(true) else { return };
-        if let Ok(mut warm) = WARM.lock() {
-            if !warm.as_ref().is_some_and(|h| h.alive()) {
+        let stored = WARM.lock().is_ok_and(|mut warm| {
+            let free = !warm.as_ref().is_some_and(|h| h.alive());
+            if free {
                 *warm = Some(host);
             }
+            free
+        });
+        // 새 호스트는 사용자가 최근 우클릭한 종류부터 확장을 올려 둔다(그 종류의 첫 우클릭이 느리지 않게).
+        if stored {
+            let kinds: Vec<String> =
+                crate::shell_cache::warm_kinds().iter().map(|k| k.trim_start_matches('.').to_string()).collect();
+            warm_hint(&kinds);
         }
     });
 }
@@ -559,7 +587,30 @@ impl ShellMenu {
         });
     }
 
+    /// 호스트에서 읽고, 결과를 종류별 저장본에 남긴다(다음 우클릭에서 먼저 보이려고). 시간 초과는 그 종류를 멈춤으로 표시한다.
     fn open_uncached(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
+        let result = Self::open_read(dir, paths);
+        let kind = crate::shell_cache::kind_of(paths);
+        match &result {
+            Ok(menu) => {
+                let mut avoid: Vec<String> = Vec::new();
+                for p in paths {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        avoid.push(name.to_string());
+                        if let Some(stem) = p.file_stem().and_then(|n| n.to_str()) {
+                            avoid.push(stem.to_string());
+                        }
+                    }
+                }
+                crate::shell_cache::save_menu(&kind, &menu.items, &avoid);
+            }
+            Err(e) if e == TIMEOUT_MSG => crate::shell_cache::mark_stuck(&kind),
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn open_read(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
         let mut request = String::new();
         if paths.is_empty() {
             request.push_str(&format!("DIR\t{}\n", clean_label(dir)));
@@ -575,6 +626,8 @@ impl ShellMenu {
                     let epoch = warm.epoch.load(std::sync::atomic::Ordering::SeqCst);
                     return Ok(Self { items, host: warm, epoch });
                 }
+                // 시간 초과는 다시 시도해도 같은 확장에서 또 멈추므로(새 호스트는 더 느리다) 바로 포기한다.
+                Err(e) if e == TIMEOUT_MSG => return Err(e),
                 Err(e) => crate::append_log("shell.log", &format!("미리 띄운 호스트 실패, 새로 시도: {e}")),
             }
         }

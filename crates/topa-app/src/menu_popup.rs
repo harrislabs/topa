@@ -73,7 +73,11 @@ impl TopaView {
         // 탐색기 항목이 아직 없거나 오류면 안내 한 줄(약 34px)만 더한다. 실제로 넘칠 때만 올린다.
         let shell_h = match self.shell.as_ref() {
             None => 0.0,
-            Some(s) if s.error.is_none() && s.level_items(0).is_some() => top_items.iter().map(shell_item_h).sum::<f32>(),
+            Some(s) if s.error.is_none() && s.level_items(0).is_some() => {
+                // 지난번 항목을 보이는 중이면 맨 아래 안내 한 줄이 붙는다.
+                let waiting = if s.menu.is_none() && s.stale.is_some() { 30.0 } else { 0.0 };
+                top_items.iter().map(shell_item_h).sum::<f32>() + waiting
+            }
             Some(_) => 34.0,
         };
         // 위치는 탐색기 항목이 몇 개든(늦게 읽혀도) 바뀌지 않게 클릭 자리에 고정한다. 우리 메뉴와 탐색기 줄 몇 개가 보일 만큼만
@@ -172,7 +176,7 @@ impl TopaView {
                                     if has_sub {
                                         this.shell_row_open(level, n, cx);
                                     } else {
-                                        this.invoke_shell_item(id, cx);
+                                        this.shell_pick(level, n, id, cx);
                                     }
                                 }))
                         })
@@ -237,6 +241,11 @@ impl TopaView {
                 shell_rows.push(note(err).into_any_element());
             } else if let Some(items) = state.level_items(0) {
                 shell_rows = level_rows(0, items, state.loading.is_some(), cx);
+                // 지난번 항목을 보이는 중이면 아직 확인 전이라는 표시(읽기에 실패하면 그 안내)를 맨 아래에 둔다.
+                if state.menu.is_none() && state.stale.is_some() {
+                    let text = state.stale_note.clone().unwrap_or_else(|| tr("탐색기 항목 확인 중…").into());
+                    shell_rows.push(note(text).into_any_element());
+                }
             } else {
                 shell_rows.push(note(tr("탐색기 메뉴를 불러오는 중…").into()).into_any_element());
             }

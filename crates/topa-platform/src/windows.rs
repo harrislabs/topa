@@ -4,6 +4,8 @@
 //! 멈추거나 죽어도 앱 본체는 영향을 받지 않는다. 메뉴는 화면에 띄우지 않고 항목만 읽어
 //! 앱이 직접 그리게 하고, 고른 항목은 같은 `IContextMenu` 로 실행한다.
 
+mod warm;
+
 use std::ffi::c_void;
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
@@ -84,6 +86,15 @@ pub fn run_shell_host() -> i32 {
                     if !drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
                         break 'warm;
                     }
+                    // 먼저 이 종류에 붙은 확장들을 하나씩 동시에 올린다(느린 확장은 이름이 로그에 남는다).
+                    let (label, target, keys) = match d {
+                        Some(dir) => ("폴더 빈 곳", warm::Target::Background(dir.to_string()), warm::keys_for_background()),
+                        None => ("폴더", warm::Target::Item(dir.clone()), warm::keys_for_folder()),
+                    };
+                    warm::warm_target(label, &target, &keys, || !drain_pending(&rx, &mut pending, &mut warmed, ole_ready));
+                    if !pending.is_empty() {
+                        break 'warm;
+                    }
                     let t = Instant::now();
                     // 확장이 패닉해도 요청 응답 줄에 섞이지 않게(패닉 훅은 아래에서 깔린다) 여기서 삼킨다.
                     let _ = std::panic::catch_unwind(|| {
@@ -98,8 +109,8 @@ pub fn run_shell_host() -> i32 {
                 }
                 // 글자 파일 한 종류. 모든 파일에 붙는 확장이 여기서 올라온다.
                 if drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
-                    warm_probe("txt");
                     warmed.insert("txt".into());
+                    warm_probe("txt", || !drain_pending(&rx, &mut pending, &mut warmed, ole_ready));
                 }
             }
         }
@@ -126,7 +137,7 @@ pub fn run_shell_host() -> i32 {
             Some(("WARM", ext)) => {
                 // 앱이 보내는 힌트: 보이는 폴더에 많은 파일 종류의 확장을 미리 올려 둔다.
                 if ole_ready && warmed.insert(ext.to_ascii_lowercase()) {
-                    warm_probe(ext);
+                    warm_probe(ext, || false);
                 }
             }
             _ if line == "GO" => {
@@ -249,7 +260,7 @@ pub fn run_shell_host() -> i32 {
 }
 
 /// 파일 종류(확장자) 하나의 메뉴를 만들어 확장 DLL 이 미리 올라오게 한다. 결과는 버린다.
-fn warm_probe(ext: &str) {
+fn warm_probe(ext: &str, interrupted: impl FnMut() -> bool) {
     let ext: String = ext.chars().filter(char::is_ascii_alphanumeric).take(10).collect();
     if ext.is_empty() {
         return;
@@ -261,6 +272,9 @@ fn warm_probe(ext: &str) {
         let _ = std::fs::write(&file, b"");
     }
     let path = normalize_path(&file.to_string_lossy());
+    // 이 종류에 붙은 확장들을 하나씩 동시에 올린 뒤, 합쳐진 전체 메뉴 경로도 한 번 데운다.
+    let mut interrupted = interrupted;
+    warm::warm_target(&format!(".{ext}"), &warm::Target::Item(path.clone()), &warm::keys_for_ext(&ext), &mut interrupted);
     let t = Instant::now();
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: 만든 메뉴는 바로 해제한다.
@@ -285,7 +299,8 @@ fn drain_pending(
         match line.split_once('\t') {
             Some(("WARM", ext)) => {
                 if ole_ready && warmed.insert(ext.to_ascii_lowercase()) {
-                    warm_probe(ext);
+                    // 이 안에서 또 요청이 오는지 보지는 않는다(힌트는 한가할 때만 오고 한 종류만 데운다).
+                    warm_probe(ext, || false);
                 }
             }
             _ => {

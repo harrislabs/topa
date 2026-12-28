@@ -335,6 +335,8 @@ pub struct TopaView {
     watch: Option<WatchState>,
     /// 우클릭 전에 탐색기 메뉴를 미리 읽어 둔다.
     shell_prefetch: bool,
+    /// 탐색기 항목을 읽는 동안 지난번 항목을 먼저 보인다.
+    shell_recall: bool,
     /// 마우스가 올라가 있는 목록 행(패널, 번호).
     hover_row: Option<(PaneId, usize)>,
     /// 미리 읽으려는 대상과 그 대상이 바뀐 시각, 이미 요청했는지.
@@ -555,6 +557,14 @@ struct ShellState {
     pending: Option<(usize, usize, u64)>,
     /// `pending` 번호표를 매기는 값.
     ticks: u64,
+    /// 실제 메뉴가 오기 전에 보이는 지난번 항목(이 종류를 지난번에 읽은 것). ids 는 0 이라 실행할 수 없다.
+    stale: Option<Vec<topa_platform::shell_menu::ShellItem>>,
+    /// 지난번 항목을 읽기 전에 누른 줄의 이름. 실제 메뉴가 오면 같은 이름의 항목을 실행한다.
+    pending_pick: Option<String>,
+    /// 지난번 항목의 하위 메뉴를 읽기 전에 연 최상위 줄의 이름. 실제 메뉴가 오면 그 줄을 다시 연다.
+    stale_drill: Option<String>,
+    /// 지난번 항목을 보이는 중에 읽기가 실패했다는 안내.
+    stale_note: Option<String>,
 }
 
 /// `ShellState::pending` 에서 "우클릭 메뉴 자체의 줄"을 가리키는 줄 번호.
@@ -586,7 +596,11 @@ fn hover_plan(trail: &[usize], level: usize, n: usize, has_sub: bool) -> HoverPl
 impl ShellState {
     /// `trail` 이 가리키는 항목(하위 메뉴 줄)을 가변으로 찾는다.
     fn item_at_mut(&mut self, path: &[usize]) -> Option<&mut topa_platform::shell_menu::ShellItem> {
-        let mut items = &mut self.menu.as_mut()?.items;
+        let mut items = match (self.menu.as_mut(), self.stale.as_mut()) {
+            (Some(m), _) => &mut m.items,
+            (None, Some(stale)) => stale,
+            _ => return None,
+        };
         let (last, rest) = path.split_last()?;
         for &i in rest {
             items = &mut items.get_mut(i)?.children;
@@ -596,7 +610,7 @@ impl ShellState {
 
     /// `level` 단계에 펼쳐진 항목들(0 은 최상위, 1 은 첫 하위 메뉴 …).
     fn level_items(&self, level: usize) -> Option<&[topa_platform::shell_menu::ShellItem]> {
-        let mut items = self.menu.as_ref()?.items.as_slice();
+        let mut items = self.menu.as_ref().map(|m| m.items.as_slice()).or(self.stale.as_deref())?;
         for &i in self.trail.get(..level)? {
             items = items.get(i)?.children.as_slice();
         }
@@ -1141,6 +1155,7 @@ impl TopaView {
             auto_refresh: saved.auto_refresh,
             watch: None,
             shell_prefetch: saved.shell_prefetch,
+            shell_recall: saved.shell_recall,
             hover_row: None,
             pf_want: None,
             pf_since: Instant::now(),
@@ -2492,6 +2507,12 @@ impl TopaView {
         let paths: Vec<PathBuf> =
             self.selected_entries(pane).iter().map(|e| PathBuf::from(dir.join(&e.name).path())).collect();
         let dir = dir.path().to_string();
+        // 이 종류를 우클릭했다고 기억해, 다음 실행의 웜업 대상으로 쓴다.
+        let kind = topa_platform::shell_cache::kind_of(&paths);
+        {
+            let kind = kind.clone();
+            std::thread::spawn(move || topa_platform::shell_cache::record_kind(&kind));
+        }
         // 미리 읽어 둔 메뉴가 있으면 처음부터 완성된 모습으로 연다.
         if self.shell_prefetch
             && let Some(mut menu) = topa_platform::shell_menu::ShellMenu::take_prefetched(&dir, &paths)
@@ -2504,7 +2525,17 @@ impl TopaView {
             return;
         }
         // 우클릭 메뉴는 바로 보여 주고, 탐색기 항목은 읽는 대로 아래에 이어 붙인다.
-        self.shell = Some(ShellState::default());
+        // 같은 종류를 지난번에 읽어 둔 게 있으면, 실제 항목이 올 때까지 그것을 먼저 보인다.
+        let mut state = ShellState::default();
+        if self.shell_recall
+            && let Some(items) = topa_platform::shell_cache::load_menu(&kind)
+        {
+            let items = topa_platform::shell_menu::prune(&items, SHELL_HIDE_VERBS);
+            if !items.is_empty() {
+                state.stale = Some(items);
+            }
+        }
+        self.shell = Some(state);
         self.shell_gen += 1;
         let generation = self.shell_gen;
         let started = std::time::Instant::now();
@@ -2520,17 +2551,42 @@ impl TopaView {
                 if this.shell_gen != generation {
                     return;
                 }
+                let mut follow: (Option<u32>, Option<usize>) = (None, None);
                 if let Some(state) = this.shell.as_mut() {
                     match result {
                         Ok(mut menu) => {
                             // 우리 메뉴와 겹치는 항목은 뺀다.
                             menu.items = topa_platform::shell_menu::prune(&menu.items, SHELL_HIDE_VERBS);
                             state.handle = Some(menu.handle());
+                            // 지난번 항목을 먼저 보였다면 실제 항목으로 바꾸고, 그 사이 누르거나 연 줄은 같은 이름으로 이어 간다.
+                            let pick = state.pending_pick.take();
+                            let drill = state.stale_drill.take();
+                            if state.stale.take().is_some() {
+                                state.trail.clear();
+                                state.loading = None;
+                            }
+                            follow.0 = pick.and_then(|l| {
+                                menu.items.iter().find(|i| !i.separator && !i.submenu && !i.disabled && i.label == l).map(|i| i.id)
+                            });
+                            follow.1 = drill.and_then(|l| menu.items.iter().position(|i| i.submenu && !i.disabled && i.label == l));
                             state.menu = Some(menu);
+                        }
+                        Err(e) if state.stale.is_some() => {
+                            // 읽지 못해도 지난번 항목은 남기고 안내만 붙인다.
+                            topa_platform::append_log("shell.log", &format!("탐색기 항목 읽기 실패(지난번 항목 유지): {e}"));
+                            state.pending_pick = None;
+                            state.stale_drill = None;
+                            state.loading = None;
+                            state.stale_note = Some(tr("읽지 못했습니다. 다시 우클릭해 보세요.").into());
                         }
                         Err(e) => state.error = Some(e),
                     }
                     cx.notify();
+                }
+                if let Some(id) = follow.0 {
+                    this.invoke_shell_item(id, cx);
+                } else if let Some(n) = follow.1 {
+                    this.drill_shell(n, cx);
                 }
             })
             .ok();
@@ -2787,6 +2843,25 @@ impl TopaView {
         .detach();
     }
 
+    /// 셸 항목 줄을 눌렀다(하위 메뉴가 없는 줄). 실제 메뉴가 왔으면 바로 실행하고,
+    /// 지난번 항목을 보이는 중이면 이름을 기억해 두었다가 실제 항목이 오면 그 줄을 실행한다.
+    fn shell_pick(&mut self, level: usize, n: usize, id: u32, cx: &mut Context<Self>) {
+        let waiting = self.shell.as_ref().is_some_and(|s| s.menu.is_none() && s.stale.is_some());
+        if !waiting {
+            self.invoke_shell_item(id, cx);
+            return;
+        }
+        if level != 0 {
+            return;
+        }
+        if let Some(s) = self.shell.as_mut()
+            && s.stale_note.is_none()
+        {
+            s.pending_pick = s.level_items(0).and_then(|items| items.get(n)).map(|i| i.label.clone());
+        }
+        cx.notify();
+    }
+
     /// 탐색기 하위 메뉴로 들어간다(`n` 은 지금 보이는 항목들 안의 번호).
     fn drill_shell(&mut self, n: usize, cx: &mut Context<Self>) {
         let mut expand = None;
@@ -2802,6 +2877,17 @@ impl TopaView {
             }
             if let Some((_, _, path)) = &expand {
                 s.loading = Some(path.clone());
+            }
+            // 지난번 항목의 하위 메뉴: 실제 메뉴가 올 때까지 "불러오는 중"으로 두고, 왔을 때 같은 줄을 다시 연다.
+            if expand.is_none() && s.menu.is_none() && s.stale.is_some() && s.stale_note.is_none() {
+                let path = s.trail.clone();
+                let top_label = path.first().and_then(|&i| s.level_items(0).and_then(|items| items.get(i))).map(|i| i.label.clone());
+                if s.item_at_mut(&path).is_some_and(|i| i.submenu && i.children.is_empty()) {
+                    s.loading = Some(path.clone());
+                    if path.len() == 1 {
+                        s.stale_drill = top_label;
+                    }
+                }
             }
         }
         if let Some((handle, token, path)) = expand {
@@ -2896,7 +2982,10 @@ impl TopaView {
                     match nav.get(pos).copied().flatten() {
                         Some(NavItem::Row(action)) => self.run_menu_item(action, window, cx),
                         Some(NavItem::Shell { has_sub: true, .. }) => self.drill_shell(pos - shell_base, cx),
-                        Some(NavItem::Shell { id, .. }) => self.invoke_shell_item(id, cx),
+                        Some(NavItem::Shell { id, .. }) => {
+                            let level = self.shell.as_ref().map_or(0, |s| s.trail.len());
+                            self.shell_pick(level, pos - shell_base, id, cx);
+                        }
                         None => {}
                     }
                 }
@@ -4182,6 +4271,12 @@ impl TopaView {
         cx.notify();
     }
 
+    fn toggle_shell_recall(&mut self, cx: &mut Context<Self>) {
+        self.shell_recall = !self.shell_recall;
+        self.persist();
+        cx.notify();
+    }
+
     fn toggle_shell_prefetch(&mut self, cx: &mut Context<Self>) {
         self.shell_prefetch = !self.shell_prefetch;
         if !self.shell_prefetch {
@@ -4234,6 +4329,7 @@ impl TopaView {
             menu_outside: self.menu_outside,
             auto_refresh: self.auto_refresh,
             shell_prefetch: self.shell_prefetch,
+            shell_recall: self.shell_recall,
             language: self.language.clone(),
             hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,
