@@ -473,6 +473,23 @@ struct WatchState {
     last: Option<Instant>,
 }
 
+/// 목록에서 가장 많은 파일 확장자(소문자) 최대 `n` 개. 폴더·확장자 없는 파일은 뺀다.
+fn top_extensions(list: &[Entry], n: usize) -> Vec<String> {
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for e in list.iter().take(500).filter(|e| e.kind == topa_core::EntryKind::File) {
+        if let Some((stem, ext)) = e.name.rsplit_once('.')
+            && !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 10
+        {
+            *count.entry(ext.to_ascii_lowercase()).or_default() += 1;
+        }
+    }
+    let mut all: Vec<(String, usize)> = count.into_iter().collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all.into_iter().take(n).map(|(e, _)| e).collect()
+}
+
 /// 경로 비교용: 심볼릭 링크 표기 차이를 걷어 낸다(없는 경로는 그대로).
 fn norm_path(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -1554,6 +1571,13 @@ impl TopaView {
                         if changed {
                             topa_platform::shell_menu::discard_prefetch();
                             this.pf_done = false;
+                        }
+                        // 이 폴더에 많은 파일 종류의 셸 확장을 호스트가 미리 올려 두게 알린다(첫 우클릭이 덜 느리도록).
+                        if this.shell_prefetch && loc.scheme() == "local" && topa_platform::shell_menu::supported() {
+                            let exts = top_extensions(&list, 4);
+                            if !exts.is_empty() {
+                                std::thread::spawn(move || topa_platform::shell_menu::warm_hint(&exts));
+                            }
                         }
                         PaneData::Ready(Arc::new(list))
                     }
@@ -7581,6 +7605,21 @@ impl Render for TopaView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn top_extensions_counts_files_only() {
+        use super::*;
+        let f = |name: &str, kind| Entry { name: name.into(), kind, size: 0, modified: None, hidden: false };
+        let list = vec![
+            f("a.PDF", topa_core::EntryKind::File),
+            f("b.pdf", topa_core::EntryKind::File),
+            f("c.png", topa_core::EntryKind::File),
+            f(".hidden", topa_core::EntryKind::File),
+            f("noext", topa_core::EntryKind::File),
+            f("dir.d", topa_core::EntryKind::Dir),
+        ];
+        assert_eq!(top_extensions(&list, 4), vec!["pdf".to_string(), "png".to_string()]);
+    }
+
     use super::*;
 
     #[test]

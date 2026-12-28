@@ -210,6 +210,8 @@ struct Host {
     stderr: Mutex<mpsc::Receiver<String>>,
     /// 메뉴를 닫아 호스트를 재활용할 때마다 올라간다. 지난 메뉴의 손잡이가 새 메뉴에 요청을 보내지 못하게 한다.
     epoch: std::sync::atomic::AtomicU64,
+    /// 이 호스트에 미리 데우라고 알린 파일 종류(확장자).
+    warmed: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Host {
@@ -255,6 +257,7 @@ impl Host {
             lines: Mutex::new(rx),
             stderr: Mutex::new(err_rx),
             epoch: std::sync::atomic::AtomicU64::new(0),
+            warmed: Mutex::new(std::collections::HashSet::new()),
         }))
     }
 
@@ -359,6 +362,22 @@ pub fn prewarm() {
             }
         }
     });
+}
+
+/// 보이는 폴더에 많은 파일 종류(확장자)를 쉬고 있는 호스트에 알려, 그 종류의 셸 확장을 미리 올려 두게 한다.
+/// 종류마다 붙는 확장이 달라서, 처음 보는 종류의 첫 우클릭이 느린 것을 줄이려는 것이다. 이미 알린 종류는 건너뛴다.
+pub fn warm_hint(exts: &[String]) {
+    if !supported() || exts.is_empty() {
+        return;
+    }
+    let Some(host) = WARM.lock().ok().and_then(|w| w.clone()).filter(|h| h.alive()) else { return };
+    let Ok(mut seen) = host.warmed.lock() else { return };
+    for e in exts {
+        let e = e.to_ascii_lowercase();
+        if seen.insert(e.clone()) {
+            let _ = host.send(&format!("WARM\t{e}\n"));
+        }
+    }
 }
 
 /// 앱을 끝낼 때: 미리 띄운 호스트를 거둔다(떨어지면서 `QUIT` 을 보낸다).

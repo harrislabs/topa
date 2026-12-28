@@ -57,7 +57,20 @@ pub fn menu_show_delay_ms() -> u64 {
 
 /// 호스트 프로세스의 진입점. 종료 코드를 돌려준다.
 pub fn run_shell_host() -> i32 {
-    // 미리 띄운 호스트(`--warm`)는 요청이 오기 전에 COM 을 켜고, 임시 폴더의 빈 곳 메뉴를 한 번 만들어 둔다.
+    // 입력은 별도 스레드가 줄 단위로 받는다. 데우는 도중에 요청이 오면 바로 알아채 데우기를 멈추려는 것이다.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // 데우는 중에 먼저 도착한 줄(요청 등). 아래 요청 처리에서 맨 앞에 되돌려 준다.
+    let mut pending: Vec<String> = Vec::new();
+    let mut warmed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 미리 띄운 호스트(`--warm`)는 요청이 오기 전에 COM 을 켜고, 폴더·글자 파일의 메뉴를 한 번씩 만들어 둔다.
     // 확장 DLL 이 이 프로세스에 올라 있으면 진짜 요청에서 로드 시간이 줄어든다. 결과는 버린다.
     let mut ole_ready = false;
     if std::env::args().any(|a| a == "--warm") {
@@ -65,21 +78,29 @@ pub fn run_shell_host() -> i32 {
         ole_ready = unsafe { OleInitialize(None) }.is_ok();
         if ole_ready {
             let dir = normalize_path(&std::env::temp_dir().to_string_lossy());
-            let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-            let file = normalize_path(&format!("{sys}\\System32\\notepad.exe"));
-            // 폴더 빈 곳, 폴더 항목, 파일 항목 순으로 한 번씩 만들어 각 종류에 붙는 확장이 미리 올라오게 한다.
-            let probes: [(Option<&str>, Vec<String>); 3] =
-                [(Some(&dir), Vec::new()), (None, vec![dir.clone()]), (None, vec![file])];
-            for (d, p) in &probes {
-                // 확장이 패닉해도 요청 응답 줄에 섞이지 않게(패닉 훅은 아래에서 깔린다) 여기서 삼킨다.
-                let _ = std::panic::catch_unwind(|| {
-                    // SAFETY: 만든 메뉴는 바로 해제한다.
-                    unsafe {
-                        if let Ok((_cm, hmenu, _pidls)) = build_menu(*d, p, &mut Vec::new()) {
-                            let _ = DestroyMenu(hmenu);
-                        }
+            let probes: [(Option<&str>, Vec<String>); 2] = [(Some(&dir), Vec::new()), (None, vec![dir.clone()])];
+            'warm: {
+                for (d, p) in &probes {
+                    if !drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
+                        break 'warm;
                     }
-                });
+                    let t = Instant::now();
+                    // 확장이 패닉해도 요청 응답 줄에 섞이지 않게(패닉 훅은 아래에서 깔린다) 여기서 삼킨다.
+                    let _ = std::panic::catch_unwind(|| {
+                        // SAFETY: 만든 메뉴는 바로 해제한다.
+                        unsafe {
+                            if let Ok((_cm, hmenu, _pidls)) = build_menu(*d, p, &mut Vec::new()) {
+                                let _ = DestroyMenu(hmenu);
+                            }
+                        }
+                    });
+                    crate::append_log("shell.log", &format!("미리 데우기 {}: {}ms", if d.is_some() { "폴더 빈 곳" } else { "폴더" }, t.elapsed().as_millis()));
+                }
+                // 글자 파일 한 종류. 모든 파일에 붙는 확장이 여기서 올라온다.
+                if drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
+                    warm_probe("txt");
+                    warmed.insert("txt".into());
+                }
             }
         }
     }
@@ -89,8 +110,7 @@ pub fn run_shell_host() -> i32 {
         println!("ERR\t{msg}");
         eprintln!("{msg}");
     }));
-    let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
+    let mut lines = pending.into_iter().chain(rx.iter()).map(Ok::<String, std::io::Error>);
 
     // 메뉴를 고르지 않고 닫으면(`CLOSE`) 같은 프로세스가 다음 요청을 받는다. 확장 DLL 이 이미 올라 있어 두 번째부터 빠르다.
     loop {
@@ -103,6 +123,12 @@ pub fn run_shell_host() -> i32 {
         match line.split_once('\t') {
             Some(("PATH", p)) => paths.push(p.to_string()),
             Some(("DIR", d)) => dir = Some(d.to_string()),
+            Some(("WARM", ext)) => {
+                // 앱이 보내는 힌트: 보이는 폴더에 많은 파일 종류의 확장을 미리 올려 둔다.
+                if ole_ready && warmed.insert(ext.to_ascii_lowercase()) {
+                    warm_probe(ext);
+                }
+            }
             _ if line == "GO" => {
                 got_go = true;
                 break;
@@ -220,6 +246,55 @@ pub fn run_shell_host() -> i32 {
         return 0;
     }
     }
+}
+
+/// 파일 종류(확장자) 하나의 메뉴를 만들어 확장 DLL 이 미리 올라오게 한다. 결과는 버린다.
+fn warm_probe(ext: &str) {
+    let ext: String = ext.chars().filter(char::is_ascii_alphanumeric).take(10).collect();
+    if ext.is_empty() {
+        return;
+    }
+    let dir = std::env::temp_dir().join("topa-warm");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(format!("probe.{ext}"));
+    if !file.exists() {
+        let _ = std::fs::write(&file, b"");
+    }
+    let path = normalize_path(&file.to_string_lossy());
+    let t = Instant::now();
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: 만든 메뉴는 바로 해제한다.
+        unsafe {
+            if let Ok((_cm, hmenu, _pidls)) = build_menu(None, std::slice::from_ref(&path), &mut Vec::new()) {
+                let _ = DestroyMenu(hmenu);
+            }
+        }
+    });
+    crate::append_log("shell.log", &format!("미리 데우기 .{ext}: {}ms", t.elapsed().as_millis()));
+}
+
+/// 데우는 사이에 들어온 줄을 처리한다: 힌트(`WARM`)는 바로 데우고, 요청 줄은 `pending` 에 모아 둔다.
+/// 요청이 왔으면 `false`(데우기를 멈추고 요청부터 처리한다).
+fn drain_pending(
+    rx: &std::sync::mpsc::Receiver<String>,
+    pending: &mut Vec<String>,
+    warmed: &mut std::collections::HashSet<String>,
+    ole_ready: bool,
+) -> bool {
+    while let Ok(line) = rx.try_recv() {
+        match line.split_once('\t') {
+            Some(("WARM", ext)) => {
+                if ole_ready && warmed.insert(ext.to_ascii_lowercase()) {
+                    warm_probe(ext);
+                }
+            }
+            _ => {
+                pending.push(line);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// `SHParseDisplayName` 으로 얻은 PIDL. 떨어질 때 해제한다.
