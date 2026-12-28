@@ -73,6 +73,7 @@ pub(super) enum Act {
     AutoRefresh,
     ShellPrefetch,
     ShellRecall,
+    ShellSafe,
     Sidebar,
     Hidden,
     ResetWidths,
@@ -150,6 +151,7 @@ impl TopaView {
             Act::AutoRefresh => self.toggle_auto_refresh(cx),
             Act::ShellPrefetch => self.toggle_shell_prefetch(cx),
             Act::ShellRecall => self.toggle_shell_recall(cx),
+            Act::ShellSafe => self.toggle_shell_safe(cx),
             Act::Sidebar => self.toggle_sidebar(cx),
             Act::Hidden => self.toggle_hidden(cx),
             Act::ResetWidths => {
@@ -212,6 +214,7 @@ impl TopaView {
         add(General, tr("업데이트"), tr("시작할 때 새 버전 확인"), "", Control::Switch(self.check_updates, Act::Updates));
         add(General, tr("파일 목록"), tr("폴더 변경을 자동으로 반영"), tr("다른 프로그램에서 파일이 바뀌면 새로 고침 없이 목록을 갱신합니다."), Control::Switch(self.auto_refresh, Act::AutoRefresh));
         add(General, tr("우클릭 메뉴"), tr("탐색기 항목 지난번 목록 먼저 보이기"), tr("탐색기 항목을 읽는 동안 지난번에 읽은 같은 종류의 항목을 먼저 보여 줍니다."), Control::Switch(self.shell_recall, Act::ShellRecall));
+        add(General, tr("우클릭 메뉴"), tr("탐색기 메뉴 안전 모드"), tr("우클릭할 때만 탐색기 항목을 읽습니다. 미리 띄운 호스트·미리 읽기를 끕니다. 메뉴가 멈춘 적이 있으면 자동으로 며칠 켜집니다."), Control::Switch(self.shell_safe, Act::ShellSafe));
         add(General, tr("우클릭 메뉴"), tr("탐색기 메뉴 미리 읽기"), tr("마우스를 올린 항목의 탐색기 메뉴를 미리 읽어 두어 우클릭이 빨라집니다."), Control::Switch(self.shell_prefetch, Act::ShellPrefetch));
         add(General, tr("우클릭 메뉴"), tr("메뉴를 앱 창 밖까지 표시"), tr("끄면 메뉴가 앱 창 안에서만 그려집니다."), Control::Switch(self.menu_outside, Act::MenuOutside));
         add(Appearance, tr("목록"), tr("목록 확대"), tr("Ctrl+휠, Ctrl+ +/-/0 과 같은 값입니다 (80%–180%)."), Control::Stepper(format!("{}%", (self.zoom * 100.0).round())));

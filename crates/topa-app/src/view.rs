@@ -337,6 +337,7 @@ pub struct TopaView {
     shell_prefetch: bool,
     /// 탐색기 항목을 읽는 동안 지난번 항목을 먼저 보인다.
     shell_recall: bool,
+    shell_safe: bool,
     /// 마우스가 올라가 있는 목록 행(패널, 번호).
     hover_row: Option<(PaneId, usize)>,
     /// 미리 읽으려는 대상과 그 대상이 바뀐 시각, 이미 요청했는지.
@@ -473,23 +474,6 @@ struct WatchState {
     dirty: HashSet<PathBuf>,
     first: Option<Instant>,
     last: Option<Instant>,
-}
-
-/// 목록에서 가장 많은 파일 확장자(소문자) 최대 `n` 개. 폴더·확장자 없는 파일은 뺀다.
-fn top_extensions(list: &[Entry], n: usize) -> Vec<String> {
-    let mut count: HashMap<String, usize> = HashMap::new();
-    for e in list.iter().take(500).filter(|e| e.kind == topa_core::EntryKind::File) {
-        if let Some((stem, ext)) = e.name.rsplit_once('.')
-            && !stem.is_empty()
-            && !ext.is_empty()
-            && ext.len() <= 10
-        {
-            *count.entry(ext.to_ascii_lowercase()).or_default() += 1;
-        }
-    }
-    let mut all: Vec<(String, usize)> = count.into_iter().collect();
-    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    all.into_iter().take(n).map(|(e, _)| e).collect()
 }
 
 /// 경로 비교용: 심볼릭 링크 표기 차이를 걷어 낸다(없는 경로는 그대로).
@@ -1156,6 +1140,7 @@ impl TopaView {
             watch: None,
             shell_prefetch: saved.shell_prefetch,
             shell_recall: saved.shell_recall,
+            shell_safe: saved.shell_safe,
             hover_row: None,
             pf_want: None,
             pf_since: Instant::now(),
@@ -1373,6 +1358,7 @@ impl TopaView {
         use topa_platform::shell_menu::ShellMenu;
         let enabled = self.shell_prefetch
             && topa_platform::shell_menu::supported()
+            && !topa_platform::shell_menu::safe_mode()
             && self.window_active
             && self.menu.is_none()
             && self.transfer.is_none();
@@ -1388,7 +1374,7 @@ impl TopaView {
             self.pf_done = false;
             return;
         }
-        if self.pf_done || self.pf_since.elapsed() < Duration::from_millis(140) {
+        if self.pf_done || self.pf_since.elapsed() < Duration::from_millis(400) {
             return;
         }
         self.pf_done = true;
@@ -1588,13 +1574,6 @@ impl TopaView {
                         if changed {
                             topa_platform::shell_menu::discard_prefetch();
                             this.pf_done = false;
-                        }
-                        // 이 폴더에 많은 파일 종류의 셸 확장을 호스트가 미리 올려 두게 알린다(첫 우클릭이 덜 느리도록).
-                        if this.shell_prefetch && loc.scheme() == "local" && topa_platform::shell_menu::supported() {
-                            let exts = top_extensions(&list, 4);
-                            if !exts.is_empty() {
-                                std::thread::spawn(move || topa_platform::shell_menu::warm_hint(&exts));
-                            }
                         }
                         PaneData::Ready(Arc::new(list))
                     }
@@ -2510,7 +2489,9 @@ impl TopaView {
             self.selected_entries(pane).iter().map(|e| PathBuf::from(dir.join(&e.name).path())).collect();
         let dir = dir.path().to_string();
         // 이 종류를 우클릭했다고 기억해, 다음 실행의 웜업 대상으로 쓴다.
-        let kind = topa_platform::shell_cache::kind_of(&paths);
+        // 폴더인지는 목록 정보로 안다(디스크나 네트워크 경로를 화면 스레드에서 건드리지 않는다).
+        let first_is_dir = self.selected_entries(pane).first().map(|e| e.kind == EntryKind::Dir);
+        let kind = topa_platform::shell_cache::kind_of_with(&paths, first_is_dir);
         {
             let kind = kind.clone();
             std::thread::spawn(move || topa_platform::shell_cache::record_kind(&kind));
@@ -4273,6 +4254,14 @@ impl TopaView {
         cx.notify();
     }
 
+    fn toggle_shell_safe(&mut self, cx: &mut Context<Self>) {
+        self.shell_safe = !self.shell_safe;
+        topa_platform::shell_menu::set_manual_safe(self.shell_safe);
+        self.pf_done = false;
+        self.persist();
+        cx.notify();
+    }
+
     fn toggle_shell_recall(&mut self, cx: &mut Context<Self>) {
         self.shell_recall = !self.shell_recall;
         self.persist();
@@ -4332,6 +4321,7 @@ impl TopaView {
             auto_refresh: self.auto_refresh,
             shell_prefetch: self.shell_prefetch,
             shell_recall: self.shell_recall,
+            shell_safe: self.shell_safe,
             language: self.language.clone(),
             hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,
@@ -7703,21 +7693,6 @@ impl Render for TopaView {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn top_extensions_counts_files_only() {
-        use super::*;
-        let f = |name: &str, kind| Entry { name: name.into(), kind, size: 0, modified: None, hidden: false };
-        let list = vec![
-            f("a.PDF", topa_core::EntryKind::File),
-            f("b.pdf", topa_core::EntryKind::File),
-            f("c.png", topa_core::EntryKind::File),
-            f(".hidden", topa_core::EntryKind::File),
-            f("noext", topa_core::EntryKind::File),
-            f("dir.d", topa_core::EntryKind::Dir),
-        ];
-        assert_eq!(top_extensions(&list, 4), vec!["pdf".to_string(), "png".to_string()]);
-    }
-
     use super::*;
 
     #[test]

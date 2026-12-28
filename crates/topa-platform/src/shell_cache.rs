@@ -30,8 +30,13 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 /// 우클릭한 대상의 종류. 항목이 없으면 폴더 빈 곳, 여러 개면 첫 항목이 정한다.
 pub fn kind_of(paths: &[PathBuf]) -> String {
+    kind_of_with(paths, paths.first().map(|f| fs::metadata(f).is_ok_and(|m| m.is_dir())))
+}
+
+/// `kind_of` 인데 첫 항목이 폴더인지 이미 알고 있을 때(목록 정보): 디스크를 건드리지 않는다.
+pub fn kind_of_with(paths: &[PathBuf], first_is_dir: Option<bool>) -> String {
     let Some(first) = paths.first() else { return BACKGROUND_KIND.into() };
-    if fs::metadata(first).is_ok_and(|m| m.is_dir()) {
+    if first_is_dir == Some(true) {
         return FOLDER_KIND.into();
     }
     match first.extension().and_then(|e| e.to_str()) {
@@ -77,10 +82,20 @@ pub fn mark_stuck(kind: &str) {
     }
 }
 
-/// 웜업할 종류(최근 우클릭한 것 중 멈추지 않은 것, 최신순). 폴더 빈 곳·폴더는 포함하지 않는다(늘 데운다).
+/// 웜업할 종류(최근 우클릭한 것 중 멈추지 않은 것, 최신순). 호스트에 보내는 이름으로 돌려준다:
+/// 확장자는 `txt`, 폴더는 `@folder`, 폴더 빈 곳은 `@bg`. 어디에도 안 맞는 파일(`*`)은 뺀다.
 pub fn warm_kinds() -> Vec<String> {
     let Some(dir) = crate::settings::config_dir() else { return Vec::new() };
-    read_kinds(&dir).into_iter().filter(|(k, stuck)| !stuck && k.starts_with('.')).map(|(k, _)| k).collect()
+    read_kinds(&dir)
+        .into_iter()
+        .filter(|(_, stuck)| !stuck)
+        .filter_map(|(k, _)| match k.as_str() {
+            FOLDER_KIND => Some("@folder".to_string()),
+            BACKGROUND_KIND => Some("@bg".to_string()),
+            BARE_KIND => None,
+            _ => k.strip_prefix('.').map(str::to_string),
+        })
+        .collect()
 }
 
 fn read_kinds(dir: &Path) -> Vec<(String, bool)> {

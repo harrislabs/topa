@@ -338,6 +338,8 @@ pub fn tr_in(lang: Lang, ko: &'static str) -> &'static str {
         "탐색기 항목을 읽는 동안 지난번에 읽은 같은 종류의 항목을 먼저 보여 줍니다." => "While Explorer items load, shows the ones read last time for the same kind of item.",
         "탐색기 항목 확인 중…" => "Checking Explorer items…",
         "읽지 못했습니다. 다시 우클릭해 보세요." => "Could not read them. Right click again.",
+        "탐색기 메뉴 안전 모드" => "Explorer menu safe mode",
+        "우클릭할 때만 탐색기 항목을 읽습니다. 미리 띄운 호스트·미리 읽기를 끕니다. 메뉴가 멈춘 적이 있으면 자동으로 며칠 켜집니다." => "Reads Explorer items only when you right click. Turns off the spare host and prefetching. Switches on by itself for a few days after a menu hangs.",
         "탐색기 메뉴 미리 읽기" => "Preload Explorer menus",
         "마우스를 올린 항목의 탐색기 메뉴를 미리 읽어 두어 우클릭이 빨라집니다." => "Reads the Explorer menu of the item under the pointer ahead of time so right click opens faster.",
         "폴더 변경을 자동으로 반영" => "Update the list automatically",

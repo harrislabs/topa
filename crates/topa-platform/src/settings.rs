@@ -71,6 +71,8 @@ pub struct Settings {
     pub shell_prefetch: bool,
     /// 탐색기 메뉴를 읽기 전에 지난번 항목을 먼저 보인다.
     pub shell_recall: bool,
+    /// 탐색기 메뉴 안전 모드: 우클릭할 때 말고는 셸 확장을 부르지 않는다(미리 띄운 호스트·웜업·미리 읽기 끔).
+    pub shell_safe: bool,
     /// 목록에서 감춘 열(`modified`, `kind`, `size`). 이름 열은 항상 보인다.
     pub hidden_columns: Vec<String>,
     /// 화면 언어. `system`(OS 설정을 따름), `ko`, `en` 중 하나.
@@ -106,6 +108,7 @@ impl Default for Settings {
             auto_refresh: true,
             shell_prefetch: true,
             shell_recall: true,
+            shell_safe: false,
             hidden_columns: Vec::new(),
             language: "system".into(),
             show_hidden: false,
@@ -174,6 +177,11 @@ impl Settings {
                         s.shell_prefetch = v;
                     }
                 }
+                "shell_safe" => {
+                    if let Ok(v) = value.parse() {
+                        s.shell_safe = v;
+                    }
+                }
                 "shell_recall" => {
                     if let Ok(v) = value.parse() {
                         s.shell_recall = v;
@@ -225,6 +233,9 @@ impl Settings {
         }
         if !self.shell_recall {
             out.push_str("shell_recall=false\n");
+        }
+        if self.shell_safe {
+            out.push_str("shell_safe=true\n");
         }
         if (self.zoom - 1.0).abs() > 0.001 {
             out.push_str(&format!("zoom={}\n", self.zoom));
@@ -299,6 +310,7 @@ mod tests {
             auto_refresh: false,
             shell_prefetch: false,
             shell_recall: false,
+            shell_safe: true,
             hidden_columns: vec!["kind".into(), "size".into()],
             language: "en".into(),
             show_hidden: true,

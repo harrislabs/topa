@@ -24,6 +24,87 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 메뉴 읽기가 시간 안에 끝나지 않았을 때의 오류 문장.
 pub const TIMEOUT_MSG: &str = "셸 메뉴가 10초 안에 준비되지 않아 취소했습니다";
 
+// ---- 안전 모드 ----
+//
+// 셸 확장은 우리가 고칠 수 없는 남의 코드다. 호스트가 한 번이라도 멈추거나 죽으면 그 뒤로는
+// 보이지 않는 곳에서 확장을 부르는 일(미리 띄운 호스트, 웜업, 미리 읽기)을 모두 멈추고
+// 우클릭할 때만 읽는다. 자동으로 걸린 안전 모드는 파일에 시각을 남겨 며칠 이어 간다.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtOrd};
+
+/// 설정에서 사용자가 켠 안전 모드.
+static MANUAL_SAFE: AtomicBool = AtomicBool::new(false);
+/// 이번 실행에서 호스트가 멈추거나 죽어 자동으로 걸린 안전 모드.
+static TRIPPED: AtomicBool = AtomicBool::new(false);
+/// 자동 안전 모드가 이어지는 기간.
+const SAFE_DAYS: u64 = 7;
+const SAFE_FILE: &str = "shell-safe.txt";
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// 설정의 수동 안전 모드를 반영하고, 지난 실행이 남긴 자동 안전 모드가 아직 유효하면 켠다. 시작할 때 한 번 부른다.
+pub fn init_safe_mode(manual: bool) {
+    MANUAL_SAFE.store(manual, AtOrd::SeqCst);
+    let until = crate::settings::config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join(SAFE_FILE)).ok())
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if until > now_secs() {
+        TRIPPED.store(true, AtOrd::SeqCst);
+    }
+}
+
+/// 사용자가 설정에서 바꿨을 때.
+pub fn set_manual_safe(on: bool) {
+    MANUAL_SAFE.store(on, AtOrd::SeqCst);
+    if on {
+        discard_prefetch();
+        drop(WARM.lock().ok().and_then(|mut w| w.take()));
+    }
+}
+
+/// 보이지 않는 곳에서 확장을 부르면 안 되는 상태인지.
+pub fn safe_mode() -> bool {
+    MANUAL_SAFE.load(AtOrd::SeqCst) || TRIPPED.load(AtOrd::SeqCst)
+}
+
+/// 호스트가 멈추거나 죽었다: 안전 모드를 걸고 며칠 이어지게 기록한다.
+fn trip_safe(reason: &str) {
+    if !TRIPPED.swap(true, AtOrd::SeqCst) {
+        crate::append_log("shell.log", &format!("안전 모드 시작({reason}): 미리 띄운 호스트·웜업·미리 읽기를 {SAFE_DAYS}일 동안 멈춥니다"));
+    }
+    if let Some(dir) = crate::settings::config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(SAFE_FILE), (now_secs() + SAFE_DAYS * 86400).to_string());
+    }
+    discard_prefetch();
+    drop(WARM.lock().ok().and_then(|mut w| w.take()));
+}
+
+/// 지금 진행 중인 실제 요청(우클릭) 수. 미리 읽기는 이게 0 일 때만 시작한다.
+static REAL_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// 미리 읽기는 한 번에 하나만 한다.
+static SPEC_BUSY: AtomicBool = AtomicBool::new(false);
+/// 시작할 때의 웜업 힌트는 이번 실행의 첫 호스트에만 보낸다.
+static HINTS_SENT: AtomicBool = AtomicBool::new(false);
+
+struct RealGuard;
+
+impl RealGuard {
+    fn new() -> Self {
+        REAL_BUSY.fetch_add(1, AtOrd::SeqCst);
+        RealGuard
+    }
+}
+
+impl Drop for RealGuard {
+    fn drop(&mut self) {
+        REAL_BUSY.fetch_sub(1, AtOrd::SeqCst);
+    }
+}
+
 pub const FLAG_DISABLED: u32 = 1;
 pub const FLAG_CHECKED: u32 = 2;
 pub const FLAG_SUBMENU: u32 = 4;
@@ -235,6 +316,12 @@ impl Host {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let mut child = cmd.spawn().map_err(|e| format!("셸 메뉴 호스트를 시작하지 못했습니다: {e}"))?;
+        // 앱이 강제로 끝나도 호스트(와 그 안에서 멈춘 확장)가 남지 않게 앱과 같은 작업 묶음에 넣는다.
+        #[cfg(windows)]
+        let in_job = crate::windows::tie_to_app(&child);
+        #[cfg(not(windows))]
+        let in_job = true;
+        crate::append_log("shell.log", &format!("호스트 시작 pid={}{}{}", child.id(), if warm { " (미리 띄움)" } else { "" }, if in_job { "" } else { " [작업 묶음 없음]" }));
         let stdin = child.stdin.take().ok_or("호스트 입력을 열지 못했습니다")?;
         let stdout = child.stdout.take().ok_or("호스트 출력을 열지 못했습니다")?;
         // 호스트가 죽으면서 남긴 말(패닉 메시지 등)을 오류에 덧붙이려고 따로 읽어 둔다.
@@ -281,6 +368,7 @@ impl Host {
 
     fn kill(&self) {
         if let Some(mut child) = self.child.lock().ok().and_then(|mut c| c.take()) {
+            crate::append_log("shell.log", &format!("호스트 종료시킴 pid={} (나이 {}초)", child.id(), self.born.elapsed().as_secs()));
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -310,6 +398,7 @@ impl Host {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     drop(rx);
                     self.kill();
+                    trip_safe("시간 초과");
                     return Err(TIMEOUT_MSG.into());
                 }
             }
@@ -332,6 +421,7 @@ impl Host {
             Err(e) => {
                 drop(rx);
                 self.kill();
+                trip_safe("호스트 오류");
                 let detail = self.stderr.lock().ok().and_then(|r| r.recv_timeout(Duration::from_millis(500)).ok()).unwrap_or_default();
                 let detail = detail.trim();
                 if detail.is_empty() { Err(e) } else { Err(format!("{e} ({})", clean_label(detail))) }
@@ -366,7 +456,7 @@ static WARM: Mutex<Option<Arc<Host>>> = Mutex::new(None);
 /// 호스트를 하나 미리 띄워 둔다(이미 있으면 그대로). 셸 메뉴를 못 쓰는 곳에서는 아무 일도 하지 않는다.
 /// 프로세스를 띄우는 동안 막히지 않게 별도 스레드에서 한다.
 pub fn prewarm() {
-    if !supported() {
+    if !supported() || safe_mode() {
         return;
     }
     std::thread::spawn(|| {
@@ -383,11 +473,10 @@ pub fn prewarm() {
             }
             free
         });
-        // 새 호스트는 사용자가 최근 우클릭한 종류부터 확장을 올려 둔다(그 종류의 첫 우클릭이 느리지 않게).
-        if stored {
-            let kinds: Vec<String> =
-                crate::shell_cache::warm_kinds().iter().map(|k| k.trim_start_matches('.').to_string()).collect();
-            warm_hint(&kinds);
+        // 이번 실행의 첫 호스트만, 사용자가 최근 우클릭한 종류를 한 종류씩 차례로 데운다.
+        // 쓰고 난 뒤 새로 뜨는 호스트는 데우지 않는다(같은 확장을 반복해서 부르지 않으려는 것이다).
+        if stored && !HINTS_SENT.swap(true, AtOrd::SeqCst) {
+            warm_hint(&crate::shell_cache::warm_kinds());
         }
     });
 }
@@ -395,7 +484,7 @@ pub fn prewarm() {
 /// 보이는 폴더에 많은 파일 종류(확장자)를 쉬고 있는 호스트에 알려, 그 종류의 셸 확장을 미리 올려 두게 한다.
 /// 종류마다 붙는 확장이 달라서, 처음 보는 종류의 첫 우클릭이 느린 것을 줄이려는 것이다. 이미 알린 종류는 건너뛴다.
 pub fn warm_hint(exts: &[String]) {
-    if !supported() || exts.is_empty() {
+    if !supported() || safe_mode() || exts.is_empty() {
         return;
     }
     let Some(host) = WARM.lock().ok().and_then(|w| w.clone()).filter(|h| h.alive()) else { return };
@@ -512,6 +601,7 @@ impl ShellMenu {
     /// 호스트에 `paths` 의 메뉴를 묻는다(최상위 항목만, 하위 메뉴는 `expand` 로).
     /// `paths` 가 비면 `dir` 폴더의 빈 곳 메뉴. 블로킹이므로 백그라운드에서 부른다.
     pub fn open(dir: &str, paths: &[PathBuf]) -> Result<Self, String> {
+        let _busy = RealGuard::new();
         let key = prefetch_key(dir, paths);
         if let Some(slot) = claim_prefetch(&key) {
             let started = Instant::now();
@@ -565,7 +655,7 @@ impl ShellMenu {
 
     /// 우클릭 전에 미리 읽어 둔다. 같은 대상이 이미 있으면 그대로 두고, 여유 호스트가 없으면 건너뛴다.
     pub fn prefetch(dir: &str, paths: &[PathBuf]) {
-        if !supported() {
+        if !supported() || safe_mode() || REAL_BUSY.load(AtOrd::SeqCst) > 0 {
             return;
         }
         let key = prefetch_key(dir, paths);
@@ -582,13 +672,21 @@ impl ShellMenu {
         if !WARM.lock().ok().is_some_and(|w| w.as_ref().is_some_and(|h| h.alive())) {
             return;
         }
+        // 미리 읽기는 한 번에 하나만 한다.
+        if SPEC_BUSY.swap(true, AtOrd::SeqCst) {
+            return;
+        }
         let slot: PrefetchSlot = Arc::new((Mutex::new(None), Condvar::new()));
-        let Ok(mut guard) = PREFETCH.lock() else { return };
+        let Ok(mut guard) = PREFETCH.lock() else {
+            SPEC_BUSY.store(false, AtOrd::SeqCst);
+            return;
+        };
         *guard = Some(PrefetchEntry { key, at: Instant::now(), slot: slot.clone() });
         drop(guard);
         let (dir, paths) = (dir.to_string(), paths.to_vec());
         std::thread::spawn(move || {
             let result = Self::open_uncached(&dir, &paths);
+            SPEC_BUSY.store(false, AtOrd::SeqCst);
             let (lock, cv) = &*slot;
             if let Ok(mut s) = lock.lock() {
                 *s = Some(result);
@@ -753,6 +851,16 @@ fn run_fake_host() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    /// 셸 확장은 탐색기가 부르는 경로(`IShellFolder`/`IContextMenu`)로만 부른다. 확장을 직접 만들거나 등록 정보를
+    /// 뒤져 부르는 코드는 v0.9.19 에서 서드파티 확장을 망가뜨린 일이 있어 다시 들이지 않는다.
+    #[test]
+    fn host_never_calls_extensions_directly() {
+        let source = include_str!("windows.rs");
+        for forbidden in ["CoCreateInstance", "IShellExtInit", "RegEnumKey", "RegOpenKey", "ContextMenuHandlers", "CLSIDFromString"] {
+            assert!(!source.contains(forbidden), "windows.rs must not use {forbidden}");
+        }
+    }
+
     #[test]
     fn double_nul_path_ends_with_two_nuls() {
         let v = super::double_nul_path("C:/a b/한글.txt");

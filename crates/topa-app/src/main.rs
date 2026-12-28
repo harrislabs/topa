@@ -30,6 +30,7 @@ fn main() {
         default_hook(info);
     }));
     // 창을 만들기 전에 셸 메뉴 호스트를 먼저 띄워, 확장 DLL 을 올리는 시간을 앱 시작과 겹친다.
+    topa_platform::shell_menu::init_safe_mode(topa_platform::Settings::load().shell_safe);
     topa_platform::shell_menu::prewarm();
     #[cfg(windows)]
     topa_platform::windows::set_app_id();

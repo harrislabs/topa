@@ -63,6 +63,7 @@ pub fn run_shell_host() -> i32 {
         use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
+    start_watchdog();
     // 입력은 별도 스레드가 줄 단위로 받는다. 데우는 도중에 요청이 오면 바로 알아채 데우기를 멈추려는 것이다.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -76,36 +77,28 @@ pub fn run_shell_host() -> i32 {
     // 데우는 중에 먼저 도착한 줄(요청 등). 아래 요청 처리에서 맨 앞에 되돌려 준다.
     let mut pending: Vec<String> = Vec::new();
     let mut warmed: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // 미리 띄운 호스트(`--warm`)는 요청이 오기 전에 COM 을 켜고, 폴더·글자 파일의 메뉴를 한 번씩 만들어 둔다.
-    // 확장 DLL 이 이 프로세스에 올라 있으면 진짜 요청에서 로드 시간이 줄어든다. 결과는 버린다.
+    // 미리 띄운 호스트(`--warm`)는 요청이 오기 전에 COM 만 켜 둔다. 확장은 부르지 않는다.
+    // 앱이 힌트(`WARM`)를 보내면 그 종류(사용자가 실제로 우클릭한 것)만 한 종류씩 차례로 메뉴를 만들어 확장 DLL 을 올려 둔다.
+    // 힌트와 힌트 사이에 요청이 오면 거기서 멈추고 요청부터 처리한다.
     let mut ole_ready = false;
     if std::env::args().any(|a| a == "--warm") {
         // SAFETY: 이 스레드를 STA 로 한 번 초기화한다. 이후 요청도 같은 스레드에서 처리한다.
         ole_ready = unsafe { OleInitialize(None) }.is_ok();
         if ole_ready {
-            let dir = normalize_path(&std::env::temp_dir().to_string_lossy());
-            let probes: [(Option<&str>, Vec<String>); 2] = [(Some(&dir), Vec::new()), (None, vec![dir.clone()])];
-            'warm: {
-                for (d, p) in &probes {
-                    if !drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
-                        break 'warm;
-                    }
-                    let t = Instant::now();
-                    // 확장이 패닉해도 요청 응답 줄에 섞이지 않게(패닉 훅은 아래에서 깔린다) 여기서 삼킨다.
-                    let _ = std::panic::catch_unwind(|| {
-                        // SAFETY: 만든 메뉴는 바로 해제한다.
-                        unsafe {
-                            if let Ok((_cm, hmenu, _pidls)) = build_menu(*d, p, &mut Vec::new()) {
-                                let _ = DestroyMenu(hmenu);
-                            }
+            while let Ok(line) = rx.recv() {
+                match line.split_once('\t') {
+                    Some(("WARM", ext)) => {
+                        if warmed.insert(ext.to_ascii_lowercase()) {
+                            warm_probe(ext);
                         }
-                    });
-                    crate::append_log("shell.log", &format!("미리 데우기 {}: {}ms", if d.is_some() { "폴더 빈 곳" } else { "폴더" }, t.elapsed().as_millis()));
-                }
-                // 글자 파일 한 종류. 모든 파일에 붙는 확장이 여기서 올라온다.
-                if drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
-                    warmed.insert("txt".into());
-                    warm_probe("txt");
+                        if !drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
+                            break;
+                        }
+                    }
+                    _ => {
+                        pending.push(line);
+                        break;
+                    }
                 }
             }
         }
@@ -158,12 +151,14 @@ pub fn run_shell_host() -> i32 {
     ole_ready = true;
 
     let t0 = Instant::now();
+    busy_begin(QUERY_BUDGET);
     // SAFETY: 아래 함수들은 셸 COM 객체를 다루며, 포인터는 이 호출 안에서만 쓰고 짝을 맞춰 해제한다.
     let mut steps: Vec<(&'static str, u128)> = Vec::new();
     let query = unsafe { build_menu(dir.as_deref(), &paths, &mut steps) };
     let (cm, hmenu, _pidls) = match query {
         Ok(v) => v,
         Err(e) => {
+            busy_end();
             println!("ERR\t{}", clean_label(&e));
             return 1;
         }
@@ -183,6 +178,7 @@ pub fn run_shell_host() -> i32 {
     }
     out.push_str(&format!("T\t최상위 항목 읽기\t{}\n", t_read.as_millis()));
     out.push_str("END\n");
+    busy_end();
     {
         let stdout = std::io::stdout();
         let mut w = stdout.lock();
@@ -202,6 +198,7 @@ pub fn run_shell_host() -> i32 {
                 break;
             }
             Some(("EXPAND", token)) => {
+                busy_begin(QUERY_BUDGET);
                 let started = Instant::now();
                 let mut out = String::new();
                 if let Some(&(sub, pos)) = token.trim().parse::<usize>().ok().and_then(|t| subs.get(t)) {
@@ -221,6 +218,7 @@ pub fn run_shell_host() -> i32 {
                 }
                 out.push_str(&format!("T\t하위 메뉴 {token} 펼치기\t{}\n", started.elapsed().as_millis()));
                 out.push_str("END\n");
+                busy_end();
                 let stdout = std::io::stdout();
                 let mut w = stdout.lock();
                 if w.write_all(out.as_bytes()).and_then(|_| w.flush()).is_err() {
@@ -255,29 +253,146 @@ pub fn run_shell_host() -> i32 {
     }
 }
 
-/// 파일 종류(확장자) 하나의 메뉴를 만들어 확장 DLL 이 미리 올라오게 한다. 결과는 버린다.
+/// 종류 하나의 메뉴를 만들어 확장 DLL 이 미리 올라오게 한다. 결과는 버린다.
+/// `ext` 는 확장자(`txt`), 폴더(`@folder`), 폴더 빈 곳(`@bg`). 메뉴는 탐색기와 같은 경로(`build_menu`)로만 만든다.
 fn warm_probe(ext: &str) {
-    let ext: String = ext.chars().filter(char::is_ascii_alphanumeric).take(10).collect();
-    if ext.is_empty() {
-        return;
-    }
-    let dir = std::env::temp_dir().join("topa-warm");
-    let _ = std::fs::create_dir_all(&dir);
-    let file = dir.join(format!("probe.{ext}"));
-    if !file.exists() {
-        let _ = std::fs::write(&file, b"");
-    }
-    let path = normalize_path(&file.to_string_lossy());
+    let temp = normalize_path(&std::env::temp_dir().to_string_lossy());
+    let (label, dir, paths): (String, Option<String>, Vec<String>) = match ext {
+        "@bg" => ("폴더 빈 곳".into(), Some(temp), Vec::new()),
+        "@folder" => ("폴더".into(), None, vec![temp]),
+        _ => {
+            let ext: String = ext.chars().filter(char::is_ascii_alphanumeric).take(10).collect();
+            if ext.is_empty() {
+                return;
+            }
+            let dir = std::env::temp_dir().join("topa-warm");
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join(format!("probe.{ext}"));
+            if !file.exists() {
+                let _ = std::fs::write(&file, b"");
+            }
+            (format!(".{ext}"), None, vec![normalize_path(&file.to_string_lossy())])
+        }
+    };
     let t = Instant::now();
+    busy_begin(WARM_BUDGET);
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: 만든 메뉴는 바로 해제한다.
         unsafe {
-            if let Ok((_cm, hmenu, _pidls)) = build_menu(None, std::slice::from_ref(&path), &mut Vec::new()) {
+            if let Ok((_cm, hmenu, _pidls)) = build_menu(dir.as_deref(), &paths, &mut Vec::new()) {
                 let _ = DestroyMenu(hmenu);
             }
         }
     });
-    crate::append_log("shell.log", &format!("미리 데우기 .{ext}: {}ms", t.elapsed().as_millis()));
+    busy_end();
+    crate::append_log("shell.log", &format!("미리 데우기 {label}: {}ms", t.elapsed().as_millis()));
+}
+
+// ---- 감시자와 작업 묶음 ----
+
+/// 메뉴 한 번을 만드는 데 줄 수 있는 시간. 앱 쪽 제한(10초)보다 조금 짧게, 앱이 없어도 호스트가 스스로 끝나게 한다.
+const QUERY_BUDGET: Duration = Duration::from_secs(9);
+/// 데우기 한 번에 줄 수 있는 시간.
+const WARM_BUDGET: Duration = Duration::from_secs(20);
+
+static HOST_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// 지금 하는 일의 마감(호스트가 뜬 뒤 ms). 0 이면 쉬는 중.
+static DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn host_ms() -> u64 {
+    HOST_START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn busy_begin(budget: Duration) {
+    DEADLINE_MS.store(host_ms() + budget.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn busy_end() {
+    DEADLINE_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 확장이 멈추면 이 프로세스가 그 확장의 잠금을 쥔 채 남아, 같은 확장을 쓰는 다른 곳의 메뉴까지 막을 수 있다.
+/// 일이 마감을 넘기면 남은 확장 후보를 기록하고 프로세스를 스스로 끝낸다.
+fn start_watchdog() {
+    let _ = host_ms();
+    let _ = std::thread::Builder::new().name("shell-watchdog".into()).spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let deadline = DEADLINE_MS.load(std::sync::atomic::Ordering::SeqCst);
+            if deadline != 0 && host_ms() > deadline {
+                crate::append_log(
+                    "shell.log",
+                    &format!("호스트가 마감을 넘겨 스스로 끝냅니다. 그때 올라 있던 외부 모듈: {}", loaded_third_party_modules()),
+                );
+                // SAFETY: 이 프로세스를 끝낸다. 멈춘 확장 안에서는 정상 종료 절차도 돌지 않을 수 있어 강제로 끝낸다.
+                unsafe {
+                    let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 3);
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// 이 프로세스에 올라와 있는 Windows 밖(시스템 폴더 아님)의 DLL 이름들. 멈춘 확장을 좁히는 단서다.
+fn loaded_third_party_modules() -> String {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleFileNameExW};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_ascii_lowercase();
+    // SAFETY: 모듈 목록과 이름을 읽기만 한다. 버퍼는 크기를 넘기지 않는다.
+    unsafe {
+        let process = GetCurrentProcess();
+        let mut mods = vec![HMODULE::default(); 1024];
+        let mut needed = 0u32;
+        if EnumProcessModules(process, mods.as_mut_ptr(), (mods.len() * std::mem::size_of::<HMODULE>()) as u32, &mut needed).is_err() {
+            return "모름".into();
+        }
+        let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
+        let mut names: Vec<String> = Vec::new();
+        for m in &mods[..count] {
+            let mut buf = [0u16; 520];
+            let n = GetModuleFileNameExW(Some(process), Some(*m), &mut buf) as usize;
+            let path = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+            if !path.is_empty() && !path.to_ascii_lowercase().starts_with(&sys) {
+                names.push(path);
+            }
+        }
+        if names.is_empty() { "없음".into() } else { names.join(", ") }
+    }
+}
+
+/// 앱이 띄운 호스트를 앱과 한 작업 묶음에 넣는다. 앱이 어떻게 끝나든(강제 종료·크래시 포함) 묶음이 닫히며 호스트도 같이 끝난다.
+/// 성공하면 `true`.
+pub fn tie_to_app(child: &std::process::Child) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let job = *JOB.get_or_init(|| {
+        // SAFETY: 새 작업 묶음을 만들고 닫힐 때 프로세스를 끝내도록 설정한다. 핸들은 앱이 끝날 때까지 열어 둔다(닫히면 호스트가 끝난다).
+        unsafe {
+            let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else { return 0 };
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast::<c_void>(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_ok();
+            if ok { job.0 as usize } else { 0 }
+        }
+    });
+    if job == 0 {
+        return false;
+    }
+    // SAFETY: `child` 의 핸들은 살아 있고, `job` 은 위에서 만든 핸들이다.
+    unsafe { AssignProcessToJobObject(HANDLE(job as *mut c_void), HANDLE(child.as_raw_handle())).is_ok() }
 }
 
 /// 데우는 사이에 들어온 줄을 처리한다: 힌트(`WARM`)는 바로 데우고, 요청 줄은 `pending` 에 모아 둔다.
