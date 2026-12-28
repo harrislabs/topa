@@ -47,15 +47,35 @@ pub fn kind_of_with(paths: &[PathBuf], first_is_dir: Option<bool>) -> String {
     }
 }
 
+/// 파일을 읽어 둔 메모리 사본. 화면 스레드는 이것만 보고(디스크·긴 잠금을 기다리지 않는다), 파일 읽기·쓰기는 백그라운드에서 한다.
+type Cached = Vec<(String, Vec<ShellItem>)>;
+static MEMORY: Mutex<Option<Cached>> = Mutex::new(None);
+
+/// 시작할 때 한 번: 저장본을 백그라운드에서 메모리로 올린다.
+pub fn init_cache() {
+    let _ = std::thread::Builder::new().name("shell-cache-load".into()).spawn(refresh_memory);
+}
+
+fn refresh_memory() {
+    let Some(dir) = crate::settings::config_dir() else { return };
+    let all = read_all(&dir);
+    if let Ok(mut m) = MEMORY.lock() {
+        *m = Some(all);
+    }
+}
+
 /// 이 종류의 지난번 최상위 항목(하위 메뉴는 비어 있음). 없으면 `None`.
+/// 메모리 사본만 보고, 잠금을 기다리지 않는다(아직 못 올렸거나 잠겨 있으면 `None`).
 pub fn load_menu(kind: &str) -> Option<Vec<ShellItem>> {
-    load_menu_from(&crate::settings::config_dir()?, kind)
+    let guard = MEMORY.try_lock().ok()?;
+    guard.as_ref()?.iter().find(|(k, _)| k == kind).map(|(_, items)| items.clone()).filter(|items| !items.is_empty())
 }
 
 /// 이 종류의 항목을 저장한다. 라벨에 `avoid`(선택한 파일 이름들)가 들어간 줄은 빼고, 하위 항목은 저장하지 않는다.
 pub fn save_menu(kind: &str, items: &[ShellItem], avoid: &[String]) {
     if let Some(dir) = crate::settings::config_dir() {
         save_menu_to(&dir, kind, items, avoid);
+        refresh_memory();
     }
 }
 
@@ -172,6 +192,7 @@ fn read_all(dir: &Path) -> Vec<(String, Vec<ShellItem>)> {
     out
 }
 
+#[cfg(test)]
 fn load_menu_from(dir: &Path, kind: &str) -> Option<Vec<ShellItem>> {
     let _guard = LOCK.lock().ok()?;
     read_all(dir).into_iter().find(|(k, _)| k == kind).map(|(_, items)| items).filter(|items| !items.is_empty())

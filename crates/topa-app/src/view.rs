@@ -476,6 +476,13 @@ struct WatchState {
     last: Option<Instant>,
 }
 
+/// 지난 실행이 우클릭 도중 죽어 안전한 방식으로 바꿨다는 알림을 처음 화면에 띄울지.
+static MENU_RECOVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_menu_recovery() {
+    MENU_RECOVERY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// 경로 비교용: 심볼릭 링크 표기 차이를 걷어 낸다(없는 경로는 그대로).
 fn norm_path(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -1156,7 +1163,9 @@ impl TopaView {
             shell_gen: 0,
             show_cols: HashMap::new(),
             default_cols: ShowCols::from_hidden(&saved.hidden_columns),
-            notice: None,
+            notice: MENU_RECOVERY
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                .then(|| tr("지난 우클릭 중 앱이 멈춰서 안전한 방식으로 바꿨습니다. 설정에서 다시 켤 수 있습니다").to_string()),
             path_edit: None,
             filter: None,
             unfiltered: HashMap::new(),
@@ -1184,6 +1193,7 @@ impl TopaView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(150)).await;
                 if this.update(cx, |this, cx| {
+                    topa_platform::crash::beat();
                     this.watch_tick(cx);
                     this.prefetch_tick();
                 })
@@ -2444,6 +2454,8 @@ impl TopaView {
 
     /// 클릭한 자리에 우클릭 메뉴를 연다. 화면 가장자리에서 잘리지 않게 안쪽으로 당긴다.
     fn open_menu(&mut self, pos: Point<Pixels>, window: &Window, kind: MenuKind, cx: &mut Context<Self>) {
+        topa_platform::crash::crumb("우클릭 시작");
+        topa_platform::crash::menu_open_begin();
         self.open_menu_kind(pos, window, kind);
         self.open_shell_menu(cx);
     }
@@ -2469,6 +2481,7 @@ impl TopaView {
 
     /// 우클릭 메뉴를 닫는다. 읽어 둔 셸 메뉴가 있으면 호스트 프로세스도 함께 정리된다.
     fn close_menu(&mut self) {
+        topa_platform::crash::menu_open_done();
         self.menu = None;
         self.shell = None;
         // 쓰고 난 호스트가 돌아오면 같은 대상을 다시 미리 읽을 수 있게 한다.
@@ -2492,6 +2505,7 @@ impl TopaView {
         // 폴더인지는 목록 정보로 안다(디스크나 네트워크 경로를 화면 스레드에서 건드리지 않는다).
         let first_is_dir = self.selected_entries(pane).first().map(|e| e.kind == EntryKind::Dir);
         let kind = topa_platform::shell_cache::kind_of_with(&paths, first_is_dir);
+        topa_platform::crash::crumb("종류 결정");
         {
             let kind = kind.clone();
             std::thread::spawn(move || topa_platform::shell_cache::record_kind(&kind));
@@ -2503,7 +2517,7 @@ impl TopaView {
             menu.items = topa_platform::shell_menu::prune(&menu.items, SHELL_HIDE_VERBS);
             self.shell = Some(ShellState { handle: Some(menu.handle()), menu: Some(menu), ..Default::default() });
             self.shell_gen += 1;
-            topa_platform::append_log("shell.log", "우클릭 → 탐색기 항목 도착: 0ms(미리 읽음)");
+            std::thread::spawn(|| topa_platform::append_log("shell.log", "우클릭 → 탐색기 항목 도착: 0ms(미리 읽음)"));
             cx.notify();
             return;
         }
@@ -2515,11 +2529,13 @@ impl TopaView {
         {
             let items = topa_platform::shell_menu::prune(&items, SHELL_HIDE_VERBS);
             if !items.is_empty() {
+                topa_platform::crash::crumb("지난 항목 있음");
                 state.stale = Some(items);
             }
         }
         self.shell = Some(state);
         self.shell_gen += 1;
+        topa_platform::crash::crumb("비동기 읽기 시작");
         let generation = self.shell_gen;
         let started = std::time::Instant::now();
         cx.notify();
@@ -2534,6 +2550,7 @@ impl TopaView {
                 if this.shell_gen != generation {
                     return;
                 }
+                topa_platform::crash::crumb("실제 항목 도착");
                 let mut follow: (Option<u32>, Option<usize>) = (None, None);
                 if let Some(state) = this.shell.as_mut() {
                     match result {
@@ -2566,6 +2583,9 @@ impl TopaView {
                     }
                     cx.notify();
                 }
+                topa_platform::crash::crumb("도착 처리 끝");
+                // 읽기가 끝나(성공·실패 모두) 메뉴가 안정됐다: 우클릭 도중 죽지 않았다는 표지를 지운다.
+                topa_platform::crash::menu_open_done();
                 if let Some(id) = follow.0 {
                     this.invoke_shell_item(id, cx);
                 } else if let Some(n) = follow.1 {
@@ -4270,6 +4290,7 @@ impl TopaView {
 
     fn toggle_shell_prefetch(&mut self, cx: &mut Context<Self>) {
         self.shell_prefetch = !self.shell_prefetch;
+        topa_platform::shell_menu::set_speculative(self.shell_prefetch);
         if !self.shell_prefetch {
             topa_platform::shell_menu::discard_prefetch();
         }

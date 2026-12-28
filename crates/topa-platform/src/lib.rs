@@ -11,6 +11,7 @@ pub mod known_hosts;
 pub mod saved;
 pub mod secrets;
 pub mod settings;
+pub mod crash;
 pub mod shell_cache;
 pub mod shell_menu;
 pub mod volumes;

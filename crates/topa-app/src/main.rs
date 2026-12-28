@@ -22,15 +22,24 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--shell-host") {
         std::process::exit(topa_platform::shell_menu::run_host());
     }
-    // 앱이 패닉으로 끝나면 이유를 설정 폴더 `crash.log` 에 남긴다(그 뒤 기본 처리는 그대로).
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let trace = std::backtrace::Backtrace::force_capture();
-        topa_platform::append_log("crash.log", &format!("앱 패닉 v{}: {info}\n{trace}", env!("CARGO_PKG_VERSION")));
-        default_hook(info);
-    }));
+    // 패닉·네이티브 예외·화면 멈춤을 설정 폴더 `crash.log`(와 미니덤프)에 남긴다.
+    topa_platform::crash::install(env!("CARGO_PKG_VERSION"));
+    // 지난 실행이 우클릭 도중 죽었으면(표지 파일이 남아 있으면) 새 동작을 끄고 단순한 방식으로 시작한다.
+    if let Some(trail) = topa_platform::crash::take_menu_crash() {
+        let mut s = topa_platform::Settings::load();
+        s.shell_recall = false;
+        s.shell_prefetch = false;
+        s.menu_outside = false;
+        s.shell_safe = true;
+        let _ = s.save();
+        topa_platform::append_log("crash.log", &format!("지난 실행이 우클릭 도중 멈추거나 죽었습니다. 안전한 방식으로 바꿉니다 | 직전: {trail}"));
+        view::note_menu_recovery();
+    }
     // 창을 만들기 전에 셸 메뉴 호스트를 먼저 띄워, 확장 DLL 을 올리는 시간을 앱 시작과 겹친다.
-    topa_platform::shell_menu::init_safe_mode(topa_platform::Settings::load().shell_safe);
+    let boot = topa_platform::Settings::load();
+    topa_platform::shell_menu::init_safe_mode(boot.shell_safe);
+    topa_platform::shell_menu::set_speculative(boot.shell_prefetch);
+    topa_platform::shell_cache::init_cache();
     topa_platform::shell_menu::prewarm();
     #[cfg(windows)]
     topa_platform::windows::set_app_id();

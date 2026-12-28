@@ -123,6 +123,9 @@ impl TopaView {
     pub(super) fn menu_panel(&self, key: usize, geo: PanelGeo, vh: f32, popup: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let Some(m) = self.menu.as_ref() else { return div().into_any_element() };
+        if key == 0 {
+            topa_platform::crash::crumb("메뉴 그림");
+        }
         let rows = self.menu_rows(m.kind);
         let trail: Vec<usize> = self.shell.as_ref().map(|s| s.trail.clone()).unwrap_or_default();
         let deepest = trail.len();
@@ -373,7 +376,8 @@ impl TopaView {
                 ..Default::default()
             };
             let geo = *geo;
-            topa_platform::append_log("shell.log", &format!("메뉴 팝업 열기 {key}: {geo:?}"));
+            topa_platform::crash::crumb("팝업 열기");
+            std::thread::spawn(move || topa_platform::append_log("shell.log", &format!("메뉴 팝업 열기 {key}: {geo:?}")));
             self.popup_uid += 1;
             let uid = self.popup_uid;
             let task = cx.open_window(options, move |_, cx| cx.new(|cx| MenuPopup::new(app, key, geo, cx)));
@@ -382,6 +386,7 @@ impl TopaView {
                 let result = task.await;
                 this.update(cx, |this, cx| match result {
                     Ok(handle) => {
+                        topa_platform::crash::crumb("팝업 열림");
                         let handle: AnyWindowHandle = handle.into();
                         if this.popup_dead.remove(&uid) {
                             handle.update(cx, |_, w, _| w.remove_window()).ok();

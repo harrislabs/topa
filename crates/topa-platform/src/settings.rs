@@ -106,8 +106,9 @@ impl Default for Settings {
             check_updates: true,
             menu_outside: true,
             auto_refresh: true,
-            shell_prefetch: true,
-            shell_recall: true,
+            // 검증되지 않은 Windows 동작이라 기본은 꺼 둔다. 설정에서 켠다.
+            shell_prefetch: false,
+            shell_recall: false,
             shell_safe: false,
             hidden_columns: Vec::new(),
             language: "system".into(),
@@ -228,11 +229,11 @@ impl Settings {
         if !self.auto_refresh {
             out.push_str("auto_refresh=false\n");
         }
-        if !self.shell_prefetch {
-            out.push_str("shell_prefetch=false\n");
+        if self.shell_prefetch {
+            out.push_str("shell_prefetch=true\n");
         }
-        if !self.shell_recall {
-            out.push_str("shell_recall=false\n");
+        if self.shell_recall {
+            out.push_str("shell_recall=true\n");
         }
         if self.shell_safe {
             out.push_str("shell_safe=true\n");
@@ -308,8 +309,8 @@ mod tests {
             check_updates: false,
             menu_outside: false,
             auto_refresh: false,
-            shell_prefetch: false,
-            shell_recall: false,
+            shell_prefetch: true,
+            shell_recall: true,
             shell_safe: true,
             hidden_columns: vec!["kind".into(), "size".into()],
             language: "en".into(),

@@ -83,6 +83,16 @@ fn trip_safe(reason: &str) {
     drop(WARM.lock().ok().and_then(|mut w| w.take()));
 }
 
+/// 사용자가 설정에서 미리 읽기(웜업 힌트·호버 미리 읽기)를 켰는지. 꺼져 있으면 힌트도 보내지 않는다.
+static SPECULATIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_speculative(on: bool) {
+    SPECULATIVE.store(on, AtOrd::SeqCst);
+    if !on {
+        discard_prefetch();
+    }
+}
+
 /// 지금 진행 중인 실제 요청(우클릭) 수. 미리 읽기는 이게 0 일 때만 시작한다.
 static REAL_BUSY: AtomicUsize = AtomicUsize::new(0);
 /// 미리 읽기는 한 번에 하나만 한다.
@@ -484,7 +494,7 @@ pub fn prewarm() {
 /// 보이는 폴더에 많은 파일 종류(확장자)를 쉬고 있는 호스트에 알려, 그 종류의 셸 확장을 미리 올려 두게 한다.
 /// 종류마다 붙는 확장이 달라서, 처음 보는 종류의 첫 우클릭이 느린 것을 줄이려는 것이다. 이미 알린 종류는 건너뛴다.
 pub fn warm_hint(exts: &[String]) {
-    if !supported() || safe_mode() || exts.is_empty() {
+    if !supported() || safe_mode() || !SPECULATIVE.load(AtOrd::SeqCst) || exts.is_empty() {
         return;
     }
     let Some(host) = WARM.lock().ok().and_then(|w| w.clone()).filter(|h| h.alive()) else { return };
@@ -567,19 +577,23 @@ pub struct ShellMenu {
 
 impl Drop for ShellMenu {
     /// 항목을 고르지 않고 닫았으면 호스트를 죽이지 않고 다음 우클릭에 다시 쓴다(확장이 이미 올라 있어 빠르다).
+    /// 호출한 쪽(대개 화면 스레드)이 호스트 파이프를 기다리지 않도록 보내는 일은 다른 스레드에서 한다.
     fn drop(&mut self) {
         if !self.host.alive() {
             return; // 항목을 실행해 호스트가 스스로 끝나는 중
         }
         self.host.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.host.send("CLOSE\n").is_err() {
-            return;
-        }
-        if let Ok(mut warm) = WARM.lock()
-            && !warm.as_ref().is_some_and(|h| h.alive())
-        {
-            *warm = Some(self.host.clone());
-        }
+        let host = self.host.clone();
+        let _ = std::thread::Builder::new().name("shell-close".into()).spawn(move || {
+            if host.send("CLOSE\n").is_err() {
+                return;
+            }
+            if let Ok(mut warm) = WARM.lock()
+                && !warm.as_ref().is_some_and(|h| h.alive())
+            {
+                *warm = Some(host);
+            }
+        });
     }
 }
 
@@ -655,7 +669,7 @@ impl ShellMenu {
 
     /// 우클릭 전에 미리 읽어 둔다. 같은 대상이 이미 있으면 그대로 두고, 여유 호스트가 없으면 건너뛴다.
     pub fn prefetch(dir: &str, paths: &[PathBuf]) {
-        if !supported() || safe_mode() || REAL_BUSY.load(AtOrd::SeqCst) > 0 {
+        if !supported() || safe_mode() || !SPECULATIVE.load(AtOrd::SeqCst) || REAL_BUSY.load(AtOrd::SeqCst) > 0 {
             return;
         }
         let key = prefetch_key(dir, paths);
