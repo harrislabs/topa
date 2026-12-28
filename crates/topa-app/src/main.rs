@@ -22,6 +22,13 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--shell-host") {
         std::process::exit(topa_platform::shell_menu::run_host());
     }
+    // 앱이 패닉으로 끝나면 이유를 설정 폴더 `crash.log` 에 남긴다(그 뒤 기본 처리는 그대로).
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let trace = std::backtrace::Backtrace::force_capture();
+        topa_platform::append_log("crash.log", &format!("앱 패닉 v{}: {info}\n{trace}", env!("CARGO_PKG_VERSION")));
+        default_hook(info);
+    }));
     // 창을 만들기 전에 셸 메뉴 호스트를 먼저 띄워, 확장 DLL 을 올리는 시간을 앱 시작과 겹친다.
     topa_platform::shell_menu::prewarm();
     #[cfg(windows)]

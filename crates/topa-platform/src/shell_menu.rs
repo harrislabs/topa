@@ -229,6 +229,9 @@ impl Host {
             cmd.arg("--warm");
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if !crate::settings::Settings::load().shell_parallel_warm {
+            cmd.env("TOPA_NO_PARALLEL_WARM", "1");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -413,6 +416,16 @@ pub fn shutdown() {
     discard_prefetch();
     if let Ok(mut warm) = WARM.lock() {
         *warm = None;
+    }
+}
+
+/// 업데이트 설치 직전: 쉬고 있는 호스트를 기다리지 않고 바로 죽인다.
+/// 호스트는 앱과 같은 실행 파일이라, 남아 있으면 설치 프로그램이 파일을 바꾸지 못한다.
+pub fn shutdown_hosts() {
+    discard_prefetch();
+    let warm = WARM.lock().ok().and_then(|mut w| w.take());
+    if let Some(host) = warm {
+        host.kill();
     }
 }
 

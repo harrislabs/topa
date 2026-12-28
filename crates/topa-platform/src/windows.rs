@@ -59,6 +59,14 @@ pub fn menu_show_delay_ms() -> u64 {
 
 /// 호스트 프로세스의 진입점. 종료 코드를 돌려준다.
 pub fn run_shell_host() -> i32 {
+    // 확장이 죽어도 "응답하지 않음"·오류 창이 뜨지 않게 한다(앱이 그 창을 기다리며 멈춘 것처럼 보이지 않도록).
+    // SAFETY: 프로세스 오류 모드만 바꾼다.
+    unsafe {
+        use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    }
+    // 앞서 죽은 호스트가 남긴 장부를 읽어 범인 확장을 건너뛸 목록에 올린다.
+    warm::recover_crashed();
     // 입력은 별도 스레드가 줄 단위로 받는다. 데우는 도중에 요청이 오면 바로 알아채 데우기를 멈추려는 것이다.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -118,6 +126,7 @@ pub fn run_shell_host() -> i32 {
     // 확장 쪽에서 패닉이 나도 앱이 이유를 알 수 있게 표준 출력에도 남긴다.
     std::panic::set_hook(Box::new(|info| {
         let msg = clean_label(&format!("호스트 패닉: {info}"));
+        crate::append_log("crash.log", &msg);
         println!("ERR\t{msg}");
         eprintln!("{msg}");
     }));

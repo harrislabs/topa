@@ -111,14 +111,41 @@ fn windows(setup: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // 메뉴 호스트(앱과 같은 실행 파일)가 남아 있으면 설치 프로그램이 파일을 바꾸지 못한다. 이 프로세스만 빼고 정리한다.
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "topa.exe", "/FI"])
+        .arg(format!("PID ne {}", std::process::id()))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let log = std::env::temp_dir().join("topa-update-setup.log");
+    let _ = std::fs::remove_file(&log);
     // 설치 프로그램이 앱을 닫고 교체한 뒤 다시 켠다. 호출한 쪽은 곧바로 종료해야 한다.
-    Command::new(setup)
-        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"])
+    let mut child = Command::new(setup)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS"])
         // 설치가 실패해도 이유를 볼 수 있게 설치 프로그램의 기록을 남긴다.
-        .arg(format!("/LOG={}", std::env::temp_dir().join("topa-update-setup.log").display()))
+        .arg(format!("/LOG={}", log.display()))
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| format!("설치 프로그램을 실행하지 못함: {e}"))?;
+    // 곧바로 실패로 끝나면(권한·잠긴 파일 등) 앱을 닫지 않고 이유를 알린다. 정상이면 설치 프로그램이 이 앱을 닫는다.
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(Some(status)) = child.try_wait() {
+            if status.success() {
+                return Ok(());
+            }
+            return Err(format!("설치 프로그램이 종료 코드 {}(으)로 끝났습니다. {}", status.code().unwrap_or(-1), log_tail(&log)));
+        }
+    }
     Ok(())
 }
 
+/// 설치 프로그램 기록의 마지막 몇 줄(오류 이유가 보통 거기에 있다).
+#[cfg(windows)]
+fn log_tail(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let from = lines.len().saturating_sub(4);
+    lines[from..].join(" / ")
+}

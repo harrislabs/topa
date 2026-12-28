@@ -41,3 +41,15 @@ Name: "{autoprograms}\Topa"; Filename: "{app}\topa.exe"; AppUserModelID: "Topa"
 Filename: "{app}\topa.exe"; Description: "Launch Topa"; Flags: nowait postinstall skipifsilent
 ; Silent install (used by the in-app updater): start the app again on its own.
 Filename: "{app}\topa.exe"; Flags: nowait runasoriginaluser; Check: WizardSilent
+
+[Code]
+// Silent installs (the in-app updater): leftover Explorer-menu host processes are the same exe as the app and would
+// keep it locked, so end every other topa.exe before files are replaced.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  if WizardSilent then
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM topa.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;

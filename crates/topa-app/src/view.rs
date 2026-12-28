@@ -1264,6 +1264,8 @@ impl TopaView {
                 .spawn(async move {
                     let dir = std::env::temp_dir().join(format!("topa-update-{}", std::process::id()));
                     let file = topa_update::download(&job, &dir, &mut |_, _| {})?;
+                    // 쉬고 있는 셸 메뉴 호스트가 실행 파일을 붙잡고 있지 않게 먼저 거둔다.
+                    topa_platform::shell_menu::shutdown_hosts();
                     topa_update::install(&file)?;
                     topa_update::relaunch()
                 })
@@ -4330,6 +4332,8 @@ impl TopaView {
             auto_refresh: self.auto_refresh,
             shell_prefetch: self.shell_prefetch,
             shell_recall: self.shell_recall,
+            // 설정 화면에 없는 숨은 스위치는 파일에 있던 값을 그대로 둔다.
+            shell_parallel_warm: Settings::load().shell_parallel_warm,
             language: self.language.clone(),
             hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,
