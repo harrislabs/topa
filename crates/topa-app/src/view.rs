@@ -208,11 +208,42 @@ impl PathEdit {
 }
 
 /// 입력 중인 로컬 경로에서 이어질 폴더 후보(전체 경로, 폴더는 끝에 구분자). 읽을 수 없으면 비어 있다.
-fn path_suggestions(text: &str, home: &Path) -> Vec<String> {
-    let expanded = match text.strip_prefix('~') {
+/// 주소 칸에 친 글자의 `~`(홈)와 `%이름%`(환경 변수, 예: `%APPDATA%`)를 실제 값으로 바꾼다. 모르는 변수는 그대로 둔다.
+fn expand_input(text: &str, home: &Path) -> String {
+    let text = match text.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{}{rest}", home.display()),
         _ => text.to_string(),
     };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 && let Some(val) = lookup_env(&after[..end]) => {
+                out.push_str(&val);
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 환경 변수 값. Windows 처럼 대소문자를 가리지 않고 찾는다.
+fn lookup_env(name: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(name) {
+        return Some(v);
+    }
+    std::env::vars().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+}
+
+fn path_suggestions(text: &str, home: &Path) -> Vec<String> {
+    let expanded = expand_input(text, home);
     let sep_at = expanded.rfind(['/', '\\']);
     let Some(at) = sep_at else { return Vec::new() };
     let (dir, prefix) = (&expanded[..=at], expanded[at + 1..].to_lowercase());
@@ -227,7 +258,7 @@ fn path_suggestions(text: &str, home: &Path) -> Vec<String> {
         .collect();
     names.sort_by_key(|n| n.to_lowercase());
     names.truncate(8);
-    let shown_dir = if text.starts_with('~') { text[..text.rfind(['/', '\\']).map_or(0, |i| i + 1)].to_string() } else { dir.to_string() };
+    let shown_dir = if expanded != text { text[..text.rfind(['/', '\\']).map_or(0, |i| i + 1)].to_string() } else { dir.to_string() };
     names.into_iter().map(|n| format!("{shown_dir}{n}{sep}")).collect()
 }
 
@@ -2211,12 +2242,7 @@ impl TopaView {
             return;
         }
         let target = if current.scheme() == "local" {
-            let expanded = match text.strip_prefix('~') {
-                Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
-                    format!("{}{rest}", self.home.display())
-                }
-                _ => text.clone(),
-            };
+            let expanded = expand_input(&text, &self.home);
             if !Path::new(&expanded).is_dir() {
                 self.path_edit = Some(PathEdit::new(edit.pane, Edit::new(&text, false)));
                 self.notice = Some(crate::trf!("'{text}' 폴더를 찾을 수 없습니다", text = text));
@@ -5721,9 +5747,13 @@ impl TopaView {
             let remote = loc.scheme() != "local";
             // 원격이면 루트(서버)는 칩 하나로 늘 맨 앞에 보이고, 나머지 조각만 접는다.
             let first = usize::from(remote);
-            let start = chain.len().saturating_sub(4).max(first);
+            let mut start = chain.len().saturating_sub(4).max(first);
+            // 이름이 길면 더 접어(현재 폴더는 늘 보인다) 오른쪽의 빈 곳이 남게 한다.
+            while start + 1 < chain.len() && chain[start..].iter().map(|c| c.display_name().chars().count() + 3).sum::<usize>() > 46 {
+                start += 1;
+            }
             let last = chain.len() - 1;
-            let mut crumbs = div().flex().flex_none().items_center().gap(px(2.0)).text_size(px(12.0));
+            let mut crumbs = div().flex().flex_shrink(1.0).min_w(px(0.0)).overflow_hidden().items_center().gap(px(2.0)).text_size(px(12.0));
             if remote {
                 let root = chain[0].clone();
                 let (bg, fg) = if active_pane { (t.accent_soft, t.accent) } else { (t.sel_inactive, t.text2) };
@@ -5825,8 +5855,9 @@ impl TopaView {
                     div()
                         .id(("path-blank", id as usize))
                         .flex_1()
+                        .flex_shrink_0()
                         .h_full()
-                        .min_w(px(24.0))
+                        .min_w(px(32.0))
                         .cursor_text()
                         .on_click(cx.listener(move |this, _, _, cx| this.start_path_edit(id, cx))),
                 );
@@ -7774,6 +7805,17 @@ mod tests {
     fn batch_rename_numbers_and_keeps_extensions() {
         let names = ["a.txt".to_string(), "b.tar.gz".to_string(), "noext".to_string(), ".hidden".to_string()];
         assert_eq!(batch_names("photo", &names), ["photo (1).txt", "photo (2).gz", "photo (3)", "photo (4)"]);
+    }
+
+    #[test]
+    fn expand_input_handles_home_and_env() {
+        let home = Path::new("/home/me");
+        unsafe { std::env::set_var("TOPA_T_VAR", "/data") };
+        assert_eq!(expand_input("~/x", home), "/home/me/x");
+        assert_eq!(expand_input("%TOPA_T_VAR%/y", home), "/data/y");
+        assert_eq!(expand_input("%topa_t_var%", home), "/data");
+        assert_eq!(expand_input("%NOPE_XYZ%/y", home), "%NOPE_XYZ%/y");
+        assert_eq!(expand_input("50%/a", home), "50%/a");
     }
 
     #[test]
