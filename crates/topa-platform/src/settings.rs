@@ -24,6 +24,15 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// 로그를 줄일 때 남길 부분의 시작 위치: 중간 이후 첫 줄 처음. 한글 같은 여러 바이트 글자 한가운데를 자르지 않는다.
+fn log_keep_from(text: &str) -> usize {
+    let mut cut = text.len() / 2;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    text[cut..].find('\n').map_or(cut, |i| cut + i + 1)
+}
+
 /// 설정 폴더의 로그 파일 끝에 한 줄을 덧붙인다. 너무 커지면(64KB) 앞쪽 절반을 버린다. 실패는 무시한다.
 pub fn append_log(file: &str, line: &str) {
     let Some(dir) = config_dir() else { return };
@@ -32,9 +41,7 @@ pub fn append_log(file: &str, line: &str) {
     if fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024)
         && let Ok(text) = fs::read_to_string(&path)
     {
-        let cut = text.len() / 2;
-        let from = text[cut..].find('\n').map_or(cut, |i| cut + i + 1);
-        let _ = fs::write(&path, &text[from..]);
+        let _ = fs::write(&path, &text[log_keep_from(&text)..]);
     }
     use std::io::Write;
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -294,6 +301,16 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_trim_never_splits_a_korean_char() {
+        // 가운데가 3바이트 글자 한가운데에 걸리는 모든 길이에서 패닉하지 않아야 한다.
+        for n in 1..40 {
+            let text = format!("a{}\n{}", "한".repeat(n), "글".repeat(n));
+            let from = log_keep_from(&text);
+            assert!(text.is_char_boundary(from));
+        }
+    }
+
     use super::*;
 
     #[test]
