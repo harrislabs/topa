@@ -31,7 +31,9 @@ impl MenuPopup {
 
 impl Render for MenuPopup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (key, geo) = (self.key, self.geo);
+        let key = self.key;
+        // 창을 다시 만들지 않고 크기만 바꾼 경우를 위해 늘 최신 자리를 본창에서 읽는다.
+        let geo = self.app.read(cx).popup_want.get(key).copied().unwrap_or(self.geo);
         self.app.update(cx, |app, cx| app.menu_panel(key, geo, 0.0, true, cx))
     }
 }
@@ -352,7 +354,25 @@ impl TopaView {
 
     /// 열려 있는 팝업 창을 `want` 에 맞춘다. 달라진 상자(와 그 위에 겹친 상자)만 닫고 다시 연다.
     pub(super) fn sync_menu_popups(&mut self, want: Vec<PanelGeo>, display: Option<gpui::DisplayId>, cx: &mut Context<Self>) {
-        let keep = self.popups.iter().zip(&want).take_while(|(p, g)| p.geo == **g).count();
+        // 왼쪽 위 모서리가 같으면 창을 그대로 두고 크기만 바꾼다(다시 만들면 깜빡인다). 창 위치는 바꿀 수 없어
+        // 모서리가 달라졌거나 아직 열리는 중인 창만 닫고 다시 연다.
+        let keep = self
+            .popups
+            .iter()
+            .zip(&want)
+            .take_while(|(p, g)| {
+                p.geo == **g || (p.handle.is_some() && p.geo.left == g.left && p.geo.top == g.top)
+            })
+            .count();
+        for (p, g) in self.popups.iter_mut().zip(&want).take(keep) {
+            if p.geo != *g {
+                if let Some(h) = p.handle {
+                    let size = gpui::size(px(g.width), px(g.height));
+                    h.update(cx, |_, w, _| w.resize(size)).ok();
+                }
+                p.geo = *g;
+            }
+        }
         let stale: Vec<PopupWin> = self.popups.drain(keep..).collect();
         for p in stale {
             self.drop_popup(p, cx);
