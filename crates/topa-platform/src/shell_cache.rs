@@ -83,8 +83,10 @@ pub fn save_menu(kind: &str, items: &[ShellItem], avoid: &[String]) {
 pub fn record_kind(kind: &str) {
     if let Some(dir) = crate::settings::config_dir() {
         update_kinds(&dir, |list| {
+            // 멈춘 표시는 읽기에 성공(`save_menu`)할 때만 풀린다.
+            let stuck = list.iter().find(|(k, _)| k == kind).is_some_and(|(_, s)| *s);
             list.retain(|(k, _)| k != kind);
-            list.insert(0, (kind.to_string(), false));
+            list.insert(0, (kind.to_string(), stuck));
         });
     }
 }

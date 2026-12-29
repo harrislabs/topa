@@ -41,6 +41,13 @@ static MANUAL_SAFE: AtomicBool = AtomicBool::new(false);
 /// 탐색기 항목을 우클릭에 넣는지(설정). 읽기가 너무 오래 걸리면 자동으로 꺼진다.
 static ITEMS_ON: AtomicBool = AtomicBool::new(true);
 
+static AUTO_OFF: AtomicBool = AtomicBool::new(false);
+
+/// 설정 파일에 저장할 값: 읽기가 오래 걸려 자동으로 꺼진 것은 사용자가 끈 것이 아니므로 켜진 채로 둔다.
+pub fn items_user_pref() -> bool {
+    items_enabled() || AUTO_OFF.load(AtOrd::SeqCst)
+}
+
 const ITEMS_OFF_FILE: &str = "shell-items-off.txt";
 
 fn items_off_marker() -> Option<std::path::PathBuf> {
@@ -51,6 +58,7 @@ fn items_off_marker() -> Option<std::path::PathBuf> {
 pub fn init_items(on: bool) {
     let auto_off = items_off_marker().is_some_and(|p| p.exists());
     ITEMS_ON.store(on && !auto_off, AtOrd::SeqCst);
+    AUTO_OFF.store(on && auto_off, AtOrd::SeqCst);
 }
 
 pub fn items_enabled() -> bool {
@@ -60,6 +68,7 @@ pub fn items_enabled() -> bool {
 /// 사용자가 설정에서 바꿨을 때. 끄면 준비해 둔 호스트도 거둔다.
 pub fn set_shell_items_user(on: bool) {
     ITEMS_ON.store(on, AtOrd::SeqCst);
+    AUTO_OFF.store(false, AtOrd::SeqCst);
     if on && let Some(path) = items_off_marker() {
         let _ = std::fs::remove_file(path);
     }
@@ -72,6 +81,7 @@ pub fn set_shell_items_user(on: bool) {
 /// 읽기가 너무 오래 걸렸다: 탐색기 항목을 끄고 설정 파일에도 남긴다(다음 실행에도 꺼져 있다).
 fn disable_items(reason: &str) {
     if ITEMS_ON.swap(false, AtOrd::SeqCst) {
+        AUTO_OFF.store(true, AtOrd::SeqCst);
         crate::append_log("shell.log", &format!("탐색기 항목을 껐습니다({reason}). 설정에서 다시 켤 수 있습니다"));
         // 설정 파일은 화면 쪽이 저장하므로 여기서는 건드리지 않고, 작은 표지 파일만 남긴다(동시에 쓰다 설정이 깨지지 않게).
         if let Some(path) = items_off_marker() {
@@ -149,6 +159,13 @@ fn park_abandoned(child: Child, blocks: bool) {
 /// 그 밖의 항목(긴 이름의 확장 항목)은 물어보면 그 확장에 추가 호출이 가므로 묻지 않는다.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn should_look_up_verb(offset: u32, label: &str) -> bool {
+    // 표준 항목 이름이면 번호가 멀어도 묻는다(확장이 많아 번호가 밀리거나 이름이 긴 현지화 문구여도 우리 메뉴와 겹치지 않게).
+    const STANDARD: [&str; 14] =
+        ["열기", "잘라내기", "복사", "붙여넣기", "삭제", "이름 바꾸기", "탐색", "open", "cut", "copy", "paste", "delete", "rename", "explore"];
+    let l = label.trim().to_lowercase();
+    if STANDARD.contains(&l.as_str()) {
+        return true;
+    }
     offset < 64 && label.chars().count() <= 24
 }
 
@@ -270,8 +287,8 @@ pub fn parse_menu(lines: impl IntoIterator<Item = String>) -> Result<Vec<ShellIt
         let mut it = line.split('\t');
         match it.next() {
             Some("M") => {
-                let id = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let depth: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                // 숫자가 깨진 줄은 건너뛴다(실행할 수 있는 0번 항목으로 둔갑하지 않게).
+                let (Some(id), Some(depth)) = (it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse::<usize>().ok())) else { continue };
                 let flags: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let verb = it.next().unwrap_or("").to_string();
                 let label = it.next().unwrap_or("").to_string();
@@ -599,10 +616,14 @@ impl Drop for Host {
         }
         if let Some(mut child) = child {
             std::thread::spawn(move || {
-                // 말을 안 듣는 호스트는 잠깐 뒤 죽인다.
-                std::thread::sleep(Duration::from_secs(2));
-                let _ = child.kill();
-                let _ = child.wait();
+                // 확장 호출 안에서 끝내지 않으려고 죽이지 않는다. 잠깐 기다려 끝났으면 거두고, 아니면 놓아준 호스트로 올려 10분 뒤 정리한다.
+                for _ in 0..50 {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                park_abandoned(child, false);
             });
         }
     }
@@ -670,6 +691,12 @@ pub fn shutdown_hosts() {
     let warm = WARM.lock().ok().and_then(|mut w| w.take());
     if let Some(host) = warm {
         host.kill();
+    }
+    // 놓아준 호스트도 설치를 막으므로 끝낸다(업데이트는 앱을 끝내기로 정한 뒤라 이 경우에는 강제로 끝내도 된다).
+    if let Ok(mut list) = ABANDONED.lock() {
+        for a in list.iter_mut() {
+            let _ = a.child.kill();
+        }
     }
 }
 
@@ -859,12 +886,12 @@ impl ShellMenu {
         let (dir, paths) = (dir.to_string(), paths.to_vec());
         std::thread::spawn(move || {
             let result = Self::open_uncached(&dir, &paths);
-            SPEC_BUSY.store(false, AtOrd::SeqCst);
             let (lock, cv) = &*slot;
             if let Ok(mut s) = lock.lock() {
                 *s = Some(result);
             }
             cv.notify_all();
+            SPEC_BUSY.store(false, AtOrd::SeqCst);
         });
     }
 
@@ -873,6 +900,8 @@ impl ShellMenu {
         let result = Self::open_read(dir, paths);
         let kind = crate::shell_cache::kind_of(paths);
         match &result {
+            // 여러 개를 고른 메뉴는 한 종류의 저장본으로 삼지 않는다(다음에 하나만 우클릭할 때 "N개 …" 같은 항목이 먼저 보이는 것을 막는다).
+            Ok(_) if paths.len() > 1 => {}
             Ok(menu) => {
                 let mut avoid: Vec<String> = Vec::new();
                 for p in paths {
@@ -1041,6 +1070,18 @@ fn run_fake_host() -> i32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn timeout_text_matches_the_timeout() {
+        assert!(TIMEOUT_MSG.contains(&format!("{}초", QUERY_TIMEOUT.as_secs())));
+    }
+
+    #[test]
+    fn broken_menu_lines_are_skipped() {
+        let items = parse_menu(["M	x	0	0		깨짐".to_string(), "M	5	0	0		열기".to_string(), "END".to_string()]).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 5);
+    }
+
+    #[test]
     fn abandoned_hosts_are_reaped_after_the_limit() {
         let t0 = Instant::now();
         assert_eq!(reap_remaining(t0, t0, ABANDON_REAP), ABANDON_REAP);
@@ -1052,7 +1093,10 @@ mod tests {
     #[test]
     fn verbs_are_only_asked_for_default_looking_items() {
         assert!(should_look_up_verb(3, "복사"));
-        assert!(!should_look_up_verb(80, "복사"));
+        assert!(should_look_up_verb(80, "복사"));
+        assert!(!should_look_up_verb(80, "압축 풀기"));
+        assert!(should_look_up_verb(63, "x"));
+        assert!(!should_look_up_verb(64, "x"));
         assert!(!should_look_up_verb(3, "Open with some very long extension item"));
     }
 

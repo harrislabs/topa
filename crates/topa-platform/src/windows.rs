@@ -91,7 +91,7 @@ pub fn run_shell_host() -> i32 {
         // 미리 띄운 호스트는 요청이 올 때까지 아무것도 켜지 않는다. 메시지를 처리하지 않는 스레드가 OLE 를 켜 둔 채
         // 오래 기다리면(STA 는 창 메시지를 처리해야 한다) 시스템의 다른 프로그램이 그 스레드를 기다리며 막힐 수 있다.
         // 힌트를 받을 때만(설정에서 미리 읽기를 켠 경우) OLE 를 켜고 데운다.
-        while let Ok(line) = rx.recv() {
+        while let Some(line) = recv_pumping(&rx) {
             match line.split_once('\t') {
                 Some(("WARM", ext)) => {
                     if !ole_ready {
@@ -116,10 +116,13 @@ pub fn run_shell_host() -> i32 {
     std::panic::set_hook(Box::new(|info| {
         let msg = clean_label(&format!("호스트 패닉: {info}"));
         crate::append_log("crash.log", &msg);
-        say(&format!("ERR\t{msg}"));
+        // 데우기(`warm_probe`) 안의 패닉은 삼켜지므로, 앱이 응답으로 오해하지 않게 표준 출력에는 쓰지 않는다.
+        if !IN_PROBE.with(std::cell::Cell::get) {
+            say(&format!("ERR\t{msg}"));
+        }
         let _ = writeln!(std::io::stderr(), "{msg}");
     }));
-    let mut lines = pending.into_iter().chain(rx.iter()).map(Ok::<String, std::io::Error>);
+    let mut lines = pending.into_iter().chain(std::iter::from_fn(|| recv_pumping(&rx))).map(Ok::<String, std::io::Error>);
 
     // 메뉴를 고르지 않고 닫으면(`CLOSE`) 같은 프로세스가 다음 요청을 받는다. 확장 DLL 이 이미 올라 있어 두 번째부터 빠르다.
     {
@@ -262,6 +265,10 @@ pub fn run_shell_host() -> i32 {
     }
 }
 
+thread_local! {
+    static IN_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// 종류 하나의 메뉴를 만들어 확장 DLL 이 미리 올라오게 한다. 결과는 버린다.
 /// `ext` 는 확장자(`txt`), 폴더(`@folder`), 폴더 빈 곳(`@bg`). 메뉴는 탐색기와 같은 경로(`build_menu`)로만 만든다.
 fn warm_probe(ext: &str) {
@@ -285,6 +292,7 @@ fn warm_probe(ext: &str) {
     };
     let t = Instant::now();
     busy_begin(WARM_BUDGET);
+    IN_PROBE.with(|f| f.set(true));
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: 만든 메뉴는 바로 해제한다.
         unsafe {
@@ -293,6 +301,7 @@ fn warm_probe(ext: &str) {
             }
         }
     });
+    IN_PROBE.with(|f| f.set(false));
     busy_end();
     crate::append_log("shell.log", &format!("미리 데우기 {label}: {}ms", t.elapsed().as_millis()));
 }
@@ -494,7 +503,7 @@ pub fn tie_to_app(child: &std::process::Child) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -503,7 +512,8 @@ pub fn tie_to_app(child: &std::process::Child) -> bool {
         unsafe {
             let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else { return 0 };
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // 호스트가 실행한 프로그램(열기·압축 풀기 등)은 묶음에서 빠져, 앱이 끝나도 계속 돈다.
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
             let ok = SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -523,6 +533,28 @@ pub fn tie_to_app(child: &std::process::Child) -> bool {
 
 /// 데우는 사이에 들어온 줄을 처리한다: 힌트(`WARM`)는 바로 데우고, 요청 줄은 `pending` 에 모아 둔다.
 /// 요청이 왔으면 `false`(데우기를 멈추고 요청부터 처리한다).
+/// 다음 줄을 기다리되, 기다리는 동안 이 스레드의 창 메시지를 계속 처리한다.
+/// OLE 를 켠 스레드가 메시지를 처리하지 않고 오래 막혀 있으면 그 스레드(와 확장이 만든 창)를 기다리는 다른 프로그램이 같이 멈출 수 있다.
+fn recv_pumping(rx: &std::sync::mpsc::Receiver<String>) -> Option<String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: 이 스레드의 메시지 큐를 비운다.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: 방금 받은 메시지를 그대로 전달한다.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(line) => return Some(line),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 fn drain_pending(
     rx: &std::sync::mpsc::Receiver<String>,
     pending: &mut Vec<String>,
@@ -929,7 +961,17 @@ fn menu_label(text: &str) -> String {
             out.push(c);
         }
     }
-    out.trim().to_string()
+    // 한글 등 메뉴는 "복사(&C)" 처럼 끝에 단축키 글자를 붙인다. 앱 메뉴와 맞추려고 그 꼬리를 뗀다.
+    let t = out.trim();
+    if let Some(head) = t.strip_suffix(')')
+        && let Some(open) = head.rfind('(')
+        && head[open + 1..].chars().count() == 1
+        && head[open + 1..].chars().all(|c| c.is_ascii_alphanumeric())
+        && open > 0
+    {
+        return head[..open].trim_end().to_string();
+    }
+    t.to_string()
 }
 
 unsafe fn invoke(cm: &IContextMenu, id: u32) {
@@ -998,7 +1040,7 @@ mod tests {
 
     #[test]
     fn labels_drop_mnemonics_and_shortcut_hints() {
-        assert_eq!(menu_label("열기(&O)\tEnter"), "열기(O)");
+        assert_eq!(menu_label("열기(&O)\tEnter"), "열기");
         assert_eq!(menu_label("A && B"), "A & B");
         assert_eq!(menu_label("  "), "");
     }

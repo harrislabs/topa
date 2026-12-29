@@ -2481,7 +2481,6 @@ impl TopaView {
     /// 클릭한 자리에 우클릭 메뉴를 연다. 화면 가장자리에서 잘리지 않게 안쪽으로 당긴다.
     fn open_menu(&mut self, pos: Point<Pixels>, window: &Window, kind: MenuKind, cx: &mut Context<Self>) {
         topa_platform::crash::crumb("우클릭 시작");
-        topa_platform::crash::menu_open_begin();
         self.open_menu_kind(pos, window, kind);
         self.open_shell_menu(cx);
     }
@@ -2510,6 +2509,8 @@ impl TopaView {
         topa_platform::crash::menu_open_done();
         self.menu = None;
         self.shell = None;
+        // 아직 오지 않은 읽기 결과는 버려지게 한다.
+        self.shell_gen += 1;
         // 쓰고 난 호스트가 돌아오면 같은 대상을 다시 미리 읽을 수 있게 한다.
         self.pf_done = false;
     }
@@ -2568,6 +2569,8 @@ impl TopaView {
         self.shell = Some(state);
         self.shell_gen += 1;
         topa_platform::crash::crumb("비동기 읽기 시작");
+        // 실제로 호스트에서 읽을 때만 "우클릭 도중" 표지를 남긴다.
+        topa_platform::crash::menu_open_begin();
         let generation = self.shell_gen;
         let started = std::time::Instant::now();
         cx.notify();
@@ -2576,7 +2579,8 @@ impl TopaView {
                 .background_executor()
                 .spawn(async move { topa_platform::shell_menu::ShellMenu::open(&dir, &paths) })
                 .await;
-            topa_platform::append_log("shell.log", &format!("우클릭 → 탐색기 항목 도착: {}ms", started.elapsed().as_millis()));
+            let took = started.elapsed().as_millis();
+            std::thread::spawn(move || topa_platform::append_log("shell.log", &format!("우클릭 → 탐색기 항목 도착: {took}ms")));
             this.update(cx, |this, cx| {
                 // 기다리는 사이 메뉴가 닫혔거나 다시 열렸으면 결과(와 호스트)를 버린다.
                 if this.shell_gen != generation {
@@ -2605,7 +2609,8 @@ impl TopaView {
                         }
                         Err(e) if state.stale.is_some() => {
                             // 읽지 못해도 지난번 항목은 남기고 안내만 붙인다.
-                            topa_platform::append_log("shell.log", &format!("탐색기 항목 읽기 실패(지난번 항목 유지): {e}"));
+                            let note = format!("탐색기 항목 읽기 실패(지난번 항목 유지): {e}");
+                            std::thread::spawn(move || topa_platform::append_log("shell.log", &note));
                             state.pending_pick = None;
                             state.stale_drill = None;
                             state.loading = None;
@@ -4382,7 +4387,7 @@ impl TopaView {
             shell_prefetch: self.shell_prefetch,
             shell_recall: self.shell_recall,
             shell_safe: self.shell_safe,
-            shell_items: topa_platform::shell_menu::items_enabled(),
+            shell_items: topa_platform::shell_menu::items_user_pref(),
             language: self.language.clone(),
             hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,
