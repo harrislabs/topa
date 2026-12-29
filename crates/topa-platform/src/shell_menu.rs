@@ -28,7 +28,7 @@ const REUSE_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const HOST_BUDGET: Duration = Duration::from_secs(30);
 
 /// 메뉴 읽기가 시간 안에 끝나지 않았을 때의 오류 문장.
-pub const TIMEOUT_MSG: &str = "셸 메뉴가 25초 안에 준비되지 않아 취소했습니다";
+pub const TIMEOUT_MSG: &str = "셸 메뉴가 25초 안에 준비되지 않아 취소했습니다. 탐색기 항목은 꺼 두었습니다(설정에서 켤 수 있음)";
 
 // ---- 안전 모드 ----
 //
@@ -40,6 +40,49 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtOrd};
 
 /// 설정에서 사용자가 켠 안전 모드.
 static MANUAL_SAFE: AtomicBool = AtomicBool::new(false);
+/// 탐색기 항목을 우클릭에 넣는지(설정). 읽기가 너무 오래 걸리면 자동으로 꺼진다.
+static ITEMS_ON: AtomicBool = AtomicBool::new(true);
+
+pub fn init_items(on: bool) {
+    ITEMS_ON.store(on, AtOrd::SeqCst);
+}
+
+pub fn items_enabled() -> bool {
+    ITEMS_ON.load(AtOrd::SeqCst)
+}
+
+/// 사용자가 설정에서 바꿨을 때. 끄면 준비해 둔 호스트도 거둔다.
+pub fn set_shell_items_user(on: bool) {
+    ITEMS_ON.store(on, AtOrd::SeqCst);
+    if !on {
+        discard_prefetch();
+        drop(WARM.lock().ok().and_then(|mut w| w.take()));
+    }
+}
+
+/// 읽기가 너무 오래 걸렸다: 탐색기 항목을 끄고 설정 파일에도 남긴다(다음 실행에도 꺼져 있다).
+fn disable_items(reason: &str) {
+    if ITEMS_ON.swap(false, AtOrd::SeqCst) {
+        crate::append_log("shell.log", &format!("탐색기 항목을 껐습니다({reason}). 설정에서 다시 켤 수 있습니다"));
+        let mut s = crate::Settings::load();
+        s.shell_items = false;
+        let _ = s.save();
+    }
+    discard_prefetch();
+    drop(WARM.lock().ok().and_then(|mut w| w.take()));
+}
+
+/// 놓아준(끝내지 않고 둔) 호스트 프로세스들. 막힌 확장 안에서 프로세스를 강제로 끝내지 않으려는 것이다.
+/// `true` 는 첫 읽기가 시간 초과로 놓아준 것(이게 살아 있는 동안은 새 호스트를 띄우지 않는다).
+static ABANDONED: Mutex<Vec<(Child, bool)>> = Mutex::new(Vec::new());
+
+/// 놓아준 호스트 중 막힌 채 아직 살아 있는 것이 있는지.
+fn blocked_by_abandoned() -> bool {
+    let Ok(mut list) = ABANDONED.lock() else { return false };
+    list.retain_mut(|(c, _)| matches!(c.try_wait(), Ok(None)));
+    list.iter().any(|(_, blocks)| *blocks)
+}
+
 /// 이번 실행에서 호스트가 멈추거나 죽어 자동으로 걸린 안전 모드.
 static TRIPPED: AtomicBool = AtomicBool::new(false);
 /// 자동 안전 모드가 이어지는 기간.
@@ -319,6 +362,12 @@ struct Host {
 
 impl Host {
     fn spawn(warm: bool) -> Result<Arc<Self>, String> {
+        if !items_enabled() {
+            return Err("탐색기 항목이 꺼져 있습니다".into());
+        }
+        if blocked_by_abandoned() {
+            return Err("이전 탐색기 항목 읽기가 아직 끝나지 않았습니다".into());
+        }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
         cmd.arg("--shell-host");
@@ -390,6 +439,19 @@ impl Host {
         }
     }
 
+    /// 막힌 호스트를 강제로 끝내지 않고 놓아준다: `QUIT` 을 보내고 입력을 닫아, 호출이 스스로 끝나면 알아서 종료하게 둔다.
+    /// 확장·서비스가 호출 도중 호출자가 사라지면 막힌 상태가 남을 수 있어서다.
+    fn abandon(&self, blocks: bool) {
+        let _ = self.send("QUIT\n");
+        drop(self.stdin.lock().ok().and_then(|mut s| s.take()));
+        if let Some(child) = self.child.lock().ok().and_then(|mut c| c.take()) {
+            crate::append_log("shell.log", &format!("호스트를 놓아줌 pid={} (나이 {}초, 끝나기를 기다리지 않고 둠)", child.id(), self.born.elapsed().as_secs()));
+            if let Ok(mut list) = ABANDONED.lock() {
+                list.push((child, blocks));
+            }
+        }
+    }
+
     /// `request` 를 보내고 `END`/`ERR` 까지의 응답 줄을 모아 트리로 만든다. 소요 시간 줄(`T`)은 로그에 남긴다.
     fn query(&self, request: &str, what: &str) -> Result<Vec<ShellItem>, String> {
         self.query_timed(request, what, QUERY_TIMEOUT, true)
@@ -423,9 +485,10 @@ impl Host {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     drop(rx);
-                    self.kill();
+                    self.abandon(trip);
                     if trip {
                         trip_safe("시간 초과");
+                        disable_items("읽기가 시간 안에 끝나지 않음");
                     }
                     return Err(TIMEOUT_MSG.into());
                 }

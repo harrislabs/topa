@@ -80,6 +80,8 @@ pub struct Settings {
     pub shell_recall: bool,
     /// 탐색기 메뉴 안전 모드: 우클릭할 때 말고는 셸 확장을 부르지 않는다(미리 띄운 호스트·웜업·미리 읽기 끔).
     pub shell_safe: bool,
+    /// 우클릭에 탐색기 항목을 넣을지(읽기가 너무 오래 걸리면 자동으로 꺼진다).
+    pub shell_items: bool,
     /// 목록에서 감춘 열(`modified`, `kind`, `size`). 이름 열은 항상 보인다.
     pub hidden_columns: Vec<String>,
     /// 화면 언어. `system`(OS 설정을 따름), `ko`, `en` 중 하나.
@@ -117,6 +119,7 @@ impl Default for Settings {
             shell_prefetch: false,
             shell_recall: false,
             shell_safe: false,
+            shell_items: true,
             hidden_columns: Vec::new(),
             language: "system".into(),
             show_hidden: false,
@@ -185,6 +188,11 @@ impl Settings {
                         s.shell_prefetch = v;
                     }
                 }
+                "shell_items" => {
+                    if let Ok(v) = value.parse() {
+                        s.shell_items = v;
+                    }
+                }
                 "shell_safe" => {
                     if let Ok(v) = value.parse() {
                         s.shell_safe = v;
@@ -245,6 +253,9 @@ impl Settings {
         if self.shell_safe {
             out.push_str("shell_safe=true\n");
         }
+        if !self.shell_items {
+            out.push_str("shell_items=false\n");
+        }
         if (self.zoom - 1.0).abs() > 0.001 {
             out.push_str(&format!("zoom={}\n", self.zoom));
         }
@@ -302,6 +313,13 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn shell_items_default_on_and_saved_only_when_off() {
+        assert!(Settings::parse("").shell_items);
+        assert!(!Settings::parse("shell_items=false\n").shell_items);
+        assert!(!Settings::default().render().contains("shell_items"));
+    }
+
+    #[test]
     fn log_trim_never_splits_a_korean_char() {
         // 가운데가 3바이트 글자 한가운데에 걸리는 모든 길이에서 패닉하지 않아야 한다.
         for n in 1..40 {
@@ -329,6 +347,7 @@ mod tests {
             shell_prefetch: true,
             shell_recall: true,
             shell_safe: true,
+            shell_items: false,
             hidden_columns: vec!["kind".into(), "size".into()],
             language: "en".into(),
             show_hidden: true,

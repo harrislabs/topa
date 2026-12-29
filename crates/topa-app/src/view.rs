@@ -2519,6 +2519,12 @@ impl TopaView {
         if !topa_platform::shell_menu::supported() {
             return;
         }
+        if !topa_platform::shell_menu::items_enabled() {
+            // 꺼져 있으면 호스트를 띄우지 않고 안내 한 줄만 보인다.
+            self.shell = Some(ShellState { error: Some(tr("탐색기 항목이 꺼져 있습니다. 설정에서 켤 수 있습니다").to_string()), ..Default::default() });
+            self.shell_gen += 1;
+            return;
+        }
         let pane = self.layout.focus();
         let Some(dir) = self.pane_location(pane) else { return };
         if dir.scheme() != "local" {
@@ -4300,6 +4306,13 @@ impl TopaView {
         cx.notify();
     }
 
+    fn toggle_shell_items(&mut self, cx: &mut Context<Self>) {
+        topa_platform::shell_menu::set_shell_items_user(!topa_platform::shell_menu::items_enabled());
+        self.pf_done = false;
+        self.persist();
+        cx.notify();
+    }
+
     fn toggle_shell_safe(&mut self, cx: &mut Context<Self>) {
         self.shell_safe = !self.shell_safe;
         topa_platform::shell_menu::set_manual_safe(self.shell_safe);
@@ -4369,6 +4382,7 @@ impl TopaView {
             shell_prefetch: self.shell_prefetch,
             shell_recall: self.shell_recall,
             shell_safe: self.shell_safe,
+            shell_items: topa_platform::shell_menu::items_enabled(),
             language: self.language.clone(),
             hidden_columns: Vec::new(),
             show_hidden: self.show_hidden,

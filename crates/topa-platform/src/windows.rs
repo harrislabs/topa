@@ -296,42 +296,128 @@ const QUERY_BUDGET: Duration = crate::shell_menu::HOST_BUDGET;
 const WARM_BUDGET: Duration = crate::shell_menu::HOST_BUDGET;
 
 static HOST_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-/// 지금 하는 일의 마감(호스트가 뜬 뒤 ms). 0 이면 쉬는 중.
-static DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 지금 하는 일을 시작한 때(호스트가 뜬 뒤 ms). 0 이면 쉬는 중.
+static BUSY_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn host_ms() -> u64 {
     HOST_START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-fn busy_begin(budget: Duration) {
-    DEADLINE_MS.store(host_ms() + budget.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+fn busy_begin(_budget: Duration) {
+    BUSY_SINCE_MS.store(host_ms().max(1), std::sync::atomic::Ordering::SeqCst);
 }
 
 fn busy_end() {
-    DEADLINE_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+    BUSY_SINCE_MS.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// 확장이 멈추면 이 프로세스가 그 확장의 잠금을 쥔 채 남아, 같은 확장을 쓰는 다른 곳의 메뉴까지 막을 수 있다.
-/// 일이 마감을 넘기면 남은 확장 후보를 기록하고 프로세스를 스스로 끝낸다.
+/// 일하는 스레드가 5초 넘게 한 호출 안에 머물면 3초마다 그 스레드의 호출 스택에 있는 모듈 이름을 로그에 남긴다.
+/// 프로세스는 끝내지 않는다: 확장이 호출 도중에 호출자가 사라지면 확장·서비스가 막힌 채 남을 수 있어서다.
+/// 호출이 스스로 끝나거나(응답) 앱이 입력을 닫으면(`QUIT`/끊김) 호스트는 알아서 끝난다.
 fn start_watchdog() {
+    use windows::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
     let _ = host_ms();
-    let _ = std::thread::Builder::new().name("shell-watchdog".into()).spawn(|| {
+    // SAFETY: 이 스레드의 핸들을 얻을 뿐이다. 호스트가 끝날 때까지 열어 둔다.
+    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, false, GetCurrentThreadId()) }.ok().map(|h| h.0 as usize);
+    let _ = std::thread::Builder::new().name("shell-watchdog".into()).spawn(move || {
+        let mut last_sample = 0u64;
+        let mut over_logged = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let deadline = DEADLINE_MS.load(std::sync::atomic::Ordering::SeqCst);
-            if deadline != 0 && host_ms() > deadline {
-                crate::append_log(
-                    "shell.log",
-                    &format!("호스트가 마감을 넘겨 스스로 끝냅니다. 그때 올라 있던 외부 모듈: {}", loaded_third_party_modules()),
-                );
-                // SAFETY: 이 프로세스를 끝낸다. 멈춘 확장 안에서는 정상 종료 절차도 돌지 않을 수 있어 강제로 끝낸다.
-                unsafe {
-                    let _ = windows::Win32::System::Threading::TerminateProcess(windows::Win32::System::Threading::GetCurrentProcess(), 3);
-                }
-                return;
+            let since = BUSY_SINCE_MS.load(std::sync::atomic::Ordering::SeqCst);
+            if since == 0 {
+                last_sample = 0;
+                over_logged = false;
+                continue;
+            }
+            let now = host_ms();
+            let busy = now.saturating_sub(since);
+            if busy >= 5000 && now.saturating_sub(last_sample) >= 3000 {
+                last_sample = now;
+                let stack = thread.map_or_else(|| "모름".to_string(), sample_stack_modules);
+                crate::append_log("shell.log", &format!("호스트가 {}초째 한 호출 안에 있음. 호출 스택의 모듈: {stack}", busy / 1000));
+            }
+            if !over_logged && busy > crate::shell_menu::HOST_BUDGET.as_millis() as u64 {
+                over_logged = true;
+                crate::append_log("shell.log", &format!("호스트가 마감을 넘겼지만 끝내지 않고 둡니다. 올라 있는 외부 모듈: {}", loaded_third_party_modules()));
             }
         }
     });
+}
+
+/// 다른 스레드를 잠깐 세워 호출 스택의 프레임 주소를 모으고, 각 주소가 속한 모듈 이름을 안쪽부터 늘어놓는다.
+/// 세워 둔 동안에는 메모리를 할당하거나 잠금을 잡을 수 있는 일을 하지 않는다(고정 크기 배열만 쓴다).
+#[cfg(target_arch = "x86_64")]
+fn sample_stack_modules(thread: usize) -> String {
+    use windows::Win32::Foundation::{HANDLE, HMODULE};
+    use windows::Win32::System::Diagnostics::Debug::{
+        CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+    };
+    use windows::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
+    };
+    use windows::Win32::System::Threading::{ResumeThread, SuspendThread};
+    let handle = HANDLE(thread as *mut c_void);
+    let mut pcs = [0u64; 40];
+    let mut n = 0usize;
+    // SAFETY: 스레드를 세우고 컨텍스트를 읽은 뒤 풀로 푼다. 세워 둔 동안은 배열에만 쓴다.
+    unsafe {
+        if SuspendThread(handle) == u32::MAX {
+            return "스레드를 세우지 못함".into();
+        }
+        let mut ctx: CONTEXT = std::mem::zeroed();
+        ctx.ContextFlags = CONTEXT_FULL_AMD64;
+        if GetThreadContext(handle, &mut ctx).is_ok() {
+            while n < pcs.len() {
+                let pc = ctx.Rip;
+                if pc == 0 {
+                    break;
+                }
+                pcs[n] = pc;
+                n += 1;
+                let mut base = 0u64;
+                let entry = RtlLookupFunctionEntry(pc, &mut base, None);
+                if entry.is_null() {
+                    break;
+                }
+                let mut handler_data: *mut c_void = std::ptr::null_mut();
+                let mut frame = 0u64;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, entry, &mut ctx, &mut handler_data, &mut frame, None);
+            }
+        }
+        ResumeThread(handle);
+    }
+    let mut names: Vec<String> = Vec::new();
+    for &pc in &pcs[..n] {
+        let mut module = HMODULE::default();
+        // SAFETY: 주소가 속한 모듈의 핸들을 참조 수를 늘리지 않고 얻는다.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(pc as usize as *const u16),
+                &mut module,
+            )
+        }
+        .is_ok();
+        let name = if ok {
+            let mut buf = [0u16; 520];
+            // SAFETY: 버퍼 크기를 넘기지 않는다.
+            let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
+            let path = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+            path.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+        } else {
+            "?".into()
+        };
+        if names.last() != Some(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() { "없음".into() } else { names.join(" ← ") }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn sample_stack_modules(_thread: usize) -> String {
+    "이 CPU 에서는 지원하지 않음".into()
 }
 
 /// 이 프로세스에 올라와 있는 Windows 밖(시스템 폴더 아님)의 DLL 이름들. 멈춘 확장을 좁히는 단서다.
@@ -647,6 +733,28 @@ unsafe fn find_child_by_enum(folder: &IShellFolder, name: &str) -> Option<Pidl> 
 }
 
 /// 선택한 항목들(또는 폴더의 빈 곳)의 `IContextMenu` 를 얻어 메뉴를 채운다.
+/// 확장에 넘길 보이지 않는 소유 창(크기 0, 이 스레드 소유). 탐색기는 늘 창을 넘기고, 일부 확장은 창이 없으면 곤란해한다.
+/// 만들지 못하면 빈 핸들을 쓴다.
+fn owner_window() -> HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+    thread_local! {
+        static OWNER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+    OWNER.with(|cell| {
+        if cell.get() == 0 {
+            // SAFETY: 미리 등록된 "STATIC" 클래스로 크기 0 의 보이지 않는 팝업 창을 만든다.
+            let hwnd = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("topa-shell-owner"), WS_POPUP, 0, 0, 0, 0, None, None, None, None)
+            };
+            cell.set(hwnd.map_or(-1, |h| h.0 as isize));
+        }
+        match cell.get() {
+            -1 | 0 => HWND::default(),
+            v => HWND(v as *mut c_void),
+        }
+    })
+}
+
 unsafe fn build_menu(
     dir: Option<&str>,
     paths: &[String],
@@ -661,7 +769,7 @@ unsafe fn build_menu(
         let folder: IShellFolder =
             unsafe { SHBindToObject(None, pidl.0, None) }.map_err(|e| format!("폴더를 열지 못했습니다: {e}"))?;
         keep.push(pidl);
-        unsafe { folder.CreateViewObject(HWND::default()) }
+        unsafe { folder.CreateViewObject(owner_window()) }
             .map_err(|e| format!("폴더 메뉴를 만들지 못했습니다: {e}"))?
     } else {
         let mut full: Vec<Pidl> = Vec::new();
@@ -683,7 +791,7 @@ unsafe fn build_menu(
         }
         let parent = parent.ok_or("항목이 없습니다")?;
         // SAFETY: `children` 은 같은 부모 폴더의 자식 PIDL 이다.
-        let cm = unsafe { parent.GetUIObjectOf::<IContextMenu>(HWND::default(), &children, None) }
+        let cm = unsafe { parent.GetUIObjectOf::<IContextMenu>(owner_window(), &children, None) }
             .map_err(|e| format!("항목 메뉴를 만들지 못했습니다: {e}"))?;
         keep = full;
         cm
@@ -706,6 +814,7 @@ unsafe fn build_menu(
 unsafe fn read_menu(hmenu: HMENU, cm: &IContextMenu, subs: &mut Vec<(HMENU, i32)>, out: &mut String) {
     // SAFETY: `hmenu` 는 살아 있는 메뉴다.
     let count = unsafe { GetMenuItemCount(Some(hmenu)) };
+    let mut verb_ms: u128 = 0;
     for pos in 0..count.max(0) {
         let mut info = MENUITEMINFOW {
             cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
@@ -743,8 +852,20 @@ unsafe fn read_menu(hmenu: HMENU, cm: &IContextMenu, subs: &mut Vec<(HMENU, i32)
         }
         let sub = info.hSubMenu;
         if sub.0.is_null() {
-            // SAFETY: `info.wID` 는 이 메뉴 객체가 방금 알려 준 명령 번호다.
-            let verb = unsafe { verb_of(cm, info.wID) };
+            // 동사 조회는 항목마다 확장에 추가 호출을 보낸다. 느린 확장이 있으면 합계가 2초를 넘는 순간부터는 건너뛴다.
+            let verb = if verb_ms > 2000 {
+                String::new()
+            } else {
+                let t = Instant::now();
+                // SAFETY: `info.wID` 는 이 메뉴 객체가 방금 알려 준 명령 번호다.
+                let v = unsafe { verb_of(cm, info.wID) };
+                let took = t.elapsed().as_millis();
+                verb_ms += took;
+                if took >= 300 {
+                    crate::append_log("shell.log", &format!("느린 항목(동사 조회) \"{label}\": {took}ms"));
+                }
+                v
+            };
             out.push_str(&format!("M\t{}\t0\t{flags}\t{}\t{}\n", info.wID, clean_label(&verb), clean_label(&label)));
         } else {
             let token = subs.len();

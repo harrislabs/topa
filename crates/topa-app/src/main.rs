@@ -38,6 +38,7 @@ fn main() {
     // 창을 만들기 전에 셸 메뉴 호스트를 먼저 띄워, 확장 DLL 을 올리는 시간을 앱 시작과 겹친다.
     let boot = topa_platform::Settings::load();
     topa_platform::shell_menu::init_safe_mode(boot.shell_safe);
+    topa_platform::shell_menu::init_items(boot.shell_items);
     topa_platform::shell_menu::set_speculative(boot.shell_prefetch);
     topa_platform::shell_cache::init_cache();
     topa_platform::shell_menu::prewarm();
