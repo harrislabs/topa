@@ -143,9 +143,15 @@ fn update_kinds(dir: &Path, change: impl FnOnce(&mut Vec<(String, bool)>)) {
 
 fn write_atomic(dir: &Path, name: &str, text: &str) {
     let _ = fs::create_dir_all(dir);
-    let tmp = dir.join(format!("{name}.tmp"));
+    // 프로세스마다 다른 임시 이름을 써서, 앱과 미리 띄운 호스트가 동시에 써도 서로의 반쯤 쓴 파일을 게시하지 않게 한다.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     if fs::write(&tmp, text).is_ok() {
-        let _ = fs::rename(&tmp, dir.join(name));
+        if fs::rename(&tmp, dir.join(name)).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 

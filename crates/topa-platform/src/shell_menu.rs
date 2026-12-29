@@ -218,6 +218,11 @@ fn trip_safe(reason: &str) {
     drop(WARM.lock().ok().and_then(|mut w| w.take()));
 }
 
+thread_local! {
+    /// 지금 스레드가 미리 읽기(사용자가 시키지 않은 읽기)를 하는 중인지.
+    static IN_SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// 사용자가 설정에서 미리 읽기(웜업 힌트·호버 미리 읽기)를 켰는지. 꺼져 있으면 힌트도 보내지 않는다.
 static SPECULATIVE: AtomicBool = AtomicBool::new(false);
 
@@ -290,8 +295,8 @@ pub fn parse_menu(lines: impl IntoIterator<Item = String>) -> Result<Vec<ShellIt
                 // 숫자가 깨진 줄은 건너뛴다(실행할 수 있는 0번 항목으로 둔갑하지 않게).
                 let (Some(id), Some(depth)) = (it.next().and_then(|v| v.parse().ok()), it.next().and_then(|v| v.parse::<usize>().ok())) else { continue };
                 let flags: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                let verb = it.next().unwrap_or("").to_string();
-                let label = it.next().unwrap_or("").to_string();
+                let verb: String = it.next().unwrap_or("").chars().take(64).collect();
+                let label: String = it.next().unwrap_or("").chars().take(200).collect();
                 close_to(&mut stack, depth);
                 let item = ShellItem {
                     id,
@@ -565,7 +570,8 @@ impl Host {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     drop(rx);
                     self.abandon(trip);
-                    if trip {
+                    // 사용자가 우클릭하지 않은 미리 읽기가 느렸다고 탐색기 항목을 끄거나 안전 모드로 돌리지는 않는다(호스트는 그래도 놓아준다).
+                    if trip && !IN_SPECULATIVE.with(std::cell::Cell::get) {
                         trip_safe("시간 초과");
                         disable_items("읽기가 시간 안에 끝나지 않음");
                     }
@@ -885,7 +891,9 @@ impl ShellMenu {
         drop(guard);
         let (dir, paths) = (dir.to_string(), paths.to_vec());
         std::thread::spawn(move || {
-            let result = Self::open_uncached(&dir, &paths);
+            IN_SPECULATIVE.with(|f| f.set(true));
+            let result = guard_panic(|| Self::open_uncached(&dir, &paths));
+            IN_SPECULATIVE.with(|f| f.set(false));
             let (lock, cv) = &*slot;
             if let Ok(mut s) = lock.lock() {
                 *s = Some(result);

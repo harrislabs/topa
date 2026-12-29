@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, DispatchMessageW, EnumWindows, GetMenuItemCount, GetMenuItemInfoW,
     GetWindowThreadProcessId, HMENU, IsWindowVisible, MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED, MFS_GRAYED,
     MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MSG, PM_REMOVE, PeekMessageW,
-    SW_SHOWNORMAL, TranslateMessage, WM_INITMENUPOPUP,
+    SW_SHOWNORMAL, TranslateMessage, WM_INITMENUPOPUP, WM_QUIT,
 };
 use windows::core::{BOOL, HRESULT, Interface, PCSTR, PCWSTR, PSTR, PWSTR};
 
@@ -539,8 +539,15 @@ fn recv_pumping(rx: &std::sync::mpsc::Receiver<String>) -> Option<String> {
     use std::sync::mpsc::RecvTimeoutError;
     let mut msg = MSG::default();
     loop {
-        // SAFETY: 이 스레드의 메시지 큐를 비운다.
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        // 한 번에 처리하는 개수에 상한을 둔다(메시지가 계속 쏟아져도 요청 줄을 받으러 돌아오게).
+        for _ in 0..64 {
+            // SAFETY: 이 스레드의 메시지 큐에서 하나를 꺼낸다.
+            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                return None;
+            }
             // SAFETY: 방금 받은 메시지를 그대로 전달한다.
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -949,6 +956,11 @@ unsafe fn verb_of(cm: &IContextMenu, id: u32) -> String {
 /// 단축 글자 표시(`&`)와 탭 뒤의 단축키 안내를 지운다.
 fn menu_label(text: &str) -> String {
     let text = text.split('\t').next().unwrap_or("");
+    // "열기(&O)" 처럼 원문 끝에 괄호 안 단축키 표기가 있었는지(그냥 "Rotate (1)" 은 건드리지 않는다).
+    let had_tail = {
+        let t = text.trim_end();
+        t.ends_with(')') && t.len() >= 4 && t[..t.len() - 1].rsplit_once("(&").is_some_and(|(_, k)| k.chars().count() == 1)
+    };
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -963,7 +975,8 @@ fn menu_label(text: &str) -> String {
     }
     // 한글 등 메뉴는 "복사(&C)" 처럼 끝에 단축키 글자를 붙인다. 앱 메뉴와 맞추려고 그 꼬리를 뗀다.
     let t = out.trim();
-    if let Some(head) = t.strip_suffix(')')
+    if had_tail
+        && let Some(head) = t.strip_suffix(')')
         && let Some(open) = head.rfind('(')
         && head[open + 1..].chars().count() == 1
         && head[open + 1..].chars().all(|c| c.is_ascii_alphanumeric())
@@ -1042,6 +1055,8 @@ mod tests {
     fn labels_drop_mnemonics_and_shortcut_hints() {
         assert_eq!(menu_label("열기(&O)\tEnter"), "열기");
         assert_eq!(menu_label("A && B"), "A & B");
+        assert_eq!(menu_label("Rotate (1)"), "Rotate (1)");
+        assert_eq!(menu_label("복사(&C)"), "복사");
         assert_eq!(menu_label("  "), "");
     }
 }

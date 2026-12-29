@@ -2639,7 +2639,8 @@ impl TopaView {
         let menu = self.shell.take().and_then(|s| s.menu);
         self.close_menu();
         if let Some(menu) = menu {
-            menu.invoke(id);
+            // 호스트가 확장 호출에 막혀 파이프를 안 읽어도 화면이 멈추지 않게 별도 스레드에서 보낸다.
+            std::thread::spawn(move || menu.invoke(id));
             let pane = self.layout.focus();
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
@@ -2951,7 +2952,17 @@ impl TopaView {
                                     item.submenu = !item.children.is_empty();
                                 }
                             }
-                            Err(e) => s.error = Some(e),
+                            Err(e) => {
+                                // 하위 메뉴만 못 펼쳤다: 전체 항목을 오류 문구로 덮지 않고 그 단계에서 물러난다.
+                                topa_platform::append_log("shell.log", &format!("하위 메뉴 펼치기 실패: {e}"));
+                                if s.trail.starts_with(&path) {
+                                    s.trail.truncate(path.len().saturating_sub(1));
+                                }
+                                // 같은 실패가 호버할 때마다 되풀이되지 않게 하위 메뉴 표시를 거둔다.
+                                if let Some(item) = s.item_at_mut(&path) {
+                                    item.submenu = false;
+                                }
+                            }
                         }
                         cx.notify();
                     }

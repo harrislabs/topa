@@ -101,25 +101,19 @@ fn start_stall_watch(version: &'static str) {
 const MENU_FILE: &str = "menu-open.txt";
 static MENU_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// 표지 파일을 쓰고 지우는 일을 한 줄로 세운다(번호가 앞선 쪽만 이긴다: 곧바로 닫아도 지운 뒤에 다시 쓰이지 않게).
-static MENU_SEQ: Mutex<u64> = Mutex::new(0);
-
-fn menu_seq(bump: bool) -> u64 {
-    let mut g = MENU_SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if bump {
-        *g += 1;
-    }
-    *g
-}
+/// 표지에 대한 요청 번호(번호가 가장 앞선 요청만 파일에 반영한다). 화면 스레드는 이 숫자만 만지고 잠금을 잡지 않는다.
+static MENU_SEQ: AtomicU64 = AtomicU64::new(0);
+/// 표지 파일을 쓰고 지우는 스레드들끼리만 쓰는 잠금(화면 스레드는 잡지 않는다).
+static MENU_IO: Mutex<()> = Mutex::new(());
 
 /// 읽기를 시작했다: 표지를 남긴다(디스크 쓰기는 다른 스레드에서).
 pub fn menu_open_begin() {
     MENU_PENDING.store(true, Ordering::SeqCst);
-    let mine = menu_seq(true);
+    let mine = MENU_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let Some(dir) = crate::settings::config_dir() else { return };
-        let guard = MENU_SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard == mine {
+        let _io = MENU_IO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if MENU_SEQ.load(Ordering::SeqCst) == mine {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join(MENU_FILE), format!("pid={}\n{}", std::process::id(), recent()));
         }
@@ -129,11 +123,14 @@ pub fn menu_open_begin() {
 /// 메뉴가 무사히 그려졌거나 닫혔다: 표지를 지운다.
 pub fn menu_open_done() {
     if MENU_PENDING.swap(false, Ordering::SeqCst) {
-        let _ = menu_seq(true);
-        std::thread::spawn(|| {
+        let mine = MENU_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        std::thread::spawn(move || {
             if let Some(dir) = crate::settings::config_dir() {
-                let _guard = MENU_SEQ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = std::fs::remove_file(dir.join(MENU_FILE));
+                let _io = MENU_IO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                // 그 사이 새 읽기가 시작됐으면(번호가 올라갔으면) 새 표지를 지우지 않는다.
+                if MENU_SEQ.load(Ordering::SeqCst) == mine {
+                    let _ = std::fs::remove_file(dir.join(MENU_FILE));
+                }
             }
         });
     }
