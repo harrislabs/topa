@@ -56,6 +56,12 @@ pub fn menu_show_delay_ms() -> u64 {
 }
 
 /// 호스트 프로세스의 진입점. 종료 코드를 돌려준다.
+/// 호스트의 표준 출력에 한 줄을 쓴다. 앱이 이미 파이프를 닫았어도 패닉하지 않는다.
+fn say(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+}
+
 pub fn run_shell_host() -> i32 {
     // 확장이 죽어도 "응답하지 않음"·오류 창이 뜨지 않게 한다(앱이 그 창을 기다리며 멈춘 것처럼 보이지 않도록).
     // SAFETY: 프로세스 오류 모드만 바꾼다.
@@ -110,8 +116,8 @@ pub fn run_shell_host() -> i32 {
     std::panic::set_hook(Box::new(|info| {
         let msg = clean_label(&format!("호스트 패닉: {info}"));
         crate::append_log("crash.log", &msg);
-        println!("ERR\t{msg}");
-        eprintln!("{msg}");
+        say(&format!("ERR\t{msg}"));
+        let _ = writeln!(std::io::stderr(), "{msg}");
     }));
     let mut lines = pending.into_iter().chain(rx.iter()).map(Ok::<String, std::io::Error>);
 
@@ -148,7 +154,7 @@ pub fn run_shell_host() -> i32 {
     // OLE 를 요구하면 경로 해석이 E_INVALIDARG 로 실패하기 때문이다. 복사·잘라내기 명령도 OLE 클립보드를 쓴다.
     // SAFETY: 이 스레드를 단일 스레드 아파트(STA)로 한 번 초기화한다. 셸 확장이 요구하는 모델이다.
     if !ole_ready && unsafe { OleInitialize(None) }.is_err() {
-        println!("ERR\tCOM 을 초기화하지 못했습니다");
+        say("ERR\tCOM 을 초기화하지 못했습니다");
         return 1;
     }
 
@@ -161,7 +167,7 @@ pub fn run_shell_host() -> i32 {
         Ok(v) => v,
         Err(e) => {
             busy_end();
-            println!("ERR\t{}", clean_label(&e));
+            say(&format!("ERR\t{}", clean_label(&e)));
             return 1;
         }
     };
@@ -367,57 +373,62 @@ fn start_watchdog() {
     });
 }
 
-/// 다른 스레드를 잠깐 세워 호출 스택의 프레임 주소를 모으고, 각 주소가 속한 모듈 이름을 안쪽부터 늘어놓는다.
-/// 세워 둔 동안에는 메모리를 할당하거나 잠금을 잡을 수 있는 일을 하지 않는다(고정 크기 배열만 쓴다).
+/// 다른 스레드를 잠깐 세워 레지스터와 스택 위쪽 4KB 를 복사해 오고 바로 푼 다음, 복사본에서 모듈 안을 가리키는 주소를 찾아
+/// 모듈 이름을 안쪽부터 늘어놓는다(호출 스택을 푸는 함수는 쓰지 않는다: 세워 둔 스레드가 쥔 잠금을 건드릴 수 있어서다).
+/// 정확한 호출 순서는 아니지만 어느 확장 DLL 이 스택에 올라와 있는지는 나온다. 세워 둔 동안에는 고정 배열만 쓴다.
 #[cfg(target_arch = "x86_64")]
 fn sample_stack_modules(thread: usize) -> String {
     use windows::Win32::Foundation::{HANDLE, HMODULE};
-    use windows::Win32::System::Diagnostics::Debug::{
-        CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
-    };
+    use windows::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, ReadProcessMemory};
     use windows::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };
-    use windows::Win32::System::Threading::{ResumeThread, SuspendThread};
+    use windows::Win32::System::Threading::{GetCurrentProcess, ResumeThread, SuspendThread};
     let handle = HANDLE(thread as *mut c_void);
-    let mut pcs = [0u64; 40];
-    let mut n = 0usize;
+    let mut stack = [0u64; 512];
+    let mut got_words = 0usize;
+    let mut rip = 0u64;
     let mut ctx_error: Option<i32> = None;
-    // SAFETY: 스레드를 세우고 컨텍스트를 읽은 뒤 풀로 푼다. 세워 둔 동안은 배열에만 쓴다.
-    unsafe {
+    // SAFETY: 스레드를 세우고 컨텍스트와 스택 일부를 복사한 뒤 반드시 푼다. 세워 둔 동안은 고정 배열에만 쓴다.
+    let resumed = unsafe {
         if SuspendThread(handle) == u32::MAX {
             return "스레드를 세우지 못함".into();
         }
         let mut ctx: CONTEXT = std::mem::zeroed();
         ctx.ContextFlags = CONTEXT_FULL_AMD64;
-        let got = GetThreadContext(handle, &mut ctx);
-        if let Err(e) = &got {
-            ctx_error = Some(e.code().0);
-        }
-        if got.is_ok() {
-            while n < pcs.len() {
-                let pc = ctx.Rip;
-                if pc == 0 {
-                    break;
-                }
-                pcs[n] = pc;
-                n += 1;
-                let mut base = 0u64;
-                let entry = RtlLookupFunctionEntry(pc, &mut base, None);
-                if entry.is_null() {
-                    break;
-                }
-                let mut handler_data: *mut c_void = std::ptr::null_mut();
-                let mut frame = 0u64;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, entry, &mut ctx, &mut handler_data, &mut frame, None);
+        match GetThreadContext(handle, &mut ctx) {
+            Ok(()) => {
+                rip = ctx.Rip;
+                let mut read = 0usize;
+                let ok = ReadProcessMemory(
+                    GetCurrentProcess(),
+                    ctx.Rsp as *const c_void,
+                    stack.as_mut_ptr().cast::<c_void>(),
+                    std::mem::size_of_val(&stack),
+                    Some(&mut read),
+                );
+                // 일부만 읽혀도(스택 끝) 읽은 만큼은 쓴다.
+                let _ = ok;
+                got_words = read / 8;
             }
+            Err(e) => ctx_error = Some(e.code().0),
         }
-        ResumeThread(handle);
+        ResumeThread(handle)
+    };
+    if resumed == u32::MAX {
+        return "스레드를 다시 돌리지 못함".into();
+    }
+    if let Some(code) = ctx_error {
+        return format!("스레드 컨텍스트를 읽지 못함(오류 0x{:08x})", code as u32);
     }
     let mut names: Vec<String> = Vec::new();
-    for &pc in &pcs[..n] {
+    let candidates = std::iter::once(rip).chain(stack[..got_words].iter().copied());
+    for pc in candidates {
+        if pc < 0x1_0000 {
+            continue;
+        }
         let mut module = HMODULE::default();
-        // SAFETY: 주소가 속한 모듈의 핸들을 참조 수를 늘리지 않고 얻는다.
+        // SAFETY: 주소가 어떤 모듈에 속하는지만 묻는다(속하지 않으면 실패한다). 참조 수는 늘리지 않는다.
         let ok = unsafe {
             GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -426,23 +437,22 @@ fn sample_stack_modules(thread: usize) -> String {
             )
         }
         .is_ok();
-        let name = if ok {
-            let mut buf = [0u16; 520];
-            // SAFETY: 버퍼 크기를 넘기지 않는다.
-            let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-            let path = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
-            path.rsplit(['\\', '/']).next().unwrap_or("").to_string()
-        } else {
-            "?".into()
-        };
-        if names.last() != Some(&name) {
+        if !ok {
+            continue;
+        }
+        let mut buf = [0u16; 520];
+        // SAFETY: 버퍼 크기를 넘기지 않는다.
+        let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
+        let path = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+        let name = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+        if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
+        if names.len() >= 12 {
+            break;
+        }
     }
-    if let Some(code) = ctx_error {
-        return format!("스레드 컨텍스트를 읽지 못함(오류 0x{:08x})", code as u32);
-    }
-    if names.is_empty() { format!("프레임 없음(주소 {n}개)") } else { names.join(" ← ") }
+    if names.is_empty() { format!("모듈 없음(스택 {got_words}칸 읽음)") } else { names.join(" ← ") }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -763,28 +773,6 @@ unsafe fn find_child_by_enum(folder: &IShellFolder, name: &str) -> Option<Pidl> 
 }
 
 /// 선택한 항목들(또는 폴더의 빈 곳)의 `IContextMenu` 를 얻어 메뉴를 채운다.
-/// 확장에 넘길 보이지 않는 소유 창(크기 0, 이 스레드 소유). 탐색기는 늘 창을 넘기고, 일부 확장은 창이 없으면 곤란해한다.
-/// 만들지 못하면 빈 핸들을 쓴다.
-fn owner_window() -> HWND {
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
-    thread_local! {
-        static OWNER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    }
-    OWNER.with(|cell| {
-        if cell.get() == 0 {
-            // SAFETY: 미리 등록된 "STATIC" 클래스로 크기 0 의 보이지 않는 팝업 창을 만든다.
-            let hwnd = unsafe {
-                CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("topa-shell-owner"), WS_POPUP, 0, 0, 0, 0, None, None, None, None)
-            };
-            cell.set(hwnd.map_or(-1, |h| h.0 as isize));
-        }
-        match cell.get() {
-            -1 | 0 => HWND::default(),
-            v => HWND(v as *mut c_void),
-        }
-    })
-}
-
 unsafe fn build_menu(
     dir: Option<&str>,
     paths: &[String],
@@ -800,7 +788,7 @@ unsafe fn build_menu(
         let folder: IShellFolder =
             unsafe { SHBindToObject(None, pidl.0, None) }.map_err(|e| format!("폴더를 열지 못했습니다: {e}"))?;
         keep.push(pidl);
-        unsafe { folder.CreateViewObject(owner_window()) }
+        unsafe { folder.CreateViewObject(HWND::default()) }
             .map_err(|e| format!("폴더 메뉴를 만들지 못했습니다: {e}"))?
     } else {
         let mut full: Vec<Pidl> = Vec::new();
@@ -822,7 +810,7 @@ unsafe fn build_menu(
         }
         let parent = parent.ok_or("항목이 없습니다")?;
         // SAFETY: `children` 은 같은 부모 폴더의 자식 PIDL 이다.
-        let cm = unsafe { parent.GetUIObjectOf::<IContextMenu>(owner_window(), &children, None) }
+        let cm = unsafe { parent.GetUIObjectOf::<IContextMenu>(HWND::default(), &children, None) }
             .map_err(|e| format!("항목 메뉴를 만들지 못했습니다: {e}"))?;
         keep = full;
         cm

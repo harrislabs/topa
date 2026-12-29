@@ -20,8 +20,6 @@ use std::time::{Duration, Instant};
 
 /// 메뉴를 읽는 데 기다리는 최대 시간. 넘으면 호스트를 죽이고 포기한다.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
-/// 이미 한 번 쓴 호스트를 다시 쓸 때 첫 응답을 기다리는 시간. 쓰고 난 호스트가 뒷정리로 멈춰 있을 수 있어, 이만큼 안 오면 새 호스트로 바꾼다.
-const REUSE_TIMEOUT: Duration = Duration::from_secs(4);
 /// 호스트가 한 번의 읽기에 쓸 수 있는 시간의 상한(감시자). 앱의 응답 대기(`QUERY_TIMEOUT`)보다 길어야
 /// 멈춤 판정은 앱 한 곳에서만 하고, 읽는 도중 호스트가 스스로 죽는 일이 없다.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -43,8 +41,16 @@ static MANUAL_SAFE: AtomicBool = AtomicBool::new(false);
 /// 탐색기 항목을 우클릭에 넣는지(설정). 읽기가 너무 오래 걸리면 자동으로 꺼진다.
 static ITEMS_ON: AtomicBool = AtomicBool::new(true);
 
+const ITEMS_OFF_FILE: &str = "shell-items-off.txt";
+
+fn items_off_marker() -> Option<std::path::PathBuf> {
+    crate::settings::config_dir().map(|d| d.join(ITEMS_OFF_FILE))
+}
+
+/// 시작할 때: 설정이 켜져 있어도, 읽기가 너무 오래 걸려 자동으로 꺼진 표지가 남아 있으면 꺼 둔다.
 pub fn init_items(on: bool) {
-    ITEMS_ON.store(on, AtOrd::SeqCst);
+    let auto_off = items_off_marker().is_some_and(|p| p.exists());
+    ITEMS_ON.store(on && !auto_off, AtOrd::SeqCst);
 }
 
 pub fn items_enabled() -> bool {
@@ -54,6 +60,9 @@ pub fn items_enabled() -> bool {
 /// 사용자가 설정에서 바꿨을 때. 끄면 준비해 둔 호스트도 거둔다.
 pub fn set_shell_items_user(on: bool) {
     ITEMS_ON.store(on, AtOrd::SeqCst);
+    if on && let Some(path) = items_off_marker() {
+        let _ = std::fs::remove_file(path);
+    }
     if !on {
         discard_prefetch();
         drop(WARM.lock().ok().and_then(|mut w| w.take()));
@@ -64,9 +73,13 @@ pub fn set_shell_items_user(on: bool) {
 fn disable_items(reason: &str) {
     if ITEMS_ON.swap(false, AtOrd::SeqCst) {
         crate::append_log("shell.log", &format!("탐색기 항목을 껐습니다({reason}). 설정에서 다시 켤 수 있습니다"));
-        let mut s = crate::Settings::load();
-        s.shell_items = false;
-        let _ = s.save();
+        // 설정 파일은 화면 쪽이 저장하므로 여기서는 건드리지 않고, 작은 표지 파일만 남긴다(동시에 쓰다 설정이 깨지지 않게).
+        if let Some(path) = items_off_marker() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, "1");
+        }
     }
     discard_prefetch();
     drop(WARM.lock().ok().and_then(|mut w| w.take()));
@@ -97,29 +110,46 @@ fn blocked_message(remaining: Duration) -> String {
 }
 
 /// 놓아준 호스트 중 막은 채 살아 있는 것이 있으면 정리까지 남은 시간. 너무 오래된 것은 여기서 정리한다.
+/// 잠금 안에서는 상태만 보고, 프로세스를 끝내는 일과 로그는 잠금을 푼 뒤에 한다(끝나지 않는 프로세스가 잠금을 붙들지 않게).
 fn blocked_by_abandoned() -> Option<Duration> {
-    let Ok(mut list) = ABANDONED.lock() else { return None };
     let now = Instant::now();
-    list.retain_mut(|a| {
-        if !matches!(a.child.try_wait(), Ok(None)) {
-            return false;
+    let (left, due) = {
+        let Ok(mut list) = ABANDONED.lock() else { return None };
+        list.retain_mut(|a| matches!(a.child.try_wait(), Ok(None)));
+        let mut due: Vec<Child> = Vec::new();
+        let mut i = 0;
+        while i < list.len() {
+            if reap_remaining(list[i].since, now, ABANDON_REAP).is_zero() {
+                due.push(list.remove(i).child);
+            } else {
+                i += 1;
+            }
         }
-        if reap_remaining(a.since, now, ABANDON_REAP).is_zero() {
-            crate::append_log("shell.log", &format!("{}분째 응답 없는 호스트를 정리함 pid={}", ABANDON_REAP.as_secs() / 60, a.child.id()));
-            let _ = a.child.kill();
-            let _ = a.child.wait();
-            return false;
-        }
-        true
-    });
-    list.iter().filter(|a| a.blocks).map(|a| reap_remaining(a.since, now, ABANDON_REAP)).min()
+        (list.iter().filter(|a| a.blocks).map(|a| reap_remaining(a.since, now, ABANDON_REAP)).min(), due)
+    };
+    for mut child in due {
+        crate::append_log("shell.log", &format!("{}분째 응답 없는 호스트를 정리함 pid={}", ABANDON_REAP.as_secs() / 60, child.id()));
+        let _ = child.kill();
+        // 끝났는지 기다리지 않는다(끝나지 않아도 다른 일을 막지 않게). 프로세스 핸들은 별도 스레드가 거둔다.
+        let _ = std::thread::Builder::new().name("shell-reap".into()).spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    left
+}
+
+/// 끝내지 않고 둔 호스트를 목록에 올린다(10분 뒤 정리 대상, `blocks` 면 그동안 새 호스트를 막는다).
+fn park_abandoned(child: Child, blocks: bool) {
+    if let Ok(mut list) = ABANDONED.lock() {
+        list.push(Abandoned { child, blocks, since: Instant::now() });
+    }
 }
 
 /// 확장에 동사를 물어볼 항목인지. 우리 메뉴와 겹치는 표준 항목(열기·복사·삭제 …)은 기본 메뉴가 맨 앞 번호대에 넣고 라벨이 짧다.
 /// 그 밖의 항목(긴 이름의 확장 항목)은 물어보면 그 확장에 추가 호출이 가므로 묻지 않는다.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn should_look_up_verb(offset: u32, label: &str) -> bool {
-    offset < 40 && label.chars().count() <= 12
+    offset < 64 && label.chars().count() <= 24
 }
 
 /// 이번 실행에서 호스트가 멈추거나 죽어 자동으로 걸린 안전 모드.
@@ -485,20 +515,13 @@ impl Host {
         drop(self.stdin.lock().ok().and_then(|mut s| s.take()));
         if let Some(child) = self.child.lock().ok().and_then(|mut c| c.take()) {
             crate::append_log("shell.log", &format!("호스트를 놓아줌 pid={} (나이 {}초, 끝나기를 기다리지 않고 둠)", child.id(), self.born.elapsed().as_secs()));
-            if let Ok(mut list) = ABANDONED.lock() {
-                list.push(Abandoned { child, blocks, since: Instant::now() });
-            }
+            park_abandoned(child, blocks);
         }
     }
 
     /// `request` 를 보내고 `END`/`ERR` 까지의 응답 줄을 모아 트리로 만든다. 소요 시간 줄(`T`)은 로그에 남긴다.
     fn query(&self, request: &str, what: &str) -> Result<Vec<ShellItem>, String> {
         self.query_timed(request, what, QUERY_TIMEOUT, true)
-    }
-
-    /// 이 호스트가 이미 한 번 메뉴를 읽어 준 적이 있는지(돌려 쓰는 호스트인지).
-    fn reused(&self) -> bool {
-        self.last_done.lock().ok().is_some_and(|l| l.is_some())
     }
 
     /// `timeout` 안에 응답이 없으면 호스트를 끝내고 시간 초과 오류를 낸다. `trip` 이면 안전 모드도 켠다.
@@ -714,7 +737,15 @@ impl Drop for ShellMenu {
             let _ = host.send("CLOSE\n");
             drop(host.stdin.lock().ok().and_then(|mut s| s.take()));
             if let Some(mut child) = host.child.lock().ok().and_then(|mut c| c.take()) {
-                let _ = child.wait();
+                // 정리가 끝나기를 잠깐만 기다린다. 확장이 정리 중에 멈추면 놓아준 호스트로 올려 두어, 10분 뒤 정리 대상이 되게 한다.
+                for _ in 0..50 {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                crate::append_log("shell.log", &format!("닫은 호스트가 5초 안에 끝나지 않아 놓아줌 pid={}", child.id()));
+                park_abandoned(child, false);
             }
         });
     }
@@ -876,15 +907,13 @@ impl ShellMenu {
         request.push_str("GO\n");
         // 미리 띄운 호스트가 실패하면(응답 없음 제외) 새 호스트로 한 번 더 시도한다.
         if let Some(warm) = take_warm() {
-            // 돌려 쓰는 호스트는 짧게만 기다린다: 쓰고 난 뒤 정리하느라 멈춰 있을 수 있고, 그건 확장이 느린 것과 다르다.
-            let (wait, trip) = if warm.reused() { (REUSE_TIMEOUT, false) } else { (QUERY_TIMEOUT, true) };
-            match warm.query_timed(&request, "메뉴 열기(미리 띄운 호스트)", wait, trip) {
+            match warm.query(&request, "메뉴 열기(미리 띄운 호스트)") {
                 Ok(items) => {
                     let epoch = warm.epoch.load(std::sync::atomic::Ordering::SeqCst);
                     return Ok(Self { items, host: warm, epoch });
                 }
-                // 처음 쓰는 호스트의 시간 초과는 다시 시도해도 같은 확장에서 또 멈추므로 바로 포기한다.
-                Err(e) if e == TIMEOUT_MSG && trip => return Err(e),
+                // 시간 초과는 다시 시도해도 같은 확장에서 또 멈추므로 바로 포기한다.
+                Err(e) if e == TIMEOUT_MSG => return Err(e),
                 Err(e) => crate::append_log("shell.log", &format!("미리 띄운 호스트 실패, 새로 시도: {e}")),
             }
         }
@@ -1023,8 +1052,8 @@ mod tests {
     #[test]
     fn verbs_are_only_asked_for_default_looking_items() {
         assert!(should_look_up_verb(3, "복사"));
-        assert!(!should_look_up_verb(60, "복사"));
-        assert!(!should_look_up_verb(3, "Open with some long extension item"));
+        assert!(!should_look_up_verb(80, "복사"));
+        assert!(!should_look_up_verb(3, "Open with some very long extension item"));
     }
 
     #[test]
