@@ -201,6 +201,7 @@ pub fn run_shell_host() -> i32 {
             }
             Some(("EXPAND", token)) => {
                 busy_begin(QUERY_BUDGET);
+                set_phase(format!("하위 메뉴 펼치기 {}", token.trim()));
                 let started = Instant::now();
                 let mut out = String::new();
                 if let Some(&(sub, pos)) = token.trim().parse::<usize>().ok().and_then(|t| subs.get(t)) {
@@ -305,6 +306,19 @@ fn host_ms() -> u64 {
     HOST_START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// 지금 부르고 있는 호출의 이름(멈췄을 때 로그에 남긴다).
+static PHASE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn set_phase(text: impl Into<String>) {
+    if let Ok(mut p) = PHASE.lock() {
+        *p = text.into();
+    }
+}
+
+fn current_phase() -> String {
+    PHASE.try_lock().map_or_else(|_| "알 수 없음".to_string(), |p| p.clone())
+}
+
 fn busy_begin(_budget: Duration) {
     BUSY_SINCE_MS.store(host_ms().max(1), std::sync::atomic::Ordering::SeqCst);
 }
@@ -323,21 +337,27 @@ fn start_watchdog() {
     let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, false, GetCurrentThreadId()) }.ok().map(|h| h.0 as usize);
     let _ = std::thread::Builder::new().name("shell-watchdog".into()).spawn(move || {
         let mut last_sample = 0u64;
+        let mut samples = 0u32;
         let mut over_logged = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let since = BUSY_SINCE_MS.load(std::sync::atomic::Ordering::SeqCst);
             if since == 0 {
                 last_sample = 0;
+                samples = 0;
                 over_logged = false;
                 continue;
             }
             let now = host_ms();
             let busy = now.saturating_sub(since);
-            if busy >= 5000 && now.saturating_sub(last_sample) >= 3000 {
+            // 처음 세 번은 3초 간격, 그 뒤로는 60초마다만 남겨 로그가 커지지 않게 한다.
+            let gap = if samples < 3 { 3000 } else { 60_000 };
+            if busy >= 5000 && now.saturating_sub(last_sample) >= gap {
                 last_sample = now;
+                samples += 1;
+                let phase = current_phase();
                 let stack = thread.map_or_else(|| "모름".to_string(), sample_stack_modules);
-                crate::append_log("shell.log", &format!("호스트가 {}초째 한 호출 안에 있음. 호출 스택의 모듈: {stack}", busy / 1000));
+                crate::append_log("shell.log", &format!("호스트가 {}초째 한 호출 안에 있음. 단계: {phase}. 호출 스택의 모듈: {stack}", busy / 1000));
             }
             if !over_logged && busy > crate::shell_menu::HOST_BUDGET.as_millis() as u64 {
                 over_logged = true;
@@ -362,6 +382,7 @@ fn sample_stack_modules(thread: usize) -> String {
     let handle = HANDLE(thread as *mut c_void);
     let mut pcs = [0u64; 40];
     let mut n = 0usize;
+    let mut ctx_error: Option<i32> = None;
     // SAFETY: 스레드를 세우고 컨텍스트를 읽은 뒤 풀로 푼다. 세워 둔 동안은 배열에만 쓴다.
     unsafe {
         if SuspendThread(handle) == u32::MAX {
@@ -369,7 +390,11 @@ fn sample_stack_modules(thread: usize) -> String {
         }
         let mut ctx: CONTEXT = std::mem::zeroed();
         ctx.ContextFlags = CONTEXT_FULL_AMD64;
-        if GetThreadContext(handle, &mut ctx).is_ok() {
+        let got = GetThreadContext(handle, &mut ctx);
+        if let Err(e) = &got {
+            ctx_error = Some(e.code().0);
+        }
+        if got.is_ok() {
             while n < pcs.len() {
                 let pc = ctx.Rip;
                 if pc == 0 {
@@ -414,7 +439,10 @@ fn sample_stack_modules(thread: usize) -> String {
             names.push(name);
         }
     }
-    if names.is_empty() { "없음".into() } else { names.join(" ← ") }
+    if let Some(code) = ctx_error {
+        return format!("스레드 컨텍스트를 읽지 못함(오류 0x{:08x})", code as u32);
+    }
+    if names.is_empty() { format!("프레임 없음(주소 {n}개)") } else { names.join(" ← ") }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -763,6 +791,7 @@ unsafe fn build_menu(
     steps: &mut Vec<(&'static str, u128)>,
 ) -> Result<(IContextMenu, HMENU, Vec<Pidl>), String> {
     let t = Instant::now();
+    set_phase("경로 해석·셸 객체 얻기");
     let mut keep: Vec<Pidl> = Vec::new();
     let cm: IContextMenu = if paths.is_empty() {
         let dir = dir.ok_or("폴더가 지정되지 않았습니다")?;
@@ -802,6 +831,7 @@ unsafe fn build_menu(
     let t = Instant::now();
     // SAFETY: 빈 팝업 메뉴를 만들고 확장이 항목을 채우게 한다. 화면에는 띄우지 않는다.
     let hmenu = unsafe { CreatePopupMenu() }.map_err(|e| format!("메뉴를 만들지 못했습니다: {e}"))?;
+    set_phase("QueryContextMenu(확장이 항목을 채움)");
     let shift = false;
     let flags = CMF_NORMAL | CMF_EXPLORE | if shift { 0x100 } else { 0 };
     unsafe { cm.QueryContextMenu(hmenu, 0, ID_FIRST, ID_LAST, flags) }
@@ -818,6 +848,7 @@ unsafe fn read_menu(hmenu: HMENU, cm: &IContextMenu, subs: &mut Vec<(HMENU, i32)
     let count = unsafe { GetMenuItemCount(Some(hmenu)) };
     let mut verb_ms: u128 = 0;
     for pos in 0..count.max(0) {
+        set_phase(format!("메뉴 항목 읽기 pos={pos}"));
         let mut info = MENUITEMINFOW {
             cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
             fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU | MIIM_FTYPE | MIIM_STRING,
@@ -855,9 +886,10 @@ unsafe fn read_menu(hmenu: HMENU, cm: &IContextMenu, subs: &mut Vec<(HMENU, i32)
         let sub = info.hSubMenu;
         if sub.0.is_null() {
             // 동사 조회는 항목마다 확장에 추가 호출을 보낸다. 느린 확장이 있으면 합계가 2초를 넘는 순간부터는 건너뛴다.
-            let verb = if verb_ms > 2000 {
+            let verb = if verb_ms > 2000 || !crate::shell_menu::should_look_up_verb(info.wID.wrapping_sub(ID_FIRST), &label) {
                 String::new()
             } else {
+                set_phase(format!("동사 조회 \"{label}\" id={}", info.wID));
                 let t = Instant::now();
                 // SAFETY: `info.wID` 는 이 메뉴 객체가 방금 알려 준 명령 번호다.
                 let v = unsafe { verb_of(cm, info.wID) };

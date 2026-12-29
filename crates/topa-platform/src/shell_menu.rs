@@ -74,13 +74,52 @@ fn disable_items(reason: &str) {
 
 /// 놓아준(끝내지 않고 둔) 호스트 프로세스들. 막힌 확장 안에서 프로세스를 강제로 끝내지 않으려는 것이다.
 /// `true` 는 첫 읽기가 시간 초과로 놓아준 것(이게 살아 있는 동안은 새 호스트를 띄우지 않는다).
-static ABANDONED: Mutex<Vec<(Child, bool)>> = Mutex::new(Vec::new());
+static ABANDONED: Mutex<Vec<Abandoned>> = Mutex::new(Vec::new());
 
-/// 놓아준 호스트 중 막힌 채 아직 살아 있는 것이 있는지.
-fn blocked_by_abandoned() -> bool {
-    let Ok(mut list) = ABANDONED.lock() else { return false };
-    list.retain_mut(|(c, _)| matches!(c.try_wait(), Ok(None)));
-    list.iter().any(|(_, blocks)| *blocks)
+struct Abandoned {
+    child: Child,
+    blocks: bool,
+    since: Instant,
+}
+
+/// 놓아준 호스트가 이만큼 지나도 끝나지 않으면 더는 기다리지 않고 정리한다(앱을 다시 켜야만 풀리는 일이 없게).
+const ABANDON_REAP: Duration = Duration::from_secs(10 * 60);
+
+/// 남은 시간(0 이면 정리할 때).
+fn reap_remaining(since: Instant, now: Instant, limit: Duration) -> Duration {
+    limit.saturating_sub(now.saturating_duration_since(since))
+}
+
+/// 막혀 있을 때 사용자에게 보여 줄 문구.
+fn blocked_message(remaining: Duration) -> String {
+    let mins = remaining.as_secs().div_ceil(60).max(1);
+    format!("탐색기 항목 읽기가 아직 끝나지 않았습니다(확장 하나가 응답하지 않는 것 같습니다). 약 {mins}분 뒤 자동으로 정리하고 다시 시도합니다")
+}
+
+/// 놓아준 호스트 중 막은 채 살아 있는 것이 있으면 정리까지 남은 시간. 너무 오래된 것은 여기서 정리한다.
+fn blocked_by_abandoned() -> Option<Duration> {
+    let Ok(mut list) = ABANDONED.lock() else { return None };
+    let now = Instant::now();
+    list.retain_mut(|a| {
+        if !matches!(a.child.try_wait(), Ok(None)) {
+            return false;
+        }
+        if reap_remaining(a.since, now, ABANDON_REAP).is_zero() {
+            crate::append_log("shell.log", &format!("{}분째 응답 없는 호스트를 정리함 pid={}", ABANDON_REAP.as_secs() / 60, a.child.id()));
+            let _ = a.child.kill();
+            let _ = a.child.wait();
+            return false;
+        }
+        true
+    });
+    list.iter().filter(|a| a.blocks).map(|a| reap_remaining(a.since, now, ABANDON_REAP)).min()
+}
+
+/// 확장에 동사를 물어볼 항목인지. 우리 메뉴와 겹치는 표준 항목(열기·복사·삭제 …)은 기본 메뉴가 맨 앞 번호대에 넣고 라벨이 짧다.
+/// 그 밖의 항목(긴 이름의 확장 항목)은 물어보면 그 확장에 추가 호출이 가므로 묻지 않는다.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn should_look_up_verb(offset: u32, label: &str) -> bool {
+    offset < 40 && label.chars().count() <= 12
 }
 
 /// 이번 실행에서 호스트가 멈추거나 죽어 자동으로 걸린 안전 모드.
@@ -365,8 +404,8 @@ impl Host {
         if !items_enabled() {
             return Err("탐색기 항목이 꺼져 있습니다".into());
         }
-        if blocked_by_abandoned() {
-            return Err("이전 탐색기 항목 읽기가 아직 끝나지 않았습니다".into());
+        if let Some(left) = blocked_by_abandoned() {
+            return Err(blocked_message(left));
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
@@ -447,7 +486,7 @@ impl Host {
         if let Some(child) = self.child.lock().ok().and_then(|mut c| c.take()) {
             crate::append_log("shell.log", &format!("호스트를 놓아줌 pid={} (나이 {}초, 끝나기를 기다리지 않고 둠)", child.id(), self.born.elapsed().as_secs()));
             if let Ok(mut list) = ABANDONED.lock() {
-                list.push((child, blocks));
+                list.push(Abandoned { child, blocks, since: Instant::now() });
             }
         }
     }
@@ -972,6 +1011,22 @@ fn run_fake_host() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn abandoned_hosts_are_reaped_after_the_limit() {
+        let t0 = Instant::now();
+        assert_eq!(reap_remaining(t0, t0, ABANDON_REAP), ABANDON_REAP);
+        assert!(reap_remaining(t0, t0 + ABANDON_REAP, ABANDON_REAP).is_zero());
+        assert!(blocked_message(Duration::from_secs(61)).contains("2분"));
+        assert!(blocked_message(Duration::from_secs(0)).contains("1분"));
+    }
+
+    #[test]
+    fn verbs_are_only_asked_for_default_looking_items() {
+        assert!(should_look_up_verb(3, "복사"));
+        assert!(!should_look_up_verb(60, "복사"));
+        assert!(!should_look_up_verb(3, "Open with some long extension item"));
+    }
+
     #[test]
     fn host_budget_outlasts_the_app_timeout() {
         assert!(HOST_BUDGET > QUERY_TIMEOUT);
