@@ -82,23 +82,26 @@ pub fn run_shell_host() -> i32 {
     // 힌트와 힌트 사이에 요청이 오면 거기서 멈추고 요청부터 처리한다.
     let mut ole_ready = false;
     if std::env::args().any(|a| a == "--warm") {
-        // SAFETY: 이 스레드를 STA 로 한 번 초기화한다. 이후 요청도 같은 스레드에서 처리한다.
-        ole_ready = unsafe { OleInitialize(None) }.is_ok();
-        if ole_ready {
-            while let Ok(line) = rx.recv() {
-                match line.split_once('\t') {
-                    Some(("WARM", ext)) => {
-                        if warmed.insert(ext.to_ascii_lowercase()) {
-                            warm_probe(ext);
-                        }
-                        if !drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
-                            break;
-                        }
+        // 미리 띄운 호스트는 요청이 올 때까지 아무것도 켜지 않는다. 메시지를 처리하지 않는 스레드가 OLE 를 켜 둔 채
+        // 오래 기다리면(STA 는 창 메시지를 처리해야 한다) 시스템의 다른 프로그램이 그 스레드를 기다리며 막힐 수 있다.
+        // 힌트를 받을 때만(설정에서 미리 읽기를 켠 경우) OLE 를 켜고 데운다.
+        while let Ok(line) = rx.recv() {
+            match line.split_once('\t') {
+                Some(("WARM", ext)) => {
+                    if !ole_ready {
+                        // SAFETY: 이 스레드를 STA 로 한 번 초기화한다. 이후 요청도 같은 스레드에서 처리한다.
+                        ole_ready = unsafe { OleInitialize(None) }.is_ok();
                     }
-                    _ => {
-                        pending.push(line);
+                    if ole_ready && warmed.insert(ext.to_ascii_lowercase()) {
+                        warm_probe(ext);
+                    }
+                    if !drain_pending(&rx, &mut pending, &mut warmed, ole_ready) {
                         break;
                     }
+                }
+                _ => {
+                    pending.push(line);
+                    break;
                 }
             }
         }
@@ -113,7 +116,7 @@ pub fn run_shell_host() -> i32 {
     let mut lines = pending.into_iter().chain(rx.iter()).map(Ok::<String, std::io::Error>);
 
     // 메뉴를 고르지 않고 닫으면(`CLOSE`) 같은 프로세스가 다음 요청을 받는다. 확장 DLL 이 이미 올라 있어 두 번째부터 빠르다.
-    loop {
+    {
     // 미리 띄워 둔 호스트는 요청을 기다리다가 앱이 끝나면 `GO` 없이 입력이 닫힌다. 그때는 조용히 끝낸다.
     let mut dir: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
@@ -148,7 +151,6 @@ pub fn run_shell_host() -> i32 {
         println!("ERR\tCOM 을 초기화하지 못했습니다");
         return 1;
     }
-    ole_ready = true;
 
     let t0 = Instant::now();
     busy_begin(QUERY_BUDGET);
@@ -247,9 +249,9 @@ pub fn run_shell_host() -> i32 {
     unsafe {
         let _ = DestroyMenu(hmenu);
     }
-    if !closed {
-        return 0;
-    }
+    // 메뉴를 닫았으면(`CLOSE`) 이 호스트는 여기서 끝난다. 쉬는 동안 OLE 를 켠 채 메시지를 처리하지 않고 남아 있지 않게 한다.
+    let _ = closed;
+    0
     }
 }
 

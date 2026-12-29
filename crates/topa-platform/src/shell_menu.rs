@@ -662,8 +662,9 @@ pub struct ShellMenu {
 }
 
 impl Drop for ShellMenu {
-    /// 항목을 고르지 않고 닫았으면 호스트를 죽이지 않고 다음 우클릭에 다시 쓴다(확장이 이미 올라 있어 빠르다).
-    /// 호출한 쪽(대개 화면 스레드)이 호스트 파이프를 기다리지 않도록 보내는 일은 다른 스레드에서 한다.
+    /// 항목을 고르지 않고 닫았으면 호스트를 끝낸다. 쉬는 호스트를 남겨 두면 OLE 를 켠 채 메시지를 처리하지 않는 스레드가
+    /// 오래 남기 때문에 돌려 쓰지 않는다(다음 우클릭은 미리 띄워 둔 새 호스트를 쓴다).
+    /// 호출한 쪽(대개 화면 스레드)이 파이프를 기다리지 않도록 보내는 일은 다른 스레드에서 한다.
     fn drop(&mut self) {
         if !self.host.alive() {
             return; // 항목을 실행해 호스트가 스스로 끝나는 중
@@ -671,13 +672,10 @@ impl Drop for ShellMenu {
         self.host.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let host = self.host.clone();
         let _ = std::thread::Builder::new().name("shell-close".into()).spawn(move || {
-            if host.send("CLOSE\n").is_err() {
-                return;
-            }
-            if let Ok(mut warm) = WARM.lock()
-                && !warm.as_ref().is_some_and(|h| h.alive())
-            {
-                *warm = Some(host);
+            let _ = host.send("CLOSE\n");
+            drop(host.stdin.lock().ok().and_then(|mut s| s.take()));
+            if let Some(mut child) = host.child.lock().ok().and_then(|mut c| c.take()) {
+                let _ = child.wait();
             }
         });
     }
