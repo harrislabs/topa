@@ -19,14 +19,16 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// 메뉴를 읽는 데 기다리는 최대 시간. 넘으면 호스트를 죽이고 포기한다.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+/// 이미 한 번 쓴 호스트를 다시 쓸 때 첫 응답을 기다리는 시간. 쓰고 난 호스트가 뒷정리로 멈춰 있을 수 있어, 이만큼 안 오면 새 호스트로 바꾼다.
+const REUSE_TIMEOUT: Duration = Duration::from_secs(4);
 /// 호스트가 한 번의 읽기에 쓸 수 있는 시간의 상한(감시자). 앱의 응답 대기(`QUERY_TIMEOUT`)보다 길어야
 /// 멈춤 판정은 앱 한 곳에서만 하고, 읽는 도중 호스트가 스스로 죽는 일이 없다.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const HOST_BUDGET: Duration = Duration::from_secs(30);
 
 /// 메뉴 읽기가 시간 안에 끝나지 않았을 때의 오류 문장.
-pub const TIMEOUT_MSG: &str = "셸 메뉴가 10초 안에 준비되지 않아 취소했습니다";
+pub const TIMEOUT_MSG: &str = "셸 메뉴가 25초 안에 준비되지 않아 취소했습니다";
 
 // ---- 안전 모드 ----
 //
@@ -390,12 +392,22 @@ impl Host {
 
     /// `request` 를 보내고 `END`/`ERR` 까지의 응답 줄을 모아 트리로 만든다. 소요 시간 줄(`T`)은 로그에 남긴다.
     fn query(&self, request: &str, what: &str) -> Result<Vec<ShellItem>, String> {
+        self.query_timed(request, what, QUERY_TIMEOUT, true)
+    }
+
+    /// 이 호스트가 이미 한 번 메뉴를 읽어 준 적이 있는지(돌려 쓰는 호스트인지).
+    fn reused(&self) -> bool {
+        self.last_done.lock().ok().is_some_and(|l| l.is_some())
+    }
+
+    /// `timeout` 안에 응답이 없으면 호스트를 끝내고 시간 초과 오류를 낸다. `trip` 이면 안전 모드도 켠다.
+    fn query_timed(&self, request: &str, what: &str, timeout: Duration, trip: bool) -> Result<Vec<ShellItem>, String> {
         let rx = self.lines.lock().map_err(|_| "호스트 출력이 잠겼습니다")?;
         let started = std::time::Instant::now();
         self.send(request)?;
         let mut lines = Vec::new();
         loop {
-            let left = QUERY_TIMEOUT.saturating_sub(started.elapsed());
+            let left = timeout.saturating_sub(started.elapsed());
             match rx.recv_timeout(left) {
                 Ok(line) => {
                     if let Some(rest) = line.strip_prefix("T\t") {
@@ -412,7 +424,9 @@ impl Host {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     drop(rx);
                     self.kill();
-                    trip_safe("시간 초과");
+                    if trip {
+                        trip_safe("시간 초과");
+                    }
                     return Err(TIMEOUT_MSG.into());
                 }
             }
@@ -762,13 +776,15 @@ impl ShellMenu {
         request.push_str("GO\n");
         // 미리 띄운 호스트가 실패하면(응답 없음 제외) 새 호스트로 한 번 더 시도한다.
         if let Some(warm) = take_warm() {
-            match warm.query(&request, "메뉴 열기(미리 띄운 호스트)") {
+            // 돌려 쓰는 호스트는 짧게만 기다린다: 쓰고 난 뒤 정리하느라 멈춰 있을 수 있고, 그건 확장이 느린 것과 다르다.
+            let (wait, trip) = if warm.reused() { (REUSE_TIMEOUT, false) } else { (QUERY_TIMEOUT, true) };
+            match warm.query_timed(&request, "메뉴 열기(미리 띄운 호스트)", wait, trip) {
                 Ok(items) => {
                     let epoch = warm.epoch.load(std::sync::atomic::Ordering::SeqCst);
                     return Ok(Self { items, host: warm, epoch });
                 }
-                // 시간 초과는 다시 시도해도 같은 확장에서 또 멈추므로(새 호스트는 더 느리다) 바로 포기한다.
-                Err(e) if e == TIMEOUT_MSG => return Err(e),
+                // 처음 쓰는 호스트의 시간 초과는 다시 시도해도 같은 확장에서 또 멈추므로 바로 포기한다.
+                Err(e) if e == TIMEOUT_MSG && trip => return Err(e),
                 Err(e) => crate::append_log("shell.log", &format!("미리 띄운 호스트 실패, 새로 시도: {e}")),
             }
         }
